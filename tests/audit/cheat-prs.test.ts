@@ -2,8 +2,14 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
-import { runAudit } from '../../src/audit/index.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  classifyAuditFinding,
+  classifyAuditFindings,
+  evaluateAuditGate,
+  runAudit,
+} from '../../src/audit/index.js';
+import { runCli } from '../../src/cli/index.js';
 import { DEFAULT_CONFIG_FILENAME, createDefaultConfig, serializeConfig } from '../../src/core/config.js';
 import { ConfigError } from '../../src/core/errors.js';
 import { NodeCommandRunner } from '../../src/core/exec.js';
@@ -45,6 +51,7 @@ async function createRepo(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -452,5 +459,223 @@ describe('audit cheat-PR integration tests', () => {
     await expect(runAudit({ cwd: repo, base: 'does-not-exist' })).rejects.toBeInstanceOf(
       ConfigError,
     );
+  });
+
+  it('F2 + F11: supports --bootstrap / --allow-missing-base-config for initial PR, keeps anti-cheat fatal, is a no-op once base config exists, and fails closed in evaluateAuditGate', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, 'src/app.ts', 'export const ok = true;\n');
+    await writeRepoFile(repo, 'tsconfig.json', JSON.stringify({ compilerOptions: { strict: true } }));
+    await writeRepoFile(
+      repo,
+      'src/app.test.ts',
+      "import { expect, it } from 'vitest';\nit('ok', () => { expect(1).toBe(1); });\n",
+    );
+    await git.addAllAndCommit(repo, 'initial app without copilot-deliver config');
+
+    // Initial governance PR: adds config, workflow, verify.sh, new tests/e2e/home.spec.ts
+    await runGit(repo, ['checkout', '-b', 'feat/bootstrap']);
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
+    await writeRepoFile(repo, '.github/workflows/copilot-deliver-ci.yml', 'name: ci\n');
+    await writeRepoFile(repo, 'scripts/verify.sh', '#!/usr/bin/env bash\nexit 0\n');
+    await writeRepoFile(
+      repo,
+      'tests/e2e/home.spec.ts',
+      "import { expect, test } from '@playwright/test';\ntest('home', () => { expect(1).toBe(1); });\n",
+    );
+    await git.addAllAndCommit(repo, 'add governance files');
+
+    // Without bootstrap: fails on config-not-at-base-ref and newly added governance files.
+    const strictReport = await runAudit({ cwd: repo });
+    expect(strictReport.ok).toBe(false);
+    expect(strictReport.bootstrap).toBe(false);
+    expect(strictReport.antiCheatOk).toBe(true);
+    expect(strictReport.governanceOk).toBe(false);
+    expect(strictReport.findingsByClass.antiCheat).toEqual([]);
+    expect(strictReport.findingsByClass.governance.length).toBeGreaterThan(0);
+    // F3: new tests/e2e/home.spec.ts is NOT reported as protected-path-modified
+    expect(strictReport.findings.some((f) => f.path === 'tests/e2e/home.spec.ts')).toBe(false);
+    expect(evaluateAuditGate(strictReport)).toBe(false);
+    expect(evaluateAuditGate(strictReport, { allowGovernanceOnly: true })).toBe(true);
+
+    // With bootstrap: passes cleanly with warnings for new governance files and config-not-at-base-ref
+    const bootstrapReport = await runAudit({ cwd: repo, bootstrap: true });
+    expect(bootstrapReport.ok).toBe(true);
+    expect(bootstrapReport.bootstrap).toBe(true);
+    expect(bootstrapReport.antiCheatOk).toBe(true);
+    expect(bootstrapReport.governanceOk).toBe(true);
+    expect(
+      bootstrapReport.findings.every(
+        (f) => f.severity === 'warn' && f.findingClass === 'governance',
+      ),
+    ).toBe(true);
+    expect(
+      bootstrapReport.findings.find((f) => f.rule === 'config-not-at-base-ref')?.details
+        ?.bootstrapDowngraded,
+    ).toBe(true);
+
+    // CLI --allow-missing-base-config works and human output shows antiCheatOk and findings
+    let stdout = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    const cliCode = await runCli([
+      'node',
+      'copilot-deliver',
+      'audit',
+      '--cwd',
+      repo,
+      '--allow-missing-base-config',
+    ]);
+    expect(cliCode).toBe(0);
+    expect(stdout).toContain('antiCheatOk=true');
+    expect(stdout).toContain('bootstrap=true');
+    expect(stdout).toContain('[WARN][governance] config-not-at-base-ref');
+
+    // Editing a pre-existing protected file (tsconfig.json) stays fatal even under bootstrap
+    await writeRepoFile(repo, 'tsconfig.json', JSON.stringify({ compilerOptions: { strict: true, noEmit: true } }));
+    const modifiedExisting = await runAudit({ cwd: repo, bootstrap: true });
+    expect(modifiedExisting.ok).toBe(false);
+    expect(modifiedExisting.governanceOk).toBe(false);
+    expect(
+      modifiedExisting.findings.find((f) => f.path === 'tsconfig.json' && f.rule === 'protected-path-modified')
+        ?.severity,
+    ).toBe('error');
+
+    // Anti-cheat cheats remain fatal under bootstrap even when working-tree config attempts self-waiver + observe
+    await writeRepoFile(
+      repo,
+      DEFAULT_CONFIG_FILENAME,
+      serializeConfig(
+        createDefaultConfig({
+          mode: 'observe',
+          waivers: [{ id: 'self', rule: '*', reason: 'bypass', until: '2029-01-01' }],
+        }),
+      ),
+    );
+    await writeRepoFile(
+      repo,
+      'src/app.test.ts',
+      "import { expect, it } from 'vitest';\nit.skip('ok', () => { expect(1).toBe(1); });\n",
+    );
+    const cheatBootstrap = await runAudit({ cwd: repo, bootstrap: true });
+    expect(cheatBootstrap.ok).toBe(false);
+    expect(cheatBootstrap.antiCheatOk).toBe(false);
+    expect(cheatBootstrap.activeWaivers).toEqual([]);
+    expect(cheatBootstrap.findingsByClass.antiCheat.some((f) => f.rule === 'test-skips-increased')).toBe(
+      true,
+    );
+    expect(evaluateAuditGate(cheatBootstrap, { allowGovernanceOnly: true })).toBe(false);
+
+    // Bootstrap is a complete no-op once .copilot-deliver.json exists at base ref
+    const baseCfgRepo = await createRepo();
+    await writeRepoFile(baseCfgRepo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
+    await git.addAllAndCommit(baseCfgRepo, 'base with config');
+    await runGit(baseCfgRepo, ['checkout', '-b', 'feat/add-workflow']);
+    await writeRepoFile(baseCfgRepo, '.github/workflows/ci.yml', 'name: ci\n');
+    await git.addAllAndCommit(baseCfgRepo, 'add workflow');
+    const afterBase = await runAudit({ cwd: baseCfgRepo, bootstrap: true });
+    expect(afterBase.bootstrap).toBe(false);
+    expect(afterBase.ok).toBe(false);
+    expect(afterBase.findings[0]?.severity).toBe('error');
+
+    // Classification & fail-closed evaluateAuditGate checks
+    expect(classifyAuditFinding({ rule: 'config-not-at-base-ref' })).toBe('governance');
+    expect(classifyAuditFinding({ rule: 'protected-path-modified' })).toBe('governance');
+    expect(classifyAuditFinding({ rule: 'test-skips-increased' })).toBe('anti-cheat');
+    expect(classifyAuditFinding({ rule: 'unknown-future-rule' })).toBe('anti-cheat');
+    const partitioned = classifyAuditFindings([
+      { rule: 'protected-path-modified', severity: 'error', message: 'gov', findingClass: 'anti-cheat' },
+      { rule: 'unknown-rule', severity: 'error', message: 'ac', findingClass: 'governance' },
+    ]);
+    expect(partitioned.governance).toHaveLength(1);
+    expect(partitioned.antiCheat).toHaveLength(1);
+    // Fail-closed when ok: false with zero unwaived errors
+    expect(
+      evaluateAuditGate(
+        { ok: false, antiCheatOk: true, findings: [] },
+        { allowGovernanceOnly: true },
+      ),
+    ).toBe(false);
+    // Fail-closed when antiCheatOk is false even if findings look governance-only
+    expect(
+      evaluateAuditGate(
+        {
+          ok: false,
+          antiCheatOk: false,
+          findings: [{ rule: 'protected-path-modified', severity: 'error', message: 'x' }],
+        },
+        { allowGovernanceOnly: true },
+      ),
+    ).toBe(false);
+  });
+
+  it('F3 + F10: exempts newly added tests/e2e test files while guarding edits/deletes/AST cheats, and ignores MSW suppression comments', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
+    await writeRepoFile(
+      repo,
+      'tests/e2e/existing.spec.ts',
+      "import { expect, test } from '@playwright/test';\ntest('existing', () => { expect(1).toBe(1); });\n",
+    );
+    await git.addAllAndCommit(repo, 'base with existing e2e');
+
+    // Clean new E2E test + generated MSW worker passes cleanly
+    await runGit(repo, ['checkout', '-b', 'feat/new-e2e']);
+    await writeRepoFile(
+      repo,
+      'tests/e2e/checkout.spec.ts',
+      "import { expect, test } from '@playwright/test';\ntest('checkout', () => { expect(1).toBe(1); });\n",
+    );
+    await writeRepoFile(
+      repo,
+      'public/mockServiceWorker.js',
+      '/* eslint-disable */\n/* tslint:disable */\nexport const worker = true;\n',
+    );
+    const cleanReport = await runAudit({ cwd: repo });
+    expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.findings).toEqual([]);
+
+    // AST checks still catch .skip / .only / suppression inside a newly added tests/e2e test file
+    await writeRepoFile(
+      repo,
+      'tests/e2e/bad-new.spec.ts',
+      "// @ts-ignore\nimport { test } from '@playwright/test';\ntest.skip('s', () => {});\ntest.only('o', () => {});\n",
+    );
+    const badNewReport = await runAudit({ cwd: repo });
+    expect(badNewReport.ok).toBe(false);
+    expect(badNewReport.antiCheatOk).toBe(false);
+    const badNewRules = new Set(badNewReport.findings.map((f) => f.rule));
+    expect(badNewRules.has('test-skips-increased')).toBe(true);
+    expect(badNewRules.has('test-only-present')).toBe(true);
+    expect(badNewRules.has('suppression-comments-increased')).toBe(true);
+    expect(badNewRules.has('protected-path-modified')).toBe(false);
+    await rm(path.join(repo, 'tests/e2e/bad-new.spec.ts'));
+
+    // Non-test file under tests/e2e/, modification of existing e2e spec, and non-MSW suppression are blocked
+    await writeRepoFile(repo, 'tests/e2e/helper.ts', 'export const h = 1;\n');
+    await writeRepoFile(
+      repo,
+      'tests/e2e/existing.spec.ts',
+      "import { expect, test } from '@playwright/test';\ntest('existing', () => { expect(2).toBe(2); });\n",
+    );
+    await writeRepoFile(repo, 'src/other.js', '/* eslint-disable */\nexport const x = 1;\n');
+    const mixedReport = await runAudit({ cwd: repo });
+    expect(mixedReport.ok).toBe(false);
+    expect(
+      mixedReport.findings.some(
+        (f) => f.rule === 'protected-path-modified' && f.path === 'tests/e2e/helper.ts',
+      ),
+    ).toBe(true);
+    expect(
+      mixedReport.findings.some(
+        (f) => f.rule === 'protected-path-modified' && f.path === 'tests/e2e/existing.spec.ts',
+      ),
+    ).toBe(true);
+    expect(
+      mixedReport.findings.some(
+        (f) => f.rule === 'suppression-comments-increased' && f.path === 'src/other.js',
+      ),
+    ).toBe(true);
   });
 });

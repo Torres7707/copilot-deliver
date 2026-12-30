@@ -1,7 +1,10 @@
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runCli } from '../../src/cli/index.js';
 import { loadConfig } from '../../src/core/config.js';
 import type { CommandResult, CommandRunner } from '../../src/core/exec.js';
 import type { GitClient } from '../../src/core/git.js';
@@ -14,6 +17,7 @@ import {
   COPILOT_INSTRUCTIONS_START,
 } from '../../src/init/templates.js';
 
+const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
@@ -23,6 +27,7 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -456,6 +461,18 @@ describe('init', () => {
     };
     expect(settings['chat.tools.terminal.autoApprove']['./scripts/verify.sh']).toBe(true);
     expect(settings['chat.tools.terminal.autoApprove']['copilot-deliver checkpoint']).toBe(true);
+    expect(
+      settings['chat.tools.terminal.autoApprove']['./node_modules/.bin/copilot-deliver checkpoint'],
+    ).toBe(true);
+    expect(
+      settings['chat.tools.terminal.autoApprove']['./node_modules/.bin/copilot-deliver verify'],
+    ).toBe(true);
+    expect(
+      settings['chat.tools.terminal.autoApprove']['./node_modules/.bin/copilot-deliver audit'],
+    ).toBe(true);
+    expect(
+      settings['chat.tools.terminal.autoApprove']['./node_modules/.bin/copilot-deliver evidence'],
+    ).toBe(true);
     expect(settings['chat.tools.terminal.autoApprove']['git push']).toBe(false);
     expect(settings['chat.tools.terminal.autoApprove']['rm -rf']).toBe(false);
     expect(settings['chat.tools.terminal.autoApprove']['.env']).toBe(false);
@@ -504,14 +521,20 @@ describe('init', () => {
       expect(skill).toMatch(/^description:\s+.+$/m);
     }
 
-    // CI workflow pins copilot-deliver@0.1.0 and documents Rulesets trust boundary
+    // CI workflow uses local-first resolution and documents Rulesets trust boundary + devDependency note
     const workflow = await readFile(
       path.join(cwd, '.github', 'workflows', 'copilot-deliver-ci.yml'),
       'utf8',
     );
-    expect(workflow).toContain('npx --yes copilot-deliver@0.1.0 audit');
-    expect(workflow).toContain('npx --yes copilot-deliver@0.1.0 verify');
+    expect(workflow).not.toContain('npx --yes copilot-deliver@0.1.0');
+    expect(workflow).toContain('./node_modules/.bin/copilot-deliver audit');
+    expect(workflow).toContain('pnpm exec copilot-deliver audit');
+    expect(workflow).toContain('npx --no-install copilot-deliver audit');
+    expect(workflow).toContain('./node_modules/.bin/copilot-deliver verify');
+    expect(workflow).toContain('npx --no-install copilot-deliver evidence');
     expect(workflow).toMatch(/Rulesets/i);
+    expect(workflow).toContain('devDependency');
+    expect(workflow).toContain('github:Torres7707/copilot-deliver');
 
     // Spec template parses cleanly with AC-1, AC-2, outOfScope, contractSection
     const specRaw = await readFile(path.join(cwd, 'docs', 'specs', '_template.md'), 'utf8');
@@ -584,10 +607,37 @@ describe('init', () => {
         },
       }),
     });
-    expect(doctorReport.checks.find((c) => c.id === 'codeowners')?.status).toBe('pass');
+    const codeownersCheck = doctorReport.checks.find((c) => c.id === 'codeowners');
+    expect(codeownersCheck?.status).toBe('warn');
+    expect(codeownersCheck?.details?.placeholderOwners).toEqual(['@your-org/maintainers']);
     expect(doctorReport.checks.find((c) => c.id === 'config')?.status).toBe('pass');
     expect(doctorReport.modes.every((m) => m.ready)).toBe(true);
     expect(doctorReport.ok).toBe(true);
+
+    // Replacing placeholder owner with real handle makes CODEOWNERS check pass
+    const codeownersPath = path.join(cwd, '.github', 'CODEOWNERS');
+    const updatedCodeowners = (await readFile(codeownersPath, 'utf8')).replaceAll(
+      '@your-org/maintainers',
+      '@acme/maintainers',
+    );
+    await writeFile(codeownersPath, updatedCodeowners, 'utf8');
+    const doctorAfterReplace = await runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      commandRunner: fakeRunner,
+      git: fakeGit,
+      github: new MockGitHubClient({
+        authenticated: true,
+        branchProtection: {
+          branch: 'main',
+          protected: true,
+          requiresPullRequest: true,
+          requiresStatusChecks: true,
+          requiresCodeOwnerReviews: true,
+        },
+      }),
+    });
+    expect(doctorAfterReplace.checks.find((c) => c.id === 'codeowners')?.status).toBe('pass');
   });
 
   it('never overwrites an existing custom .vscode/settings.json and writes recommended settings side-by-side', async () => {
@@ -635,5 +685,174 @@ describe('init', () => {
     ) as { 'chat.tools.terminal.autoApprove': Record<string, boolean> };
     expect(settings['chat.tools.terminal.autoApprove']['npm run lint']).toBe(true);
     expect(settings['chat.tools.terminal.autoApprove']['npm run test']).toBeUndefined();
+  });
+
+  it('executes generated verify.sh and hooks.json local-first commands preserving stdin JSON and exit codes', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(path.join(cwd, 'package.json'), JSON.stringify({ name: 'exec-app' }), 'utf8');
+    const res = await runInit({ cwd, yes: true });
+    expect(res.ok).toBe(true);
+
+    const verifyScript = path.join(cwd, 'scripts', 'verify.sh');
+    const hooksConfig = JSON.parse(
+      await readFile(path.join(cwd, '.github', 'hooks', 'hooks.json'), 'utf8'),
+    ) as { hooks: { preToolUse: Array<{ command: string }> } };
+    const preToolCmd = hooksConfig.hooks.preToolUse[0]?.command ?? '';
+    expect(preToolCmd).toContain('</dev/null >/dev/null 2>&1');
+    expect(await readFile(verifyScript, 'utf8')).not.toContain('npx copilot-deliver');
+
+    // 1. No binary available -> verify.sh exits 127 with clear install error
+    let missingCode = 0;
+    let missingStderr = '';
+    try {
+      await execFileAsync('bash', [verifyScript], { cwd, env: { PATH: '/usr/bin:/bin' } });
+    } catch (err) {
+      const e = err as { code?: number; stderr?: string };
+      missingCode = e.code ?? 0;
+      missingStderr = e.stderr ?? '';
+    }
+    expect(missingCode).toBe(127);
+    expect(missingStderr).toContain('copilot-deliver executable not found');
+
+    // 2. Local ./node_modules/.bin/copilot-deliver -> verify.sh runs audit then verify "$@"
+    const binDir = path.join(cwd, 'node_modules', '.bin');
+    await mkdir(binDir, { recursive: true });
+    const logFile = path.join(cwd, 'calls.log');
+    const stubBin = path.join(binDir, 'copilot-deliver');
+    await writeFile(
+      stubBin,
+      [
+        '#!/usr/bin/env bash',
+        `echo "ARGS:$*" >> "${logFile}"`,
+        'if [ "$1" = "hook-pre-tool" ]; then',
+        '  INPUT=$(cat)',
+        `  echo "STDIN:$INPUT" >> "${logFile}"`,
+        '  if [[ "$INPUT" == *"DENY_ME"* ]]; then exit 2; fi',
+        '  exit 0',
+        'fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(stubBin, 0o755);
+
+    await execFileAsync('bash', [verifyScript, '--canary'], { cwd });
+    const verifyCalls = await readFile(logFile, 'utf8');
+    expect(verifyCalls).toBe('ARGS:audit\nARGS:verify --canary\n');
+
+    // hooks.json preserves stdin JSON and exit codes 0 and 2 via local bin
+    const hookAllow = await execFileAsync('sh', ['-c', `printf '{"tool":"edit_file"}' | (${preToolCmd})`], {
+      cwd,
+    });
+    expect(hookAllow.stderr).toBe('');
+    let denyCode = 0;
+    try {
+      await execFileAsync('sh', ['-c', `printf '{"tool":"DENY_ME"}' | (${preToolCmd})`], { cwd });
+    } catch (err) {
+      denyCode = (err as { code?: number }).code ?? 0;
+    }
+    expect(denyCode).toBe(2);
+    expect(await readFile(logFile, 'utf8')).toContain('STDIN:{"tool":"DENY_ME"}');
+
+    // 3. pnpm exec fallback: --version probe redirects </dev/null >/dev/null 2>&1 so JSON stdin reaches hook-pre-tool intact
+    await rm(stubBin);
+    const fakePathDir = path.join(cwd, 'fake-path');
+    await mkdir(fakePathDir, { recursive: true });
+    const pnpmLog = path.join(cwd, 'pnpm-calls.log');
+    const fakePnpm = path.join(fakePathDir, 'pnpm');
+    await writeFile(
+      fakePnpm,
+      [
+        '#!/usr/bin/env bash',
+        'if [ "$1" = "exec" ] && [ "$2" = "copilot-deliver" ] && [ "$3" = "--version" ]; then',
+        '  # Read stdin to prove probe redirected </dev/null',
+        '  PROBE_IN=$(cat)',
+        `  echo "PROBE_STDIN:$PROBE_IN" >> "${pnpmLog}"`,
+        '  echo "0.1.1"',
+        '  exit 0',
+        'fi',
+        'if [ "$1" = "exec" ] && [ "$2" = "copilot-deliver" ] && [ "$3" = "hook-pre-tool" ]; then',
+        '  HOOK_IN=$(cat)',
+        `  echo "HOOK_STDIN:$HOOK_IN" >> "${pnpmLog}"`,
+        '  exit 2',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(fakePnpm, 0o755);
+
+    let pnpmDenyCode = 0;
+    try {
+      await execFileAsync('sh', ['-c', `printf '{"tool_name":"edit_file"}' | (${preToolCmd})`], {
+        cwd,
+        env: { PATH: `${fakePathDir}:/usr/bin:/bin` },
+      });
+    } catch (err) {
+      pnpmDenyCode = (err as { code?: number }).code ?? 0;
+    }
+    expect(pnpmDenyCode).toBe(2);
+    expect(await readFile(pnpmLog, 'utf8')).toBe(
+      'PROBE_STDIN:\nHOOK_STDIN:{"tool_name":"edit_file"}\n',
+    );
+  });
+
+  it('prints clear refusal and starter guidance in non-JSON empty-dir init and warning summaries otherwise', async () => {
+    const emptyDir = await makeTempDir();
+    let stdout = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+
+    const emptyCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', emptyDir]);
+    expect(emptyCode).toBe(1);
+    expect(stdout).toContain(`Refused: no package.json found in ${emptyDir}.`);
+    expect(stdout).not.toContain('Applied 0 init action(s).');
+    expect(stdout).toContain('Vite');
+    expect(stdout).toContain('Next.js');
+    expect(stdout).toContain('Nuxt');
+    expect(stdout).toContain('SvelteKit');
+    expect(stdout).toContain('Open-WC');
+
+    // Non-JSON dry-run prints Planned summary and any warnings
+    const appDir = await makeTempDir();
+    await writeFile(
+      path.join(appDir, 'package.json'),
+      JSON.stringify({ name: 'warn-app', devDependencies: { typescript: '^5.0.0' } }),
+      'utf8',
+    );
+    stdout = '';
+    const dryCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', appDir, '--dry-run']);
+    expect(dryCode).toBe(0);
+    expect(stdout).toContain('Planned 17 init action(s).');
+    expect(stdout).toContain('Warning:');
+    expect(stdout).toMatch(/TypeScript/i);
+
+    // Non-JSON apply reports written and skipped counts
+    stdout = '';
+    const applyCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', appDir, '--yes']);
+    expect(applyCode).toBe(0);
+    expect(stdout).toContain('Applied 17 init action(s) (0 skipped).');
+
+    // Non-JSON aborted init (custom existing .vscode/settings.json without --yes in non-TTY)
+    const abortDir = await makeTempDir();
+    await writeFile(path.join(abortDir, 'package.json'), JSON.stringify({ name: 'abort-app' }), 'utf8');
+    const origStdinTty = process.stdin.isTTY;
+    const origStdoutTty = process.stdout.isTTY;
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
+    try {
+      stdout = '';
+      const abortCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', abortDir]);
+      expect(abortCode).toBe(1);
+      expect(stdout).toContain('Aborted init (17 action(s) planned, 0 applied).');
+      expect(stdout).toContain('Warning:');
+    } finally {
+      Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
+      Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
+    }
   });
 });

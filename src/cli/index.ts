@@ -25,7 +25,7 @@ import { runDelivery, runWatch } from '../runner/index.js';
 import { runVerify } from '../verify/index.js';
 import { z } from 'zod';
 
-const PACKAGE_VERSION = '0.1.0';
+const PACKAGE_VERSION = '0.1.1';
 
 function parseContractType(value: string): ContractType {
   const parsed = ContractTypeSchema.safeParse(value);
@@ -194,10 +194,26 @@ export function createProgram(): Command {
         });
         if (opts.json) {
           writeJson(result);
+        } else if (!result.plan.hasPackageJson) {
+          process.stdout.write(`Refused: no package.json found in ${result.plan.cwd}.\n`);
+          for (const warning of result.plan.warnings) {
+            process.stdout.write(`${warning}\n`);
+          }
         } else {
-          process.stdout.write(
-            `${result.dryRun ? 'Planned' : 'Applied'} ${result.plan.actions.length} init action(s).\n`,
-          );
+          if (result.dryRun) {
+            process.stdout.write(`Planned ${result.plan.actions.length} init action(s).\n`);
+          } else if (result.ok) {
+            process.stdout.write(
+              `Applied ${result.writtenFiles.length} init action(s) (${result.skippedFiles.length} skipped).\n`,
+            );
+          } else {
+            process.stdout.write(
+              `Aborted init (${result.plan.actions.length} action(s) planned, 0 applied).\n`,
+            );
+          }
+          for (const warning of result.plan.warnings) {
+            process.stdout.write(`Warning: ${warning}\n`);
+          }
         }
         setExitCode(result.ok ? 0 : 1);
       },
@@ -210,6 +226,11 @@ export function createProgram(): Command {
     .option('--base <ref>', 'Base git reference (default: origin/main)')
     .option('--head <ref>', 'Head git reference (default: HEAD)')
     .option('--mode <mode>', 'Audit mode (enforce|observe)')
+    .option(
+      '--bootstrap',
+      'Downgrade missing base-ref config and newly added governance files to warnings while keeping anti-cheat rules fatal',
+    )
+    .option('--allow-missing-base-config', 'Alias for --bootstrap')
     .option('--config <path>', 'Path to configuration file')
     .option('--json', 'Output JSON report')
     .action(
@@ -218,6 +239,8 @@ export function createProgram(): Command {
         base?: string;
         head?: string;
         mode?: string;
+        bootstrap?: boolean;
+        allowMissingBaseConfig?: boolean;
         config?: string;
         json?: boolean;
       }) => {
@@ -226,14 +249,24 @@ export function createProgram(): Command {
           base: opts.base,
           head: opts.head,
           mode: opts.mode ? parseMode(opts.mode) : undefined,
+          bootstrap: Boolean(opts.bootstrap || opts.allowMissingBaseConfig),
           configPath: opts.config,
         });
         if (opts.json) {
           writeJson(report);
         } else {
+          const bootstrapSuffix = report.bootstrap ? ', bootstrap=true' : '';
           process.stdout.write(
-            `Audit ${report.ok ? 'passed' : 'failed'} (${report.findings.length} finding(s), mode=${report.mode}).\n`,
+            `Audit ${report.ok ? 'passed' : 'failed'} (${report.findings.length} finding(s), mode=${report.mode}, antiCheatOk=${report.antiCheatOk}${bootstrapSuffix}).\n`,
           );
+          for (const finding of report.findings) {
+            const location = finding.path ? ` (${finding.path})` : '';
+            const waived = finding.waived ? ' [waived]' : '';
+            const findingClass = finding.findingClass ?? 'anti-cheat';
+            process.stdout.write(
+              `  [${finding.severity.toUpperCase()}][${findingClass}] ${finding.rule}${location}${waived}: ${finding.message}\n`,
+            );
+          }
         }
         setExitCode(report.ok ? 0 : 1);
       },

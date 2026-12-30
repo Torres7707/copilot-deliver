@@ -150,6 +150,9 @@ function failingVerify(cwd: string, stderr: string): VerifyReport {
 function passingAudit(): AuditReport {
   return {
     ok: true,
+    antiCheatOk: true,
+    governanceOk: true,
+    bootstrap: false,
     mode: 'enforce',
     baseRef: 'main',
     headRef: 'HEAD',
@@ -158,6 +161,10 @@ function passingAudit(): AuditReport {
     activeWaivers: [],
     expiredWaivers: [],
     findings: [],
+    findingsByClass: {
+      antiCheat: [],
+      governance: [],
+    },
   };
 }
 
@@ -698,6 +705,96 @@ describe('runDelivery pipeline', () => {
     await expect(
       access(path.join(repoRoot, '.copilot-deliver/state')),
     ).rejects.toThrow();
+  });
+
+  it('runs CLI run --driver mock --dry-run and full offline run end-to-end without pushing or running apiGen', async () => {
+    const { runCli } = await import('../../src/cli/index.js');
+    const { vi } = await import('vitest');
+    const { repoRoot, specFile } = await createTempRepo({
+      version: 1,
+      commands: {
+        apiGen: 'node -e "process.exit(99)"',
+      },
+      contract: {
+        type: 'generated-from-schema',
+        apiGenCommand: 'node -e "process.exit(99)"',
+      },
+    });
+    // Configure a bogus origin remote to prove offline mock mode never runs git push.
+    await runOrThrow(repoRoot, 'git', ['remote', 'add', 'origin', 'https://example.invalid/repo.git']);
+
+    let stdout = '';
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    try {
+      const dryCode = await runCli([
+        'node',
+        'copilot-deliver',
+        'run',
+        specFile,
+        '--cwd',
+        repoRoot,
+        '--driver',
+        'mock',
+        '--dry-run',
+        '--json',
+      ]);
+      expect(dryCode).toBe(0);
+      const dryPayload = JSON.parse(stdout) as { ok: boolean; status: string };
+      expect(dryPayload.ok).toBe(true);
+      expect(dryPayload.status).toBe('succeeded');
+
+      stdout = '';
+      const fullCode = await runCli([
+        'node',
+        'copilot-deliver',
+        'run',
+        specFile,
+        '--cwd',
+        repoRoot,
+        '--driver',
+        'mock',
+        '--json',
+      ]);
+      expect(fullCode).toBe(0);
+      const fullPayload = JSON.parse(stdout) as {
+        ok: boolean;
+        status: string;
+        state: { worktreePath: string };
+      };
+      expect(fullPayload.ok).toBe(true);
+      expect(fullPayload.status).toBe('succeeded');
+
+      const wtHead = await git.getHeadSha(fullPayload.state.worktreePath);
+      const manifestRaw = await readFile(
+        path.join(fullPayload.state.worktreePath, '.copilot-deliver', 'evidence', 'evidence.json'),
+        'utf8',
+      );
+      const manifest = JSON.parse(manifestRaw) as {
+        commitSha: string;
+        entries: Array<{ id: string; status: string; tests: string[] }>;
+      };
+      expect(manifest.commitSha).toBe(wtHead);
+      expect(manifest.entries.map((e) => e.id)).toEqual(['AC-1', 'AC-2']);
+      expect(manifest.entries.every((e) => e.status === 'verified')).toBe(true);
+      expect(manifest.entries[0]?.tests).toEqual(['[mock-driver] AC-1']);
+
+      const tableRaw = await readFile(
+        path.join(
+          fullPayload.state.worktreePath,
+          '.copilot-deliver',
+          'evidence',
+          'pr-evidence-table.md',
+        ),
+        'utf8',
+      );
+      expect(tableRaw).toContain('Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is verified.');
+      expect(tableRaw).toContain('_Pending read-only verifier_');
+    } finally {
+      writeSpy.mockRestore();
+    }
   });
 
   it('persists, lists, and matches active run state atomically', async () => {

@@ -83,6 +83,37 @@ describe('copilot-driver', () => {
     expect(result.stdout).toBe('0:verifier');
   });
 
+  it('emits valid Stage 0-3 default responses out of the box when no responses or handler are provided', async () => {
+    const driver = new MockCopilotDriver();
+
+    const s0 = await driver.invoke({ prompt: 'deliver-spec-seams', cwd: '/repo', runId: 'r1', stage: 0 });
+    expect(Stage0VerdictSchema.parse(JSON.parse(s0.stdout)).status).toBe('clear');
+    expect(s0.checkpoint?.status).toBe('clear');
+    expect(s0.sessionId).toBe('mock-session-r1');
+
+    const s1 = await driver.invoke({ prompt: 'stage 1', cwd: '/repo', runId: 'r1', stage: 1 });
+    expect(s1.checkpoint?.status).toBe('done');
+    expect(JSON.parse(s1.stdout)).toMatchObject({ status: 'done', stage: 1 });
+
+    const s2 = await driver.invoke({ prompt: 'stage 2', cwd: '/repo', runId: 'r1', stage: 2 });
+    expect(s2.checkpoint?.status).toBe('done');
+    expect(JSON.parse(s2.stdout)).toMatchObject({ status: 'done', stage: 2 });
+
+    const s3 = await driver.invoke({
+      prompt: 'verify',
+      cwd: '/repo',
+      runId: 'r1',
+      agent: 'deliver-verifier',
+    });
+    expect(s3.stdout).toContain('Verdict: APPROVE');
+    expect(s3.checkpoint?.verifierSummary).toContain('Verdict: APPROVE');
+
+    // defaultResponses: false restores empty stdout behavior
+    const silentDriver = new MockCopilotDriver({ defaultResponses: false });
+    const empty = await silentDriver.invoke({ prompt: 'stage 0', cwd: '/repo', stage: 0 });
+    expect(empty.stdout).toBe('');
+  });
+
   it('extracts sessionId and checks version in CliCopilotDriver via CommandRunner', async () => {
     const seen: Array<{ cmd: string; args: string[] }> = [];
     const fakeRunner: CommandRunner = {

@@ -634,6 +634,25 @@ async function checkBranchProtection(
   }
 }
 
+const PLACEHOLDER_CODEOWNER_PATTERNS: readonly RegExp[] = [
+  /^@?<[^>]+>(?:\/.+)?$/,
+  /^@your[-_](?:org|handle|username|user|team|name|company|group|maintainers?)(?:\/.*)?$/i,
+  /^@my[-_](?:org|team|group|company)(?:\/.*)?$/i,
+  /^@(?:org|team|company)[-_]name(?:\/.*)?$/i,
+  /^@placeholder(?:[-_a-z0-9]*)?(?:\/.*)?$/i,
+  /^@example(?:[-_a-z0-9]*)?(?:\/.*)?$/i,
+  /^@(?:changeme|change[-_]me|replace[-_]me|todo|tbd)(?:\/.*)?$/i,
+  /^[^\s@]+@example\.(?:com|org|net)$/i,
+];
+
+export function isPlaceholderCodeowner(owner: string): boolean {
+  const trimmed = owner.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return PLACEHOLDER_CODEOWNER_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 async function checkCodeowners(cwd: string): Promise<DoctorCheckItem> {
   let foundRelativePath: string | null = null;
   let content: string | null = null;
@@ -672,23 +691,46 @@ async function checkCodeowners(cwd: string): Promise<DoctorCheckItem> {
     }
   }
 
-  if (uncoveredPaths.length === 0) {
+  const placeholderOwners = [
+    ...new Set(
+      rules
+        .flatMap((rule) => rule.owners)
+        .filter((owner) => isPlaceholderCodeowner(owner)),
+    ),
+  ];
+
+  if (uncoveredPaths.length > 0) {
     return {
       id: 'codeowners',
       name: 'CODEOWNERS coverage',
-      status: 'pass',
-      summary: `${foundRelativePath} covers all critical paths`,
-      details: { path: foundRelativePath, uncoveredPaths: [] },
+      status: 'warn',
+      summary: `${foundRelativePath} is missing coverage for: ${uncoveredPaths.join(', ')}`,
+      remediation: `Add owner entries in ${foundRelativePath} for: ${uncoveredPaths.join(', ')} (or run \`copilot-deliver init\`).`,
+      details: {
+        path: foundRelativePath,
+        uncoveredPaths,
+        ...(placeholderOwners.length > 0 ? { placeholderOwners } : {}),
+      },
+    };
+  }
+
+  if (placeholderOwners.length > 0) {
+    return {
+      id: 'codeowners',
+      name: 'CODEOWNERS coverage',
+      status: 'warn',
+      summary: `${foundRelativePath} contains placeholder owner(s): ${placeholderOwners.join(', ')}`,
+      remediation: `Replace placeholder owner(s) in ${foundRelativePath} with real GitHub team or maintainer handles (for example @acme/platform).`,
+      details: { path: foundRelativePath, uncoveredPaths: [], placeholderOwners },
     };
   }
 
   return {
     id: 'codeowners',
     name: 'CODEOWNERS coverage',
-    status: 'warn',
-    summary: `${foundRelativePath} is missing coverage for: ${uncoveredPaths.join(', ')}`,
-    remediation: `Add owner entries in ${foundRelativePath} for: ${uncoveredPaths.join(', ')} (or run \`copilot-deliver init\`).`,
-    details: { path: foundRelativePath, uncoveredPaths },
+    status: 'pass',
+    summary: `${foundRelativePath} covers all critical paths`,
+    details: { path: foundRelativePath, uncoveredPaths: [] },
   };
 }
 

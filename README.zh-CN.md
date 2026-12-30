@@ -34,12 +34,13 @@ spec / issue
 | --- | --- | --- | --- |
 | `vscode-agent` | **是**（`runner.driver`） | `code -r/-n` 打开 worktree，`code chat -m <mode> -a <file> -` 通过 stdin 传入长提示词，等待 `.copilot-deliver/stages/` checkpoint 或 `.copilot-deliver/signals/` stop 信号 | VS Code CLI（`code chat --mode`）+ `.github/hooks/hooks.json` |
 | `copilot-cli` | 可选（`--driver copilot-cli`，别名 `cli`） | 无头调用 `copilot -p <prompt> -s --agent --model --allow-tool --deny-tool --resume=<id>` | 可选 `copilot` 二进制（缺失时 `doctor` 报 `skip`，永不失败） |
-| `mock` | 离线测试（`--driver mock`） | `MockCopilotDriver` / `MockAgentDriver` | 无 |
+| `mock` | 离线测试（`--driver mock`） | 内置 Stage 0–3 默认响应（`MockCopilotDriver` / `MockAgentDriver`）、模拟 verify/evidence、真实 `audit`、不触发 GitHub/push | 无 |
 
 ## 信任边界
 
-- **基于基线分支的治理配置**：`audit` 与 `verify`（本地与 CI 均适用）优先从可信基线（`origin/main` 或 merge-base）读取 `.copilot-deliver.json` 与限时 `waivers`。`audit` 默认包含未提交的工作区变更，且在 `enforce` 模式下拒绝仅存在于工作区的自批豁免或 `mode: observe` 降级。
-- **IDE `preToolUse` 钩子守卫**：`.github/hooks/hooks.json` 调用 `copilot-deliver hook-pre-tool`（拒绝时退出码 `2`，畸形 JSON 输入 fail-closed），采用严格只读白名单：拦截所有非只读工具（含 `apply_patch`、`uri`、`..` 穿越与 `file://` URI）修改受保护路径、对 `.env*`（放行 `.env.example`）的读写与搜索、危险 `git` 命令（`push`、`reset --hard`、`branch -f/-D`、`apply`、`stash pop/drop/clear`）、删除受保护祖先目录以及涉及受保护路径的脚本/解释器命令。
+- **基于基线分支的治理配置与首 PR `--bootstrap`**：`audit` 与 `verify`（本地与 CI 均适用）优先从可信基线（`origin/main` 或 merge-base）读取 `.copilot-deliver.json` 与限时 `waivers`。`audit` 默认包含未提交的工作区变更，且在 `enforce` 模式下拒绝仅存在于工作区的自批豁免或 `mode: observe` 降级。在基线分支尚无 `.copilot-deliver.json` 的首个交付 PR 上，可传入 `audit --bootstrap`（别名 `--allow-missing-base-config`）将 `config-not-at-base-ref` 与新增（`A`）治理文件降级为警告，同时所有反作弊规则仍保持致命；一旦基线已存在配置文件，`--bootstrap` 自动失效。输出包含 `antiCheatOk`、`governanceOk`、`findingsByClass`（`antiCheat` / `governance`）以及 fail-closed 的 `evaluateAuditGate(report, { allowGovernanceOnly })`。
+- **新增 `tests/e2e/**` 测试放行与 MSW 忽略**：`audit` 与 `hook-pre-tool` 仅对新增的 `tests/e2e/**` 测试文件免除 `protected-path-modified`（修改/删除/重命名已有文件、非测试文件与红线治理路径仍严格拦截，AST 五项指标依然会捕获新增 E2E 测试中的 `.skip`、`.only`、`.todo` 与抑制注释）。自动生成的 `**/mockServiceWorker.js` 不触发 `suppression-comments-increased`。
+- **IDE `preToolUse` 钩子守卫**：`.github/hooks/hooks.json` 优先使用本地 `./node_modules/.bin/copilot-deliver`（依次回退至 `pnpm exec`、`npx --no-install`、全局 `copilot-deliver`，版本探针均重定向 `</dev/null >/dev/null 2>&1` 绝不吞掉 stdin JSON）调用 `hook-pre-tool`（拒绝时退出码 `2`，畸形 JSON 输入 fail-closed），拦截所有非只读工具修改受保护路径、对 `.env*`（放行 `.env.example`）的读写与搜索、危险 `git` 命令、删除受保护祖先目录以及涉及受保护路径的脚本/解释器命令。
 - **受信任 Issue 回复鉴权**：`watch` 仅在回复者属于 `runner.allowedAnswerAuthors`（如已配置）或为 Issue 作者本人时才自动恢复等待澄清的任务，忽略第三方无关评论。
 - **单仓库边界 vs GitHub Rulesets**：本地钩子与脚本可防误改；生产级防作弊必须配合 GitHub Rulesets / 分支保护、`CODEOWNERS` 审查和 CI 固定版本校验。
 - **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、`model-policy: required`、只读工具及独立模型。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
@@ -61,15 +62,19 @@ spec / issue
 
 ## 快速开始
 
-### 从源码构建与体检
+### 安装与构建
+
+`copilot-deliver` 提供包管理器无关的 `prepare` 脚本（`tsc -p tsconfig.build.json`）与带类型声明的条件导出（包含支持 Playwright 元组配置 `['copilot-deliver/playwright-reporter', { outputFile: '.copilot-deliver/evidence/playwright-raw.json' }]` 的 `copilot-deliver/playwright-reporter` 默认/具名导出），可直接从 GitHub 或 npm 安装为 `devDependency`：
 
 ```sh
+pnpm add -D github:Torres7707/copilot-deliver
+# 或从源码构建：
 pnpm install --frozen-lockfile
 pnpm build
 node dist/bin/copilot-deliver.js doctor
 ```
 
-`doctor` 会输出三档模式就绪度（`vscode-ui`、`vscode-agent`、`copilot-cli`）。缺失 `code` 仅给出警告（`vscode-ui` 仍为 `READY`，整体 `ok: true`）；缺失 `copilot` 显示为 `skip`，绝不会导致体检失败。
+`doctor` 会输出三档模式就绪度（`vscode-ui`、`vscode-agent`、`copilot-cli`）。缺失 `code` 仅给出警告（`vscode-ui` 仍为 `READY`，整体 `ok: true`）；缺失 `copilot` 显示为 `skip`，绝不会导致体检失败；若 `.github/CODEOWNERS` 仍包含占位属主（如 `@your-org/maintainers`），`doctor` 会给出警告提示替换。
 
 ### 初始化目标仓库
 
@@ -109,7 +114,7 @@ copilot-deliver watch --once --label ready-for-ai
 | --- | --- | --- |
 | `doctor` | 输出 `vscode-ui`、`vscode-agent`、`copilot-cli` 三档就绪报告 | `--cwd`, `--json`（`0` 正常 / `1` 必需项失败） |
 | `init` | 规划并脚手架配置、`.github/` 资产、hooks 与安全 `.vscode/settings*.json` | `--cwd`, `--yes`, `--dry-run`, `--force`, `--contract`, `--json` |
-| `audit` | 零配置 L0 反作弊 diff 审计（对比基线） | `--cwd`, `--base`, `--head`, `--mode`, `--config`, `--json` |
+| `audit` | 零配置 L0 反作弊 diff 审计（对比基线） | `--cwd`, `--base`, `--head`, `--mode`, `--bootstrap`, `--allow-missing-base-config`, `--config`, `--json` |
 | `verify` | 执行冻结验证命令，禁止静默跳过并支持 `--canary` 负向探针 | `--cwd`, `--canary`, `--canary-file`, `--config`, `--json` |
 | `evidence` | 生成 `evidence.json` 与 PR 追溯表（绑定 `AC-*`、测试、截图哈希与 axe） | `--cwd`, `--spec`, `--playwright-report`, `--axe-report`, `--output`, `--commit-sha`, `--json` |
 | `run <spec-or-issue>` | 在隔离 git worktree 中执行 4 阶段交付流水线 | `--cwd`, `--resume`, `--answer`, `--driver`, `--config`, `--dry-run`, `--json` |
@@ -140,7 +145,7 @@ copilot-deliver watch --once --label ready-for-ai
     deliver-implement-guard/SKILL.md               # 原创 MIT 双循环 TDD 与熔断技能
     deliver-pr-verifier/SKILL.md                   # 原创 MIT 只读 PR 审查技能
   workflows/
-    copilot-deliver-ci.yml                         # 固定版本 CI 模板与 Rulesets 提醒
+    copilot-deliver-ci.yml                         # 本地优先 CI 模板与 Rulesets 提醒
 .vscode/
   settings.json                                    # 安全 autoApprove（若已存在则输出 .recommended.json）
 docs/

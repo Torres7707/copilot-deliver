@@ -24,10 +24,17 @@ import {
 import { ConfigError, ExternalToolError, TrustBoundaryError } from '../core/errors.js';
 import { NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient, type GitClient } from '../core/git.js';
-import { GhCliGitHubClient } from '../core/github-client.js';
+import { GhCliGitHubClient, MockGitHubClient } from '../core/github-client.js';
 import { LocalWorktreeRuntime, type WorktreeHandle } from '../core/runtime-adapter.js';
 import { type ParsedSpec, parseSpecMarkdown } from '../core/spec-parser.js';
-import { runEvidence } from '../evidence/index.js';
+import {
+  type EvidenceAcEntry,
+  type EvidenceManifest,
+  EvidenceManifestSchema,
+  type EvidenceResult,
+  renderEvidenceMarkdownTable,
+  runEvidence,
+} from '../evidence/index.js';
 import { type VerifyReport, runVerify } from '../verify/index.js';
 import { type BlockedProblemType, writeBlockedFile } from './blocked.js';
 import { fingerprintError } from './fingerprint.js';
@@ -676,9 +683,75 @@ function createEmptyVerifyReport(cwd: string): VerifyReport {
   return { ok: true, cwd, stages: [] };
 }
 
+function createMockVerifyReport(cwd: string, acCount: number): VerifyReport {
+  return {
+    ok: true,
+    cwd,
+    testsRun: Math.max(1, acCount),
+    stages: [
+      {
+        name: 'mock-verify',
+        command: 'mock-driver (simulated verification)',
+        passed: true,
+        exitCode: 0,
+        durationMs: 0,
+      },
+    ],
+  };
+}
+
+async function runOfflineMockEvidence(params: {
+  worktreePath: string;
+  specPath: string;
+  spec: ParsedSpec;
+  outputDir: string;
+  git: GitClient;
+}): Promise<EvidenceResult> {
+  const commitSha = await params.git.getHeadSha(params.worktreePath);
+  const entries: EvidenceAcEntry[] = params.spec.acceptanceCriteria.map((ac) => ({
+    id: ac.id,
+    description: ac.description,
+    status: 'verified',
+    tests: [`[mock-driver] ${ac.id}`],
+    screenshots: [],
+    axeViolations: 0,
+    notes: 'Simulated offline mock-driver evidence (no real E2E browser run).',
+  }));
+  const summary = {
+    total: entries.length,
+    verified: entries.length,
+    failed: 0,
+    unverified: 0,
+  };
+  const relSpec = path.relative(params.worktreePath, params.specPath).replaceAll('\\', '/');
+  const manifest: EvidenceManifest = EvidenceManifestSchema.parse({
+    version: 1,
+    specPath:
+      relSpec.length > 0 && !relSpec.startsWith('..') && !path.isAbsolute(relSpec)
+        ? relSpec
+        : params.specPath,
+    specSlug: params.spec.slug,
+    commitSha,
+    generatedAt: nowIso(),
+    entries,
+    summary,
+  });
+  const markdownTable = renderEvidenceMarkdownTable(manifest.entries);
+  const outputDir = path.resolve(params.worktreePath, params.outputDir);
+  await mkdir(outputDir, { recursive: true });
+  const manifestPath = path.join(outputDir, 'evidence.json');
+  const markdownPath = path.join(outputDir, 'pr-evidence-table.md');
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  await writeFile(markdownPath, markdownTable, 'utf8');
+  return { ok: true, manifestPath, markdownTable, manifest };
+}
+
 function createEmptyAuditReport(baseRef: string): AuditReport {
   return {
     ok: true,
+    antiCheatOk: true,
+    governanceOk: true,
+    bootstrap: false,
     mode: 'enforce',
     baseRef,
     headRef: 'HEAD',
@@ -687,6 +760,10 @@ function createEmptyAuditReport(baseRef: string): AuditReport {
     activeWaivers: [],
     expiredWaivers: [],
     findings: [],
+    findingsByClass: {
+      antiCheat: [],
+      governance: [],
+    },
   };
 }
 
@@ -694,11 +771,8 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   const cwd = options.cwd ?? process.cwd();
   const commandRunner = options.commandRunner ?? new NodeCommandRunner();
   const git = options.git ?? new ExecGitClient(commandRunner);
-  const github = options.github ?? new GhCliGitHubClient(commandRunner);
   const runtime = options.runtime ?? new LocalWorktreeRuntime(git);
-  const runVerifyFn = options.runVerifyFn ?? runVerify;
   const runAuditFn = options.runAuditFn ?? runAudit;
-  const runEvidenceFn = options.runEvidenceFn ?? runEvidence;
 
   if (!(await git.isGitRepo(cwd))) {
     throw new ConfigError(`Directory is not a git repository: ${cwd}`, { cwd });
@@ -714,6 +788,12 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
       },
     );
   }
+  const offlineMockMode =
+    !options.copilotDriver &&
+    (options.driver === 'mock' || (!options.driver && config.runner.driver === 'mock'));
+  const github =
+    options.github ??
+    (offlineMockMode ? new MockGitHubClient() : new GhCliGitHubClient(commandRunner));
   const copilotDriver =
     options.copilotDriver ?? resolveDefaultDriver(options.driver, config, commandRunner);
   const resolved = await resolveSpecInput(cwd, repoRoot, options.input, github);
@@ -861,7 +941,7 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
       );
     }
 
-    if ((await git.getRemoteUrl(repoRoot)) !== null) {
+    if (!offlineMockMode && (await git.getRemoteUrl(repoRoot)) !== null) {
       await git.pushBranch(worktree.path, worktree.branch, true);
     }
 
@@ -991,7 +1071,7 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   await persistState();
 
   const apiGenCommand = config.commands.apiGen ?? config.contract.apiGenCommand;
-  if (apiGenCommand) {
+  if (!offlineMockMode && apiGenCommand) {
     const apiGenResult = await commandRunner.runShell(apiGenCommand, { cwd: worktree.path });
     if (apiGenResult.exitCode !== 0) {
       const errorOutput =
@@ -1085,12 +1165,21 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
       );
     }
 
-    lastVerifyReport = await runVerifyFn({
-      cwd: worktree.path,
-      configPath: options.configPath,
-      commandRunner,
-      git,
-    });
+    lastVerifyReport = options.runVerifyFn
+      ? await options.runVerifyFn({
+          cwd: worktree.path,
+          configPath: options.configPath,
+          commandRunner,
+          git,
+        })
+      : offlineMockMode
+        ? createMockVerifyReport(worktree.path, resolved.spec.acceptanceCriteria.length)
+        : await runVerify({
+            cwd: worktree.path,
+            configPath: options.configPath,
+            commandRunner,
+            git,
+          });
     lastAuditReport = await runAuditFn({
       cwd: worktree.path,
       base: worktree.baseRef,
@@ -1139,16 +1228,35 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   state.stage = 'stage-3-verify';
   await persistState();
 
-  const evidenceResult = await runEvidenceFn({
-    cwd: worktree.path,
-    specPath,
-    outputDir: config.evidence.outputDir,
-    ...(config.evidence.playwrightReportPath
-      ? { playwrightReportPath: config.evidence.playwrightReportPath }
-      : {}),
-    ...(config.evidence.axeReportPath ? { axeReportPath: config.evidence.axeReportPath } : {}),
-    git,
-  });
+  const evidenceResult = options.runEvidenceFn
+    ? await options.runEvidenceFn({
+        cwd: worktree.path,
+        specPath,
+        outputDir: config.evidence.outputDir,
+        ...(config.evidence.playwrightReportPath
+          ? { playwrightReportPath: config.evidence.playwrightReportPath }
+          : {}),
+        ...(config.evidence.axeReportPath ? { axeReportPath: config.evidence.axeReportPath } : {}),
+        git,
+      })
+    : offlineMockMode
+      ? await runOfflineMockEvidence({
+          worktreePath: worktree.path,
+          specPath,
+          spec: resolved.spec,
+          outputDir: config.evidence.outputDir,
+          git,
+        })
+      : await runEvidence({
+          cwd: worktree.path,
+          specPath,
+          outputDir: config.evidence.outputDir,
+          ...(config.evidence.playwrightReportPath
+            ? { playwrightReportPath: config.evidence.playwrightReportPath }
+            : {}),
+          ...(config.evidence.axeReportPath ? { axeReportPath: config.evidence.axeReportPath } : {}),
+          git,
+        });
   if (!evidenceResult.ok) {
     const errorOutput = `Evidence verification failed: ${evidenceResult.manifest.summary.verified}/${evidenceResult.manifest.summary.total} verified, ${evidenceResult.manifest.summary.failed} failed, ${evidenceResult.manifest.summary.unverified} unverified.\n\n${evidenceResult.markdownTable}`;
     return escalateBlocker({
@@ -1256,7 +1364,7 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     await git.addAllAndCommit(worktree.path, `feat(deliver): ${resolved.spec.title}`);
   }
 
-  if ((await git.getRemoteUrl(repoRoot)) !== null) {
+  if (!offlineMockMode && (await git.getRemoteUrl(repoRoot)) !== null) {
     await git.pushBranch(worktree.path, worktree.branch, true);
   }
 

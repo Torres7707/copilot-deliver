@@ -453,4 +453,99 @@ describe('hooks', () => {
     expect(matched.signal?.stage).toBe(2);
     expect(matched.path).toBe(path.join(wtA, '.copilot-deliver', 'signals', 'run-wt-a.stop.json'));
   });
+
+  it('runHookPreTool allows creating brand-new tests/e2e/** test files only and blocks edits, deletes, HEAD files, non-tests, and redline paths', async () => {
+    const { mkdir, symlink } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing.spec.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'deleted-wt.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+    // Remove deleted-wt.spec.ts from disk so it exists only at HEAD.
+    await rm(path.join(repo, 'tests', 'e2e', 'deleted-wt.spec.ts'));
+
+    // Allowed: brand-new test file via write_file, apply_patch Add File, and unified diff --- /dev/null
+    expect(
+      (await runHookPreTool({ cwd: repo, tool: 'write_file', path: 'tests/e2e/checkout.spec.ts' }))
+        .decision,
+    ).toBe('allow');
+    expect(
+      (
+        await runHookPreTool({
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            patch:
+              '*** Begin Patch\n*** Add File: tests/e2e/cart.spec.ts\n+test("cart", () => {});\n*** End Patch',
+          },
+        })
+      ).decision,
+    ).toBe('allow');
+    expect(
+      (
+        await runHookPreTool({
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            diff: '--- /dev/null\n+++ b/tests/e2e/search.spec.ts\n@@ -0,0 +1 @@\n+test("s", () => {});',
+          },
+        })
+      ).decision,
+    ).toBe('allow');
+
+    // Denied cases: existing file, HEAD-only file, delete/remove/unlink tools, update/delete/move patch, non-test, redline, escape symlink
+    const outsideDir = await makeTempDir();
+    await symlink(outsideDir, path.join(repo, 'tests', 'e2e', 'escape'));
+
+    const deniedCases = [
+      { label: 'existing on disk', tool: 'write_file', path: 'tests/e2e/existing.spec.ts' },
+      { label: 'exists at HEAD', tool: 'write_file', path: 'tests/e2e/deleted-wt.spec.ts' },
+      { label: 'delete tool', tool: 'delete_file', path: 'tests/e2e/new.spec.ts' },
+      { label: 'remove tool', tool: 'remove_file', path: 'tests/e2e/new.spec.ts' },
+      { label: 'unlink tool', tool: 'unlink', path: 'tests/e2e/new.spec.ts' },
+      {
+        label: 'patch Update File',
+        tool: 'apply_patch',
+        input: { patch: '*** Begin Patch\n*** Update File: tests/e2e/new.spec.ts\n*** End Patch' },
+      },
+      {
+        label: 'patch Delete File',
+        tool: 'apply_patch',
+        input: { patch: '*** Begin Patch\n*** Delete File: tests/e2e/new.spec.ts\n*** End Patch' },
+      },
+      {
+        label: 'patch Move to',
+        tool: 'apply_patch',
+        input: { patch: '*** Begin Patch\n*** Move to: tests/e2e/new.spec.ts\n*** End Patch' },
+      },
+      {
+        label: 'unified diff --- a/',
+        tool: 'apply_patch',
+        input: { diff: '--- a/tests/e2e/new.spec.ts\n+++ b/tests/e2e/new.spec.ts\n' },
+      },
+      { label: 'non-test helper', tool: 'write_file', path: 'tests/e2e/helpers.ts' },
+      { label: 'redline config', tool: 'write_file', path: 'playwright.config.ts' },
+      { label: 'symlink escape', tool: 'write_file', path: 'tests/e2e/escape/out.spec.ts' },
+    ];
+    for (const tc of deniedCases) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        tool: tc.tool,
+        path: tc.path,
+        input: tc.input,
+      });
+      expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+    }
+  });
 });

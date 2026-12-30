@@ -3,6 +3,37 @@ import type { DiffEntry } from '../core/git.js';
 import type { AuditFinding } from './index.js';
 
 const REGEX_META_CHARS = /[.*+?^${}()|[\]\\]/;
+const JS_TS_EXTENSION_PATTERN = /\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i;
+const TEST_FILENAME_PATTERN = /(?:\.test|\.spec)\.[cm]?[jt]sx?$/i;
+const TEST_DIR_PATTERN = /(?:^|\/)__tests__\//;
+
+export function isJsTsFile(filePath: string): boolean {
+  return JS_TS_EXTENSION_PATTERN.test(normalizeRepoPath(filePath));
+}
+
+export function isTestFile(filePath: string): boolean {
+  const normalized = normalizeRepoPath(filePath);
+  if (!isJsTsFile(normalized)) {
+    return false;
+  }
+  const slashIndex = normalized.lastIndexOf('/');
+  const baseName = slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
+  return TEST_FILENAME_PATTERN.test(baseName) || TEST_DIR_PATTERN.test(normalized);
+}
+
+export function isE2eDirectoryPattern(pattern: string): boolean {
+  let cleaned = pattern.trim().replaceAll('\\', '/').replace(/\/{2,}/g, '/');
+  while (cleaned.startsWith('./')) {
+    cleaned = cleaned.slice(2);
+  }
+  while (cleaned.startsWith('/')) {
+    cleaned = cleaned.slice(1);
+  }
+  while (cleaned.endsWith('/')) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned === 'tests/e2e' || cleaned === 'tests/e2e/**';
+}
 
 export function normalizeRepoPath(filePath: string): string {
   const slashed = filePath.replaceAll('\\', '/').replace(/\/{2,}/g, '/').trim();
@@ -116,17 +147,43 @@ export function findMatchingPattern(
   return undefined;
 }
 
+export function isExemptNewE2eTestPath(
+  entry: DiffEntry,
+  protectedPaths: readonly string[],
+): boolean {
+  if (entry.status !== 'A' || entry.oldPath !== undefined) {
+    return false;
+  }
+  if (!matchesPathPattern(entry.path, 'tests/e2e/') || !isTestFile(entry.path)) {
+    return false;
+  }
+  const matchingPatterns = protectedPaths.filter((pattern) =>
+    matchesPathPattern(entry.path, pattern),
+  );
+  return matchingPatterns.length > 0 && matchingPatterns.every((p) => isE2eDirectoryPattern(p));
+}
+
+export interface CheckProtectedPathsOptions {
+  bootstrapNewGovernance?: boolean;
+}
+
 export function checkProtectedPaths(
   diffEntries: readonly DiffEntry[],
   protectedPaths: readonly string[],
+  options?: CheckProtectedPathsOptions,
 ): AuditFinding[] {
   if (protectedPaths.length === 0) {
     return [];
   }
 
   const findings: AuditFinding[] = [];
+  const bootstrapNewGovernance = options?.bootstrapNewGovernance === true;
 
   for (const entry of diffEntries) {
+    if (isExemptNewE2eTestPath(entry, protectedPaths)) {
+      continue;
+    }
+
     const pathMatch = findMatchingPattern(entry.path, protectedPaths);
     const oldPathMatch =
       !pathMatch && entry.oldPath !== undefined && entry.status !== 'C'
@@ -140,15 +197,18 @@ export function checkProtectedPaths(
 
     const matchedOn = pathMatch ? 'path' : 'oldPath';
     const matchedFile = matchedOn === 'path' ? entry.path : (entry.oldPath ?? entry.path);
+    const bootstrapDowngraded =
+      bootstrapNewGovernance && entry.status === 'A' && entry.oldPath === undefined;
     const finding: AuditFinding = {
       rule: 'protected-path-modified',
-      severity: 'error',
+      severity: bootstrapDowngraded ? 'warn' : 'error',
       message: `Protected path "${matchedFile}" was modified (status ${entry.status}, matched "${matchedPattern}").`,
       path: entry.path,
       details: {
         status: entry.status,
         matchedPattern,
         matchedOn,
+        ...(bootstrapDowngraded ? { bootstrapDowngraded: true } : {}),
       },
     };
     if (entry.oldPath !== undefined) {

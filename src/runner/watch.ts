@@ -9,7 +9,7 @@ import {
 import { ConfigError } from '../core/errors.js';
 import { NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient } from '../core/git.js';
-import { GhCliGitHubClient, type GitHubComment } from '../core/github-client.js';
+import { GhCliGitHubClient, MockGitHubClient, type GitHubComment } from '../core/github-client.js';
 import type { RunResult, RunState, RunStatus, WatchOptions, WatchResult } from './index.js';
 import { runDelivery } from './pipeline.js';
 import { QUESTION_COMMENT_MARKER } from './prompts.js';
@@ -165,13 +165,18 @@ export async function runWatch(options: WatchOptions): Promise<WatchResult> {
   const cwd = options.cwd ?? process.cwd();
   const commandRunner = options.commandRunner ?? new NodeCommandRunner();
   const git = options.git ?? new ExecGitClient(commandRunner);
-  const github = options.github ?? new GhCliGitHubClient(commandRunner);
 
   if (!(await git.isGitRepo(cwd))) {
     throw new ConfigError(`Directory is not a git repository: ${cwd}`, { cwd });
   }
   const repoRoot = await git.getRepoRoot(cwd);
   const config = await loadEffectiveConfig(repoRoot, options.configPath);
+  const useMockGitHub =
+    options.driver === 'mock' ||
+    (!options.driver && !options.copilotDriver && config.runner.driver === 'mock');
+  const github =
+    options.github ??
+    (useMockGitHub ? new MockGitHubClient() : new GhCliGitHubClient(commandRunner));
 
   const label = options.label ?? config.runner.issueLabel;
   const specsDir = options.specsDir ?? DEFAULT_SPECS_DIR;

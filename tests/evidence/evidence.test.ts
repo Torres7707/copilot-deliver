@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ConfigError } from '../../src/core/errors.js';
 import { NodeCommandRunner } from '../../src/core/exec.js';
 import { ExecGitClient } from '../../src/core/git.js';
-import { runEvidence, verifyEvidenceIntegrity } from '../../src/evidence/index.js';
+import {
+  renderEvidenceMarkdownTable,
+  runEvidence,
+  verifyEvidenceIntegrity,
+} from '../../src/evidence/index.js';
 import DefaultReporter, {
   CopilotDeliverPlaywrightReporter,
   type PlaywrightRawReport,
@@ -37,8 +42,14 @@ async function createTempDir(prefix = 'copilot-deliver-evidence-'): Promise<stri
 }
 
 describe('CopilotDeliverPlaywrightReporter', () => {
-  it('exports the reporter as both named and default export', () => {
+  it('exports the reporter as both named and default export and supports tuple config', () => {
     expect(DefaultReporter).toBe(CopilotDeliverPlaywrightReporter);
+    const tuple: [typeof DefaultReporter, { outputFile: string }] = [
+      DefaultReporter,
+      { outputFile: '.copilot-deliver/evidence/playwright-raw.json' },
+    ];
+    expect(tuple[0]).toBe(CopilotDeliverPlaywrightReporter);
+    expect(typeof createRequire(import.meta.url)).toBe('function');
   });
 
   it('collects AC annotations, metadata, image attachments, inline axe JSON, and resets on onBegin', async () => {
@@ -210,6 +221,9 @@ describe('runEvidence and verifyEvidenceIntegrity', () => {
     const persistedTable = await readFile(tablePath, 'utf8');
     expect(persistedTable).toBe(result.markdownTable);
     expect(persistedTable).toContain(
+      '> **Note:** Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is verified. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.',
+    );
+    expect(persistedTable).toContain(
       '| AC | Requirement | Tests | Screenshots (Viewport & SHA-256) | Axe | Status | Verifier Visual Check |',
     );
     expect(persistedTable).toContain('VERIFIED');
@@ -364,6 +378,12 @@ describe('runEvidence and verifyEvidenceIntegrity', () => {
     expect(result.manifest.entries.find((e) => e.id === 'AC-1')?.status).toBe('failed');
     expect(result.manifest.entries.find((e) => e.id === 'AC-2')?.status).toBe('failed');
     expect(result.manifest.entries.find((e) => e.id === 'AC-3')?.status).toBe('unverified');
+    expect(result.markdownTable).toContain(
+      '> **Note:** Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is incomplete or failed for one or more acceptance criteria. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.',
+    );
+    expect(renderEvidenceMarkdownTable([])).toContain(
+      '> **Note:** No acceptance criteria entries were found in the specification.',
+    );
     expect(result.markdownTable).toContain('FAILED');
     expect(result.markdownTable).toContain('UNVERIFIED');
   });

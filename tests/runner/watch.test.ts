@@ -58,6 +58,9 @@ function passingVerify(cwd: string): VerifyReport {
 function passingAudit(): AuditReport {
   return {
     ok: true,
+    antiCheatOk: true,
+    governanceOk: true,
+    bootstrap: false,
     mode: 'enforce',
     baseRef: 'main',
     headRef: 'HEAD',
@@ -66,6 +69,10 @@ function passingAudit(): AuditReport {
     activeWaivers: [],
     expiredWaivers: [],
     findings: [],
+    findingsByClass: {
+      antiCheat: [],
+      governance: [],
+    },
   };
 }
 
@@ -397,5 +404,26 @@ describe('runWatch', () => {
     });
     expect(resumed.processed).toHaveLength(1);
     expect(resumed.processed[0]?.status).toBe('succeeded');
+  });
+
+  it('runs watch offline with driver mock without an explicit github client', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, 'docs/specs/offline-mock.md'),
+      '# Offline Mock\n\n- AC-1: Runs offline end to end\n',
+      'utf8',
+    );
+    await git.addAllAndCommit(repoRoot, 'add offline mock spec');
+
+    const result = await runWatch({
+      cwd: repoRoot,
+      once: true,
+      driver: 'mock',
+      git,
+      commandRunner,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.processed).toHaveLength(1);
+    expect(result.processed[0]?.status).toBe('succeeded');
   });
 });
