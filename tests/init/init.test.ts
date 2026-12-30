@@ -421,6 +421,19 @@ describe('init', () => {
     expect(result.ok).toBe(true);
     expect(result.writtenFiles).toHaveLength(18);
 
+    // No model id is ever written: the available catalog differs per user, provider and
+    // subscription, so the runner models stay empty until the project fills them in. The guard is
+    // deliberately vendor agnostic: no generated file may declare a `model:` value at all.
+    for (const written of result.writtenFiles) {
+      const content = await readFile(path.join(cwd, written), 'utf8');
+      expect(content).not.toMatch(/^\s*model:\s*\S+/im);
+    }
+    const generatedConfig = JSON.parse(
+      await readFile(path.join(cwd, '.copilot-deliver.json'), 'utf8'),
+    ) as { runner: { implementerModel: string; verifierModel: string } };
+    expect(generatedConfig.runner.implementerModel).toBe('');
+    expect(generatedConfig.runner.verifierModel).toBe('');
+
     // Fresh copilot-instructions.md <= 100 lines and references /deliver + deliver.agent.md
     const instructions = await readFile(path.join(cwd, '.github', 'copilot-instructions.md'), 'utf8');
     expect(instructions.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(100);
@@ -505,7 +518,7 @@ describe('init', () => {
     expect(agent).toContain('strict-tools-list: true');
     // No model id is pinned: a retired model id makes the agent unselectable in newer runtimes.
     // The model policy stays, so the runner keeps enforcing a distinct verification model.
-    expect(agent).not.toContain('model: gpt-4.1');
+    expect(agent).not.toMatch(/^model:\s*\S+/m);
     expect(agent).toContain('model-policy: required');
     expect(agent).toContain('handoffs: []');
     expect(agent).toContain('## Model Selection');

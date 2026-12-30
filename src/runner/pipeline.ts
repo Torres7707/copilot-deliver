@@ -603,7 +603,7 @@ async function verifyVerifierAgentProfile(
     // tells the user to pick a different available model for the verification run.
     return;
   }
-  if (model === implementerModel.trim()) {
+  if (model.toLowerCase() === implementerModel.trim().toLowerCase()) {
     throw new TrustBoundaryError(
       `Verifier profile model "${model}" must differ from implementerModel "${implementerModel}"`,
       { path: VERIFIER_AGENT_REL_PATH, model, implementerModel },
@@ -768,6 +768,38 @@ function createEmptyAuditReport(baseRef: string): AuditReport {
   };
 }
 
+/**
+ * Headless runs must declare the two models they use.
+ *
+ * copilot-deliver ships no model id: the available catalog differs per user, provider and
+ * subscription, so the implementer and the verifier models are taken from the project
+ * configuration. Both must be set, and they must differ, otherwise the independent verification
+ * of Stage 3 would be theatre.
+ */
+export function assertRunnerModelsConfigured(config: DeliverConfig): void {
+  const implementer = config.runner.implementerModel.trim();
+  const verifier = config.runner.verifierModel.trim();
+  const missing: string[] = [];
+  if (implementer.length === 0) {
+    missing.push('runner.implementerModel');
+  }
+  if (verifier.length === 0) {
+    missing.push('runner.verifierModel');
+  }
+  if (missing.length > 0) {
+    throw new ConfigError(
+      `Headless delivery requires explicit models: set ${missing.join(' and ')} in ${DEFAULT_CONFIG_FILENAME} to two models that exist in your local model catalog and differ from each other. Mode 1 (VS Code Agent UI) needs no model configuration.`,
+      { missing, implementerModel: implementer, verifierModel: verifier },
+    );
+  }
+  if (implementer.toLowerCase() === verifier.toLowerCase()) {
+    throw new TrustBoundaryError(
+      'runner.verifierModel must differ from runner.implementerModel for Stage 3 independent verification',
+      { implementerModel: implementer, verifierModel: verifier },
+    );
+  }
+}
+
 export async function runDelivery(options: RunOptions): Promise<RunResult> {
   const cwd = options.cwd ?? process.cwd();
   const commandRunner = options.commandRunner ?? new NodeCommandRunner();
@@ -780,15 +812,9 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   }
   const repoRoot = await git.getRepoRoot(cwd);
   const config = await loadEffectiveConfig(repoRoot, options.configPath);
-  if (config.runner.verifierModel.trim() === config.runner.implementerModel.trim()) {
-    throw new TrustBoundaryError(
-      'verifierModel must differ from implementerModel for Stage 3 independent verification',
-      {
-        implementerModel: config.runner.implementerModel,
-        verifierModel: config.runner.verifierModel,
-      },
-    );
-  }
+  // Fail fast before anything is created: a headless run without two distinct models cannot
+  // deliver an independently verified result.
+  assertRunnerModelsConfigured(config);
   const offlineMockMode =
     !options.copilotDriver &&
     (options.driver === 'mock' || (!options.driver && config.runner.driver === 'mock'));

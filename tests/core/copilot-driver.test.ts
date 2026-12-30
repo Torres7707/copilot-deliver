@@ -13,7 +13,7 @@ describe('copilot-driver', () => {
       prompt: 'Audit diff',
       cwd: '/tmp/repo',
       agent: 'verifier',
-      model: 'gpt-4.1',
+      model: 'local-model',
       allowTools: ['read_file', 'search'],
       denyTools: ['edit_file', 'shell'],
       resumeSessionId: 'sess-123',
@@ -26,7 +26,7 @@ describe('copilot-driver', () => {
       '--agent',
       'verifier',
       '--model',
-      'gpt-4.1',
+      'local-model',
       '--allow-tool',
       'read_file',
       '--allow-tool',
@@ -215,11 +215,11 @@ describe('copilot-driver', () => {
     const driver = new CliCopilotDriver(fakeRunner);
     expect(await driver.isAvailable()).toBe(true);
 
-    const res = await driver.invoke({ prompt: 'check', cwd: '/repo', model: 'gpt-4.1' });
+    const res = await driver.invoke({ prompt: 'check', cwd: '/repo', model: 'local-model' });
     expect(res.sessionId).toBe('abc-999');
     expect(seen[1]).toEqual({
       cmd: 'copilot',
-      args: ['-p', 'check', '-s', '--model', 'gpt-4.1'],
+      args: ['-p', 'check', '-s', '--model', 'local-model'],
     });
   });
 

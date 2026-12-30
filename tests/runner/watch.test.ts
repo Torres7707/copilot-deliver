@@ -42,6 +42,19 @@ async function createTempRepo(): Promise<{ repoRoot: string; initialSha: string 
   );
   await writeFile(path.join(repoRoot, 'docs/specs/notes.txt'), 'not a spec\n', 'utf8');
 
+  // A headless run needs two explicit, distinct models: copilot-deliver ships no model id.
+  await writeFile(
+    path.join(repoRoot, '.copilot-deliver.json'),
+    JSON.stringify({
+      version: 1,
+      runner: {
+        implementerModel: 'test-implementer-model',
+        verifierModel: 'test-verifier-model',
+      },
+    }),
+    'utf8',
+  );
+
   const initialSha = await git.addAllAndCommit(repoRoot, 'init');
   return { repoRoot, initialSha };
 }
@@ -326,7 +339,11 @@ describe('runWatch', () => {
       path.join(repoRoot, '.copilot-deliver.json'),
       JSON.stringify({
         version: 1,
-        runner: { allowedAnswerAuthors: ['lead-reviewer'] },
+        runner: {
+          implementerModel: 'test-implementer-model',
+          verifierModel: 'test-verifier-model',
+          allowedAnswerAuthors: ['lead-reviewer'],
+        },
       }),
       'utf8',
     );

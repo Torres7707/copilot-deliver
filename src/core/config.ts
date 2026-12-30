@@ -126,8 +126,11 @@ export const DEFAULT_RUNNER_CONFIG = {
   stateDir: '.copilot-deliver/state',
   branchPrefix: 'deliver/',
   maxRepairRounds: 3,
-  implementerModel: 'claude-sonnet-4',
-  verifierModel: 'gpt-4.1',
+  // No model id is shipped by default: the available model catalog differs per user,
+  // provider and subscription. Mode 1 (pure VS Code Agent UI) needs no model at all, and the
+  // headless runner requires both models to be configured explicitly.
+  implementerModel: '',
+  verifierModel: '',
   issueLabel: 'ready-for-ai',
   pollIntervalSeconds: 60,
   runtime: 'local' as const,
@@ -140,8 +143,8 @@ export const RunnerConfigSchema = z.object({
   stateDir: z.string().min(1).default(DEFAULT_RUNNER_CONFIG.stateDir),
   branchPrefix: z.string().min(1).default(DEFAULT_RUNNER_CONFIG.branchPrefix),
   maxRepairRounds: z.number().int().min(1).max(10).default(DEFAULT_RUNNER_CONFIG.maxRepairRounds),
-  implementerModel: z.string().min(1).default(DEFAULT_RUNNER_CONFIG.implementerModel),
-  verifierModel: z.string().min(1).default(DEFAULT_RUNNER_CONFIG.verifierModel),
+  implementerModel: z.string().default(DEFAULT_RUNNER_CONFIG.implementerModel),
+  verifierModel: z.string().default(DEFAULT_RUNNER_CONFIG.verifierModel),
   issueLabel: z.string().min(1).default(DEFAULT_RUNNER_CONFIG.issueLabel),
   pollIntervalSeconds: z
     .number()

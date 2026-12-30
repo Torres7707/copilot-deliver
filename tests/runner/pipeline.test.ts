@@ -50,6 +50,12 @@ async function runOrThrow(cwd: string, cmd: string, args: string[]): Promise<voi
   }
 }
 
+/** Two distinct models for the headless runner: copilot-deliver ships no model id. */
+const TEST_RUNNER_MODELS = {
+  implementerModel: 'test-implementer-model',
+  verifierModel: 'test-verifier-model',
+} as const;
+
 const SAMPLE_SPEC = [
   '# Profile Avatar Upload',
   '',
@@ -81,13 +87,19 @@ async function createTempRepo(configOverrides?: DeliverConfigInput): Promise<{
   const specFile = path.join(repoRoot, 'docs/specs/profile-avatar.md');
   await writeFile(specFile, SAMPLE_SPEC, 'utf8');
 
-  if (configOverrides) {
-    await writeFile(
-      path.join(repoRoot, '.copilot-deliver.json'),
-      serializeConfig(configOverrides),
-      'utf8',
-    );
-  }
+  // Every headless run needs two explicit, distinct models: copilot-deliver ships no model id.
+  const config: DeliverConfigInput = {
+    ...(configOverrides ?? {}),
+    runner: {
+      ...TEST_RUNNER_MODELS,
+      ...(configOverrides?.runner ?? {}),
+    },
+  };
+  await writeFile(
+    path.join(repoRoot, '.copilot-deliver.json'),
+    serializeConfig(config),
+    'utf8',
+  );
 
   await mkdir(path.join(repoRoot, '.github', 'agents'), { recursive: true });
   await writeFile(
@@ -97,7 +109,7 @@ async function createTempRepo(configOverrides?: DeliverConfigInput): Promise<{
       'name: deliver-verifier',
       'tools: [read, search]',
       'strict-tools-list: true',
-      'model: gpt-4.1',
+      `model: ${TEST_RUNNER_MODELS.verifierModel}`,
       'model-policy: required',
       'handoffs: []',
       '---',
@@ -221,8 +233,7 @@ describe('runDelivery pipeline', () => {
     const { repoRoot, specFile, initialSha } = await createTempRepo({
       version: 1,
       runner: {
-        implementerModel: 'claude-sonnet-4',
-        verifierModel: 'gpt-4.1',
+        ...TEST_RUNNER_MODELS,
         maxRepairRounds: 3,
       },
     });
@@ -289,8 +300,8 @@ describe('runDelivery pipeline', () => {
     const verifierCall = driver.calls[4];
     expect(verifierCall).toBeDefined();
     expect(verifierCall?.agent).toBe('deliver-verifier');
-    expect(verifierCall?.model).toBe('gpt-4.1');
-    expect(verifierCall?.model).not.toBe('claude-sonnet-4');
+    expect(verifierCall?.model).toBe(TEST_RUNNER_MODELS.verifierModel);
+    expect(verifierCall?.model).not.toBe(TEST_RUNNER_MODELS.implementerModel);
     expect(verifierCall?.resumeSessionId).toBeUndefined();
     expect(verifierCall?.denyTools).toEqual(
       expect.arrayContaining(['edit', 'write', 'shell', 'execute']),
@@ -980,7 +991,7 @@ describe('runDelivery pipeline', () => {
     await mkdir(path.join(repoRoot, '.github', 'agents'), { recursive: true });
     await writeFile(
       path.join(repoRoot, '.github', 'agents', 'deliver-verifier.agent.md'),
-      '---\nname: deliver-verifier\ntools: [read, edit]\nstrict-tools-list: true\nmodel: gpt-4.1\nmodel-policy: required\n---\n',
+      '---\nname: deliver-verifier\ntools: [read, edit]\nstrict-tools-list: true\nmodel: test-verifier-model\nmodel-policy: required\n---\n',
       'utf8',
     );
     await git.addAllAndCommit(repoRoot, 'tampered verifier agent');
@@ -1098,5 +1109,111 @@ describe('runDelivery pipeline', () => {
         runEvidenceFn: async (opts) => passingEvidence(opts.specPath, symRepo.initialSha),
       }),
     ).rejects.toBeInstanceOf(TrustBoundaryError);
+  });
+});
+
+describe('headless runner model validation', () => {
+  it('fails fast with an actionable error when a model is not configured', async () => {
+    const { repoRoot, specFile } = await createTempRepo({
+      version: 1,
+      runner: { implementerModel: '', verifierModel: '' },
+    });
+
+    const github = new RecordingGitHubClient();
+    const runtime = new LocalWorktreeRuntime(git);
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: specFile,
+        copilotDriver: new MockCopilotDriver({ responses: [] }),
+        git,
+        github,
+        runtime,
+        commandRunner,
+      }),
+    ).rejects.toThrow(/Headless delivery requires explicit models/);
+
+    // Nothing was created: the check runs before any worktree or state file.
+    await expect(access(path.join(repoRoot, '.copilot-deliver', 'worktrees'))).rejects.toThrow();
+  });
+
+  it('treats a whitespace-only model as not configured', async () => {
+    const { repoRoot, specFile } = await createTempRepo({
+      version: 1,
+      runner: { implementerModel: '   ', verifierModel: 'test-verifier-model' },
+    });
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: specFile,
+        copilotDriver: new MockCopilotDriver({ responses: [] }),
+        git,
+        github: new RecordingGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/runner\.implementerModel/);
+  });
+
+  it('throws a TrustBoundaryError when both models are the same, ignoring case and padding', async () => {
+    const { repoRoot, specFile } = await createTempRepo({
+      version: 1,
+      runner: { implementerModel: 'local-model', verifierModel: ' LOCAL-Model ' },
+    });
+
+    const error = await runDelivery({
+      cwd: repoRoot,
+      input: specFile,
+      copilotDriver: new MockCopilotDriver({ responses: [] }),
+      git,
+      github: new RecordingGitHubClient(),
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+    }).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(TrustBoundaryError);
+    expect((error as TrustBoundaryError).message).toContain('must differ');
+  });
+
+  it('applies the same rule to the mock driver and to a repository without a config file', async () => {
+    const { repoRoot, specFile } = await createTempRepo({
+      version: 1,
+      runner: { implementerModel: '', verifierModel: '' },
+    });
+    await rm(path.join(repoRoot, '.copilot-deliver.json'));
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: specFile,
+        driver: 'mock',
+        git,
+        github: new RecordingGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/Headless delivery requires explicit models/);
+  });
+
+  it('runs the mock driver when two distinct models are configured', async () => {
+    const { repoRoot, specFile } = await createTempRepo({
+      version: 1,
+      runner: { ...TEST_RUNNER_MODELS },
+    });
+
+    const result = await runDelivery({
+      cwd: repoRoot,
+      input: specFile,
+      driver: 'mock',
+      git,
+      github: new RecordingGitHubClient(),
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+    });
+
+    expect(typeof result.state.stage).toBe('string');
+    expect(result.state.stage.length).toBeGreaterThan(0);
   });
 });
