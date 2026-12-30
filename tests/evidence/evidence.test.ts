@@ -1,0 +1,511 @@
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ConfigError } from '../../src/core/errors.js';
+import { NodeCommandRunner } from '../../src/core/exec.js';
+import { ExecGitClient } from '../../src/core/git.js';
+import { runEvidence, verifyEvidenceIntegrity } from '../../src/evidence/index.js';
+import DefaultReporter, {
+  CopilotDeliverPlaywrightReporter,
+  type PlaywrightRawReport,
+} from '../../src/evidence/playwright-reporter.js';
+
+const tempDirs: string[] = [];
+const FIXTURE_PNG_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../fixtures/evidence/sample.png',
+);
+const realRunner = new NodeCommandRunner();
+const realGit = new ExecGitClient(realRunner);
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+async function createTempDir(prefix = 'copilot-deliver-evidence-'): Promise<string> {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe('CopilotDeliverPlaywrightReporter', () => {
+  it('exports the reporter as both named and default export', () => {
+    expect(DefaultReporter).toBe(CopilotDeliverPlaywrightReporter);
+  });
+
+  it('collects AC annotations, metadata, image attachments, inline axe JSON, and resets on onBegin', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'nested', 'playwright-raw.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({ outputFile });
+
+    reporter.onBegin();
+    reporter.onTestEnd(
+      {
+        title: 'stale test before reset AC-99',
+        annotations: [{ type: 'ac', description: 'AC-99' }],
+      },
+      { status: 'failed', duration: 10, attachments: [] },
+    );
+
+    // Second onBegin resets collected state.
+    reporter.onBegin();
+    reporter.onTestEnd(
+      {
+        title: 'renders dashboard summary for AC-3',
+        titlePath: () => ['Desktop', 'Dashboard', 'renders dashboard summary for AC-3'],
+        annotations: [
+          { type: 'ac', description: 'AC-1, AC-2' },
+          { type: 'ac', description: 'ac-1' },
+          { type: 'state', description: 'loaded' },
+          { type: 'route', description: '/dashboard' },
+          { type: 'viewport', description: '1440x900' },
+        ],
+      },
+      {
+        status: 'passed',
+        duration: 123.4,
+        attachments: [
+          {
+            name: 'dashboard-desktop',
+            contentType: 'image/png',
+            path: '/tmp/dashboard.png',
+          },
+          {
+            name: 'axe-results',
+            contentType: 'application/json',
+            body: Buffer.from(JSON.stringify({ violations: [{ id: 'color-contrast' }] }), 'utf8'),
+          },
+          {
+            name: 'debug-log',
+            contentType: 'text/plain',
+            body: Buffer.from('ignore me', 'utf8'),
+          },
+        ],
+      },
+    );
+
+    await reporter.onEnd({ status: 'passed' });
+
+    const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+    expect(raw.version).toBe(1);
+    expect(typeof raw.generatedAt).toBe('string');
+    expect(raw.tests).toHaveLength(1);
+    expect(raw.tests[0]).toEqual({
+      title: 'renders dashboard summary for AC-3',
+      fullTitle: 'Desktop > Dashboard > renders dashboard summary for AC-3',
+      status: 'passed',
+      durationMs: 123,
+      acIds: ['AC-1', 'AC-2', 'AC-3'],
+      state: 'loaded',
+      route: '/dashboard',
+      viewport: '1440x900',
+      images: [
+        {
+          path: '/tmp/dashboard.png',
+          name: 'dashboard-desktop',
+          contentType: 'image/png',
+        },
+      ],
+      axe: [
+        {
+          name: 'axe-results',
+          violations: [{ id: 'color-contrast' }],
+          violationCount: 1,
+        },
+      ],
+    });
+  });
+});
+
+async function createSampleSpec(dir: string, content: string): Promise<string> {
+  const specPath = path.join(dir, 'docs', 'feature-spec.md');
+  await mkdir(path.dirname(specPath), { recursive: true });
+  await writeFile(specPath, content, 'utf8');
+  return specPath;
+}
+
+async function copyFixturePng(destPath: string): Promise<{ sha256: string }> {
+  await mkdir(path.dirname(destPath), { recursive: true });
+  await copyFile(FIXTURE_PNG_PATH, destPath);
+  const bytes = await readFile(destPath);
+  return { sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+describe('runEvidence and verifyEvidenceIntegrity', () => {
+  it('parses CopilotDeliverPlaywrightReporter JSON, hashes real PNG bytes, binds commitSha, and renders PR markdown table', async () => {
+    const dir = await createTempDir();
+    await realRunner.run('git', ['init', '-b', 'main'], { cwd: dir });
+    await realRunner.run('git', ['config', 'user.name', 'Test User'], { cwd: dir });
+    await realRunner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    await realRunner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir });
+
+    await createSampleSpec(
+      dir,
+      '# Sample Feature\n\n- AC-1: User sees summary | totals card\n',
+    );
+    const screenshotPath = path.join(dir, 'artifacts', 'ac1-desktop.png');
+    const { sha256 } = await copyFixturePng(screenshotPath);
+    const headSha = await realGit.addAllAndCommit(dir, 'initial spec and fixture');
+
+    const reportPath = path.join(dir, 'playwright-raw.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({ outputFile: reportPath });
+    reporter.onBegin();
+    reporter.onTestEnd(
+      {
+        title: 'shows summary | totals',
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'viewport', description: '1440x900' },
+          { type: 'state', description: 'loaded' },
+        ],
+      },
+      {
+        status: 'passed',
+        duration: 50,
+        attachments: [
+          { name: 'summary-shot', contentType: 'image/png', path: 'artifacts/ac1-desktop.png' },
+          {
+            name: 'axe-summary',
+            contentType: 'application/json',
+            body: Buffer.from(JSON.stringify({ violations: [] }), 'utf8'),
+          },
+        ],
+      },
+    );
+    await reporter.onEnd();
+
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: reportPath,
+      git: realGit,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.manifest.commitSha).toBe(headSha);
+    expect(result.manifest.summary).toEqual({ total: 1, verified: 1, failed: 0, unverified: 0 });
+    expect(result.manifest.entries[0]).toMatchObject({
+      id: 'AC-1',
+      status: 'verified',
+      axeViolations: 0,
+      screenshots: [
+        {
+          path: 'artifacts/ac1-desktop.png',
+          sha256,
+          viewport: '1440x900',
+          state: 'loaded',
+        },
+      ],
+    });
+
+    const tablePath = path.join(dir, '.copilot-deliver', 'evidence', 'pr-evidence-table.md');
+    const persistedTable = await readFile(tablePath, 'utf8');
+    expect(persistedTable).toBe(result.markdownTable);
+    expect(persistedTable).toContain(
+      '| AC | Requirement | Tests | Screenshots (Viewport & SHA-256) | Axe | Status | Verifier Visual Check |',
+    );
+    expect(persistedTable).toContain('VERIFIED');
+    expect(persistedTable).toContain('_Pending read-only verifier_');
+    expect(persistedTable).toContain('User sees summary \\| totals card');
+    expect(persistedTable).toContain('shows summary \\| totals');
+    expect(persistedTable).toContain(`sha256:${sha256}`);
+
+    // Integrity passes without baseDir (default .copilot-deliver/evidence path) and with baseDir.
+    const integrityDefault = await verifyEvidenceIntegrity(result.manifestPath, headSha);
+    expect(integrityDefault).toEqual({
+      ok: true,
+      commitMatches: true,
+      expectedCommitSha: headSha,
+      actualCommitSha: headSha,
+      missingFiles: [],
+      hashMismatches: [],
+    });
+
+    const integrityWithBase = await verifyEvidenceIntegrity(result.manifestPath, headSha, dir);
+    expect(integrityWithBase.ok).toBe(true);
+
+    // Stale commitSha fails.
+    const staleResult = await verifyEvidenceIntegrity(
+      result.manifestPath,
+      '0000000000000000000000000000000000000000',
+    );
+    expect(staleResult.ok).toBe(false);
+    expect(staleResult.commitMatches).toBe(false);
+    expect(staleResult.actualCommitSha).toBe(headSha);
+
+    // Modified screenshot bytes fail hash verification.
+    await writeFile(screenshotPath, Buffer.from('tampered-bytes'));
+    const hashFail = await verifyEvidenceIntegrity(result.manifestPath, headSha);
+    expect(hashFail.ok).toBe(false);
+    expect(hashFail.hashMismatches).toHaveLength(1);
+    expect(hashFail.hashMismatches[0]?.expected).toBe(sha256);
+
+    // Deleted screenshot fails missing file check.
+    await rm(screenshotPath);
+    const missingFail = await verifyEvidenceIntegrity(result.manifestPath, headSha);
+    expect(missingFail.ok).toBe(false);
+    expect(missingFail.missingFiles).toEqual(['artifacts/ac1-desktop.png']);
+  });
+
+  it('parses built-in Playwright --reporter=json nested suites with base64 inline axe body', async () => {
+    const dir = await createTempDir();
+    await createSampleSpec(dir, '# Nested Suite\n\n- AC-1: Login works\n');
+    const shotPath = path.join(dir, 'shots', 'login.png');
+    const { sha256 } = await copyFixturePng(shotPath);
+
+    const axeBase64 = Buffer.from(JSON.stringify({ violations: [] }), 'utf8').toString('base64');
+    const builtInReport = {
+      suites: [
+        {
+          title: 'auth.spec.ts',
+          suites: [
+            {
+              title: 'Auth Flow',
+              specs: [
+                {
+                  title: 'logs in successfully',
+                  annotations: [{ type: 'ac', description: 'AC-1' }],
+                  tests: [
+                    {
+                      annotations: [{ type: 'viewport', description: '390x844' }],
+                      results: [
+                        { status: 'failed', attachments: [] },
+                        {
+                          status: 'passed',
+                          attachments: [
+                            { name: 'login-mobile', contentType: 'image/png', path: 'shots/login.png' },
+                            { name: 'axe-login', contentType: 'application/json', body: axeBase64 },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const reportPath = path.join(dir, 'pw-builtin.json');
+    await writeFile(reportPath, JSON.stringify(builtInReport), 'utf8');
+
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: reportPath,
+      commitSha: 'abc123def456',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.manifest.entries[0]).toMatchObject({
+      id: 'AC-1',
+      status: 'verified',
+      tests: ['auth.spec.ts > Auth Flow > logs in successfully'],
+      axeViolations: 0,
+      screenshots: [{ path: 'shots/login.png', sha256, viewport: '390x844' }],
+    });
+  });
+
+  it('marks uncovered ACs UNVERIFIED and failing/skipped tests FAILED', async () => {
+    const dir = await createTempDir();
+    await createSampleSpec(
+      dir,
+      '# Coverage\n\n- AC-1: Covered failing\n- AC-2: Covered skipped\n- AC-3: Missing coverage\n',
+    );
+    const reportPath = path.join(dir, 'pw.json');
+    await writeFile(
+      reportPath,
+      JSON.stringify({
+        version: 1,
+        generatedAt: '2026-01-01T00:00:00.000Z',
+        tests: [
+          {
+            title: 'test AC-1',
+            fullTitle: 'test AC-1',
+            status: 'failed',
+            durationMs: 10,
+            acIds: ['AC-1'],
+            images: [],
+            axe: [],
+          },
+          {
+            title: 'test AC-2',
+            fullTitle: 'test AC-2',
+            status: 'skipped',
+            durationMs: 0,
+            acIds: ['AC-2'],
+            images: [],
+            axe: [],
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: reportPath,
+      commitSha: 'deadbeef',
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.manifest.summary).toEqual({ total: 3, verified: 0, failed: 2, unverified: 1 });
+    expect(result.manifest.entries.find((e) => e.id === 'AC-1')?.status).toBe('failed');
+    expect(result.manifest.entries.find((e) => e.id === 'AC-2')?.status).toBe('failed');
+    expect(result.manifest.entries.find((e) => e.id === 'AC-3')?.status).toBe('unverified');
+    expect(result.markdownTable).toContain('FAILED');
+    expect(result.markdownTable).toContain('UNVERIFIED');
+  });
+
+  it('marks AC FAILED when axe violations exist via inline attachment, global report, or per-AC/route report', async () => {
+    const dir = await createTempDir();
+    await createSampleSpec(
+      dir,
+      '# Axe\n\n- AC-1: Inline axe failure\n- AC-2: Route axe failure\n- AC-3: ByAc axe failure\n',
+    );
+    const pwReportPath = path.join(dir, 'pw.json');
+    await writeFile(
+      pwReportPath,
+      JSON.stringify({
+        version: 1,
+        generatedAt: '2026-01-01T00:00:00.000Z',
+        tests: [
+          {
+            title: 'ac1 test',
+            fullTitle: 'ac1 test',
+            status: 'passed',
+            durationMs: 10,
+            acIds: ['AC-1'],
+            images: [],
+            axe: [{ name: 'axe-1', violations: [{ id: 'label' }], violationCount: 1 }],
+          },
+          {
+            title: 'ac2 test',
+            fullTitle: 'ac2 test',
+            status: 'passed',
+            durationMs: 10,
+            acIds: ['AC-2'],
+            route: '/settings',
+            images: [],
+            axe: [],
+          },
+          {
+            title: 'ac3 test',
+            fullTitle: 'ac3 test',
+            status: 'passed',
+            durationMs: 10,
+            acIds: ['AC-3'],
+            images: [],
+            axe: [],
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const axeReportPath = path.join(dir, 'axe.json');
+    await writeFile(
+      axeReportPath,
+      JSON.stringify({
+        byAc: { 'ac-3': 2 },
+        reports: [{ route: '/settings', violations: [{ id: 'contrast' }] }],
+      }),
+      'utf8',
+    );
+
+    const res = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: pwReportPath,
+      axeReportPath,
+      commitSha: 'sha1',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.manifest.entries.find((e) => e.id === 'AC-1')).toMatchObject({
+      status: 'failed',
+      axeViolations: 1,
+    });
+    expect(res.manifest.entries.find((e) => e.id === 'AC-2')).toMatchObject({
+      status: 'failed',
+      axeViolations: 1,
+    });
+    expect(res.manifest.entries.find((e) => e.id === 'AC-3')).toMatchObject({
+      status: 'failed',
+      axeViolations: 2,
+    });
+
+    // Global standalone axe violations file marks passing AC failed.
+    const globalAxePath = path.join(dir, 'axe-global.json');
+    await writeFile(globalAxePath, JSON.stringify({ violations: [{ id: 'aria-role' }] }), 'utf8');
+    const globalRes = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: pwReportPath,
+      axeReportPath: globalAxePath,
+      commitSha: 'sha2',
+    });
+    expect(globalRes.ok).toBe(false);
+    expect(globalRes.manifest.entries.find((e) => e.id === 'AC-2')).toMatchObject({
+      status: 'failed',
+      axeViolations: 1,
+    });
+  });
+
+  it('marks AC FAILED with clear notes when a referenced screenshot file is missing', async () => {
+    const dir = await createTempDir();
+    await createSampleSpec(dir, '# Missing Shot\n\n- AC-1: Screenshot required\n');
+    const pwReportPath = path.join(dir, 'pw.json');
+    await writeFile(
+      pwReportPath,
+      JSON.stringify({
+        version: 1,
+        generatedAt: '2026-01-01T00:00:00.000Z',
+        tests: [
+          {
+            title: 'missing shot test',
+            fullTitle: 'missing shot test',
+            status: 'passed',
+            durationMs: 10,
+            acIds: ['AC-1'],
+            images: [{ path: 'shots/does-not-exist.png', name: 'missing', contentType: 'image/png' }],
+            axe: [],
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const res = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: pwReportPath,
+      commitSha: 'sha-missing',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.manifest.entries[0]?.status).toBe('failed');
+    expect(res.manifest.entries[0]?.notes).toContain('shots/does-not-exist.png');
+  });
+
+  it('throws ConfigError when outside a git repo and no commitSha is provided', async () => {
+    const dir = await createTempDir();
+    await createSampleSpec(dir, '# No Git\n\n- AC-1: Something\n');
+
+    await expect(
+      runEvidence({
+        cwd: dir,
+        specPath: 'docs/feature-spec.md',
+      }),
+    ).rejects.toThrow(ConfigError);
+  });
+});
