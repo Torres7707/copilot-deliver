@@ -210,10 +210,20 @@ describe('the YAML subset parser', () => {
     expect(parseYamlSubset('limits: { lines: 80, branches: 75 }')).toEqual({
       limits: { lines: 80, branches: 75 },
     });
+    // Nested collections and quoted values keep their commas.
+    expect(parseYamlSubset('matrix: [{ id: a }, b]')).toEqual({
+      matrix: [{ id: 'a' }, 'b'],
+    });
+    expect(parseYamlSubset('values: ["a,b", c]')).toEqual({
+      values: ['a,b', 'c'],
+    });
 
     for (const malformed of [
       'types: [published',
+      'types: [published}',
       'limits: { lines: 80',
+      'limits: { lines: 80]',
+      'matrix: [{ id: a }, b',
       'name: "unterminated',
       "name: 'unterminated",
       'name: "quoted"trailing',

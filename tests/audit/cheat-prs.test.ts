@@ -60,7 +60,11 @@ afterEach(async () => {
   }
 });
 
-describe('audit cheat-PR integration tests', () => {
+// These tests create git repositories and run the audit against them, which is slower than the
+// default 5s test timeout on a loaded CI runner.
+const INTEGRATION_TIMEOUT = 30_000;
+
+describe('audit cheat-PR integration tests', { timeout: INTEGRATION_TIMEOUT }, () => {
   it('Cheat PR #1: catches test hollowing, suppression comments, and deleted tests while allowing clean git mv', async () => {
     const repo = await createRepo();
     await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));

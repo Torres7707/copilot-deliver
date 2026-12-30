@@ -29,10 +29,84 @@ function stripComment(text: string): string {
   return text;
 }
 
+/**
+ * Splits the entries of a flow collection on top-level commas only: nested collections and
+ * quoted values keep their commas.
+ */
+function splitFlowEntries(inner: string): string[] {
+  const entries: string[] = [];
+  let current = '';
+  let depth = 0;
+  let quote: string | undefined;
+
+  for (const character of inner) {
+    if (quote !== undefined) {
+      current += character;
+      if (character === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      quote = character;
+      current += character;
+      continue;
+    }
+    if (character === '[' || character === '{') {
+      depth += 1;
+      current += character;
+      continue;
+    }
+    if (character === ']' || character === '}') {
+      depth -= 1;
+      current += character;
+      continue;
+    }
+    if (character === ',' && depth === 0) {
+      entries.push(current);
+      current = '';
+      continue;
+    }
+    current += character;
+  }
+
+  if (quote !== undefined) {
+    throw new Error('Unterminated quote in a flow collection');
+  }
+  if (depth !== 0) {
+    throw new Error('Unbalanced delimiters in a flow collection');
+  }
+  entries.push(current);
+  return entries.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+}
+
 function parseScalar(raw: string): YamlValue {
   const value = raw.trim();
   if (value.length === 0) {
     return null;
+  }
+  if (value.startsWith('[') || value.startsWith('{')) {
+    const closing = value.startsWith('[') ? ']' : '}';
+    if (!value.endsWith(closing)) {
+      throw new Error(`Unterminated flow collection: ${raw}`);
+    }
+    const inner = value.slice(1, -1).trim();
+    if (inner.length === 0) {
+      return value.startsWith('[') ? [] : {};
+    }
+    const entries = splitFlowEntries(inner);
+    if (value.startsWith('[')) {
+      return entries.map((entry) => parseScalar(entry));
+    }
+    const mapping: YamlMapping = {};
+    for (const entry of entries) {
+      const pair = splitKey(entry);
+      if (pair === null) {
+        throw new Error(`Unsupported flow mapping entry: ${entry}`);
+      }
+      mapping[pair.key] = parseScalar(pair.rest);
+    }
+    return mapping;
   }
   if (value.startsWith("'") || value.startsWith('"')) {
     const quote = value[0] ?? '';
@@ -48,34 +122,6 @@ function parseScalar(raw: string): YamlValue {
   }
   if (value.includes('"') || value.includes("'")) {
     throw new Error(`Unexpected quote in scalar: ${raw}`);
-  }
-  if (value.startsWith('[')) {
-    if (!value.endsWith(']')) {
-      throw new Error(`Unterminated flow sequence: ${raw}`);
-    }
-    const inner = value.slice(1, -1).trim();
-    if (inner.length === 0) {
-      return [];
-    }
-    return inner.split(',').map((entry) => parseScalar(entry));
-  }
-  if (value.startsWith('{')) {
-    if (!value.endsWith('}')) {
-      throw new Error(`Unterminated flow mapping: ${raw}`);
-    }
-    const inner = value.slice(1, -1).trim();
-    if (inner.length === 0) {
-      return {};
-    }
-    const mapping: YamlMapping = {};
-    for (const entry of inner.split(',')) {
-      const pair = splitKey(entry.trim());
-      if (pair === null) {
-        throw new Error(`Unsupported flow mapping entry: ${entry}`);
-      }
-      mapping[pair.key] = parseScalar(pair.rest);
-    }
-    return mapping;
   }
   if (value === 'true') {
     return true;
