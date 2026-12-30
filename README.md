@@ -142,7 +142,7 @@ copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
 
 `--check` re-verifies an existing manifest instead of generating one. It verifies that every referenced artifact exists, that its SHA-256 matches the hash recorded in the manifest, and that the recorded `commitSha` matches the current HEAD. For unit evidence it re-parses the archived test report and coverage report, recomputes the per-AC test counts, bound test names and coverage percentages, and re-derives every logic AC status. The inputs that decide whether an AC may be verified — its evidence mode, its coverage scope and the coverage thresholds — are re-read from the **specification** and from `.copilot-deliver.json`, never from the manifest, and the manifest must contain exactly the acceptance criteria declared in the spec. A hand-written or tampered `evidence.json` (flipped mode, lowered threshold, edited status or count, dropped AC, stripped unit evidence) therefore fails the check.
 
-Pass `--spec <path>` to verify against an explicit specification instead of the path recorded in the manifest; the manifest also records the SHA-256 of the specification it was generated from, and a mismatch fails the check.
+Pass `--spec <path>` to pin the specification the check runs against. Unit evidence is **only** verified against a pinned specification: the path recorded in the manifest is under the manifest's own control, so `--check` without `--spec` refuses to verify unit evidence, and a pinned specification that cannot be read fails instead of falling back. The manifest also records the SHA-256 of the specification it was generated from, and a mismatch fails the check.
 
 ### Anti-cheat rules for logic evidence
 

@@ -1605,13 +1605,12 @@ async function readSpecForCheck(
   realRoot: string,
   specPathOverride?: string,
 ): Promise<{ spec?: ParsedSpec; sha256?: string; resolvedPath?: string; error?: string }> {
-  const candidates = [
-    ...(specPathOverride !== undefined && specPathOverride.length > 0
+  // An explicitly pinned specification is used exclusively: falling back to the path recorded in
+  // the manifest would let a manifest point the check at a different specification.
+  const candidates =
+    specPathOverride !== undefined && specPathOverride.length > 0
       ? [path.resolve(realRoot, specPathOverride)]
-      : []),
-    path.resolve(realRoot, manifest.specPath),
-    path.resolve(manifestDir, manifest.specPath),
-  ];
+      : [path.resolve(realRoot, manifest.specPath), path.resolve(manifestDir, manifest.specPath)];
   for (const candidate of candidates) {
     if (await isRegularFile(candidate)) {
       try {
@@ -1751,6 +1750,13 @@ async function verifyUnitEvidence(
 
   // The specification and the configuration decide the evidence contract; the manifest only records
   // what the generator produced.
+  if (hasUnitEvidence && (specPathOverride === undefined || specPathOverride.length === 0)) {
+    // Unit evidence is only verifiable against a pinned specification: the path recorded in the
+    // manifest is attacker-controlled and could point at a different (decoy) specification.
+    mismatches.push(
+      'Unit evidence must be verified against an explicitly pinned specification; pass --spec <path>',
+    );
+  }
   const specResult = await readSpecForCheck(manifest, manifestDir, realRoot, specPathOverride);
   const configResult = await loadCheckConfig(realRoot);
   if (specResult.error !== undefined) {

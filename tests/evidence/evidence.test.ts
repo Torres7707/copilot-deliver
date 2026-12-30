@@ -812,6 +812,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath: result.manifestPath,
       cwd: dir,
       expectedCommitSha: 'logic-sha',
+      specPath: 'spec.md',
     });
     expect(integrity.ok).toBe(true);
     expect(integrity.unitEvidenceMismatches).toEqual([]);
@@ -966,6 +967,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'check-sha',
+      specPath: 'spec.md',
     });
     expect(clean.ok).toBe(true);
 
@@ -973,6 +975,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'another-sha',
+      specPath: 'spec.md',
     });
     expect(wrongSha.ok).toBe(false);
     expect(wrongSha.commitMatches).toBe(false);
@@ -994,6 +997,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'check-sha',
+      specPath: 'spec.md',
     });
     expect(countCheck.ok).toBe(false);
     expect(countCheck.unitEvidenceMismatches.join(' ')).toContain('passed test count mismatch');
@@ -1007,6 +1011,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'check-sha',
+      specPath: 'spec.md',
     });
     expect(coverageCheck.ok).toBe(false);
     expect(coverageCheck.unitEvidenceMismatches.join(' ')).toContain('line coverage mismatch');
@@ -1020,6 +1025,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'check-sha',
+      specPath: 'spec.md',
     });
     expect(tampered.ok).toBe(false);
     expect(tampered.unitEvidenceMismatches.join(' ')).toContain('sha256 mismatch');
@@ -1037,6 +1043,7 @@ describe('logic acceptance criteria evidence', () => {
     let generateCode = -1;
     let checkCode = -1;
     let tamperedCode = -1;
+    let unpinnedCode = -1;
     try {
       generateCode = await runCli([
         'node',
@@ -1061,6 +1068,19 @@ describe('logic acceptance criteria evidence', () => {
         '--cwd',
         dir,
         '--check',
+        '--spec',
+        'spec.md',
+        '--commit-sha',
+        'cli-sha',
+        '--json',
+      ]);
+      unpinnedCode = await runCli([
+        'node',
+        'copilot-deliver',
+        'evidence',
+        '--cwd',
+        dir,
+        '--check',
         '--commit-sha',
         'cli-sha',
         '--json',
@@ -1077,6 +1097,8 @@ describe('logic acceptance criteria evidence', () => {
         '--cwd',
         dir,
         '--check',
+        '--spec',
+        'spec.md',
         '--commit-sha',
         'cli-sha',
         '--json',
@@ -1089,7 +1111,10 @@ describe('logic acceptance criteria evidence', () => {
     expect(generateCode).toBe(1);
     expect(checkCode).toBe(0);
     expect(tamperedCode).toBe(1);
+    // Unit evidence is only verifiable against a pinned specification.
+    expect(unpinnedCode).toBe(1);
     expect(captured.join('')).toContain('unitEvidenceMismatches');
+    expect(captured.join('')).toContain('--spec <path>');
   });
 
   it('does not verify a logic AC bound through a test file that uses .only()', async () => {
@@ -1142,6 +1167,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath: result.manifestPath,
       cwd: dir,
       expectedCommitSha: 'hash-sha',
+      specPath: 'spec.md',
     });
     expect(check.ok).toBe(false);
     expect(check.unitEvidenceMismatches.join(' ')).toContain('no sha256 recorded');
@@ -1171,6 +1197,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath: result.manifestPath,
       cwd: dir,
       expectedCommitSha: 'status-sha',
+      specPath: 'spec.md',
     });
     expect(check.ok).toBe(false);
     expect(check.unitEvidenceMismatches.join(' ')).toContain('status mismatch');
@@ -1254,6 +1281,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'attack-sha',
+      specPath: 'spec.md',
     });
     expect(flippedCheck.ok).toBe(false);
     expect(flippedCheck.unitEvidenceMismatches.join(' ')).toContain('evidence mode mismatch');
@@ -1269,6 +1297,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'attack-sha',
+      specPath: 'spec.md',
     });
     expect(loweredCheck.ok).toBe(false);
     expect(loweredCheck.unitEvidenceMismatches.join(' ')).toContain('below the configured thresholds');
@@ -1282,6 +1311,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath,
       cwd: dir,
       expectedCommitSha: 'attack-sha',
+      specPath: 'spec.md',
     });
     expect(droppedCheck.ok).toBe(false);
     expect(droppedCheck.unitEvidenceMismatches.join(' ')).toContain(
@@ -1320,6 +1350,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath: result.manifestPath,
       cwd: dir,
       expectedCommitSha: 'stripped-sha',
+      specPath: 'spec.md',
     });
     expect(check.ok).toBe(false);
     const joined = check.unitEvidenceMismatches.join(' ');
@@ -1345,6 +1376,7 @@ describe('logic acceptance criteria evidence', () => {
       manifestPath: result.manifestPath,
       cwd: dir,
       expectedCommitSha: 'spec-sha',
+      specPath: 'spec.md',
     });
     expect(edited.ok).toBe(false);
     expect(edited.unitEvidenceMismatches.join(' ')).toContain('Specification sha256 mismatch');
@@ -1357,5 +1389,66 @@ describe('logic acceptance criteria evidence', () => {
       specPath: 'spec.md',
     });
     expect(restored.ok).toBe(true);
+  });
+
+  it('ignores a decoy specification recorded in the manifest and requires a readable pinned spec', async () => {
+    const dir = await createLogicProject();
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'decoy-sha',
+    });
+
+    // A decoy specification that declares the logic criterion as ui.
+    const decoy = `# Decoy\n\n## Acceptance Criteria\n\n- **AC-1**: The dashboard renders the money summary table.\n- **AC-2**: Currency amounts are rounded half-up to two decimals.\n`;
+    await writeFile(path.join(dir, 'decoy.md'), decoy, 'utf8');
+    const decoyBytes = Buffer.from(decoy, 'utf8');
+    const raw = JSON.parse(await readFile(result.manifestPath, 'utf8')) as {
+      specPath: string;
+      specSha256?: string;
+      entries: Array<Record<string, unknown>>;
+    };
+    raw.specPath = 'decoy.md';
+    raw.specSha256 = createHash('sha256').update(decoyBytes).digest('hex');
+    const decoyEntry = raw.entries.find((entry) => entry.id === 'AC-2');
+    if (decoyEntry) {
+      decoyEntry.evidenceMode = 'ui';
+      delete decoyEntry.unitEvidence;
+      delete decoyEntry.coverage;
+      decoyEntry.status = 'verified';
+      decoyEntry.tests = ['fake'];
+    }
+    await writeFile(result.manifestPath, JSON.stringify(raw, null, 2), 'utf8');
+
+    // The pinned specification is the real one: the decoy in the manifest is ignored.
+    const pinned = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'decoy-sha',
+      specPath: 'spec.md',
+    });
+    expect(pinned.ok).toBe(false);
+    expect(pinned.unitEvidenceMismatches.join(' ')).toContain('evidence mode mismatch');
+    expect(pinned.unitEvidenceMismatches.join(' ')).toContain('Specification sha256 mismatch');
+
+    // Without a pinned specification the check refuses to verify unit evidence.
+    const unpinned = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'decoy-sha',
+    });
+    expect(unpinned.ok).toBe(false);
+    expect(unpinned.unitEvidenceMismatches.join(' ')).toContain('--spec <path>');
+
+    // A pinned specification that does not exist must fail instead of falling back.
+    const missing = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'decoy-sha',
+      specPath: 'does-not-exist.md',
+    });
+    expect(missing.ok).toBe(false);
   });
 });
