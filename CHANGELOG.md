@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `copilot-deliver evidence` accepts `--test-report` (alias `--vitest-report`) and `--coverage-report`; precedence is CLI flag > config > auto-discovered default paths.
 - The PR traceability table shows the unit-test and coverage cells for logic acceptance criteria; `ui` criteria produce identical markdown and identical statuses as before.
 - README and README.zh-CN document the spec syntax, the `evidence.unit` configuration (Vitest and Jest/JUnit examples) and `evidence --check`.
+- `copilot-deliver evidence --check` re-derives the evidence contract from the **specification** and from `.copilot-deliver.json` instead of trusting the manifest: the manifest must contain exactly the acceptance criteria declared in the spec, with the same evidence mode, the same coverage scope and the configured thresholds, and every logic status is recomputed from the archived reports. Unit evidence is only verified against an explicitly pinned `--spec`, and the pinned specification must be the version committed at HEAD.
+- A logic acceptance criterion whose bound test file was not modified in the current working tree now carries a **stale test warning** in the manifest notes (informational, never a failure): a pre-existing test that merely carries the same `AC-n` number must not stand in for the new behavior.
+- `init` also scaffolds `.github/skills/deliver/SKILL.md`, so `/deliver` works on the VS Code 1.151+ agent runtime that ignores prompt files; `.github/prompts/deliver.prompt.md` and `.github/agents/deliver.agent.md` are kept for older runtimes. The handoff prefers the `request_agent_handoff` tool and falls back to the `handoffs` button / agent selector.
+- `deliver-verifier.agent.md` no longer pins a model id (a retired id makes the agent unselectable in newer runtimes); the `model-policy: required` contract and the read-only tool list stay, and the distinct-model guarantee moves to `runner.verifierModel` plus the agent instructions.
+- The Stage 1 / Stage 3 prompts, the `deliver-implement-guard` skill and the `deliver-pr-verifier` skill now require the verifier to open the bound test source and confirm the assertions really cover the criterion wording, and the Stage 3 order is: commit, then re-run `evidence` so the manifest binds to the delivered commit.
 
 ### Notes
 
