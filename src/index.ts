@@ -40,6 +40,7 @@ export {
   type HookStopOptions,
   type HookStopResult,
   runHookPreTool,
+  formatPreToolDenyStderr,
   isForbiddenEnvPath,
   type PreToolDecision,
   type VsCodePreToolOutput,

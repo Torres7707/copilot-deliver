@@ -42,6 +42,7 @@ export interface HookPreToolResult {
   exitCode: 0 | 2;
   decision: PreToolDecision;
   reason: string;
+  stderr: string;
   output: VsCodePreToolOutput;
 }
 
@@ -199,14 +200,20 @@ function buildOutput(decision: PreToolDecision, reason: string): VsCodePreToolOu
   };
 }
 
+export function formatPreToolDenyStderr(reason: string): string {
+  return reason.replace(/[\r\n]+/g, ' ').trim();
+}
+
 function toResult(decision: PreToolDecision, reason: string): HookPreToolResult {
+  const output = buildOutput(decision, reason);
   const allowed = decision === 'allow';
   return {
     ok: allowed,
     exitCode: allowed ? 0 : 2,
     decision,
     reason,
-    output: buildOutput(decision, reason),
+    stderr: allowed ? '' : formatPreToolDenyStderr(output.permissionDecisionReason),
+    output,
   };
 }
 
@@ -954,7 +961,6 @@ async function isAllowedNewE2eTestCreation(params: {
   realRepoRoot: string;
   target: string;
   normalizedTool: string;
-  toolInput: Record<string, unknown>;
   protectedPaths: readonly string[];
   nonAddPatchRelPaths: Set<string>;
 }): Promise<boolean> {
@@ -1108,14 +1114,111 @@ function extractSearchFields(input: Record<string, unknown>): string[] {
   return values;
 }
 
-function extractCommand(input: Record<string, unknown>): string | undefined {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseToolInputField(
+  fieldName: string,
+  value: unknown,
+  allowJsonString: boolean,
+): { ok: true; value: Record<string, unknown> } | { ok: false; reason: string } {
+  if (isPlainObject(value)) {
+    return { ok: true, value };
+  }
+  if (allowJsonString && typeof value === 'string') {
+    if (value.trim().length === 0) {
+      return { ok: true, value: {} };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return {
+        ok: false,
+        reason: `Blocked tool invocation: malformed JSON in ${fieldName}.`,
+      };
+    }
+    if (!isPlainObject(parsed)) {
+      return {
+        ok: false,
+        reason: `Blocked tool invocation: ${fieldName} JSON must decode to a JSON object.`,
+      };
+    }
+    return { ok: true, value: parsed };
+  }
+  return {
+    ok: false,
+    reason: `Blocked tool invocation: ${fieldName} must be a JSON object${allowJsonString ? ' or JSON-encoded object string' : ''}.`,
+  };
+}
+
+function parsePayloadToolName(
+  payload: Record<string, unknown>,
+): { ok: true; toolName: string | undefined } | { ok: false; reason: string } {
+  const nonEmpty: string[] = [];
+  for (const key of ['tool_name', 'toolName'] as const) {
+    if (!Object.hasOwn(payload, key) || payload[key] === undefined) {
+      continue;
+    }
+    const val = payload[key];
+    if (typeof val !== 'string') {
+      return {
+        ok: false,
+        reason: `Blocked tool invocation: ${key} must be a string.`,
+      };
+    }
+    if (val.trim().length > 0) {
+      nonEmpty.push(val);
+    }
+  }
+  const first = nonEmpty[0];
+  const second = nonEmpty[1];
+  if (
+    first !== undefined &&
+    second !== undefined &&
+    first.trim().toLowerCase() !== second.trim().toLowerCase()
+  ) {
+    return {
+      ok: false,
+      reason: 'Blocked tool invocation: conflicting tool_name and toolName values.',
+    };
+  }
+  return { ok: true, toolName: first };
+}
+
+function parseHookPayloadInputs(
+  payload: Record<string, unknown>,
+): { ok: true; inputs: Record<string, unknown>[] } | { ok: false; reason: string } {
+  const fields: ReadonlyArray<readonly [string, boolean]> = [
+    ['tool_input', false],
+    ['input', false],
+    ['toolArgs', true],
+    ['tool_args', true],
+  ];
+  const inputs: Record<string, unknown>[] = [];
+  for (const [fieldName, allowJsonString] of fields) {
+    if (!Object.hasOwn(payload, fieldName) || payload[fieldName] === undefined) {
+      continue;
+    }
+    const parsed = parseToolInputField(fieldName, payload[fieldName], allowJsonString);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    inputs.push(parsed.value);
+  }
+  return { ok: true, inputs };
+}
+
+function extractCommands(input: Record<string, unknown>): string[] {
+  const commands: string[] = [];
   for (const key of ['command', 'CommandLine', 'cmd', 'script']) {
     const val = input[key];
     if (typeof val === 'string' && val.trim().length > 0) {
-      return val;
+      commands.push(val);
     }
   }
-  return undefined;
+  return commands;
 }
 
 export async function runHookPreTool(
@@ -1128,7 +1231,7 @@ export async function runHookPreTool(
   const protectedAncestors = buildProtectedAncestors(protectedPaths);
 
   let toolName = options.tool;
-  let toolInput: Record<string, unknown> = options.input ? { ...options.input } : {};
+  const toolInputs: Record<string, unknown>[] = options.input ? [{ ...options.input }] : [];
 
   if (
     toolName === undefined &&
@@ -1149,41 +1252,43 @@ export async function runHookPreTool(
           'Blocked tool invocation: malformed or truncated JSON hook payload on stdin.',
         );
       }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      if (!isPlainObject(parsed)) {
         return toResult(
           'deny',
           'Blocked tool invocation: expected JSON object hook payload on stdin.',
         );
       }
-      const payload = parsed as Record<string, unknown>;
-      if (typeof payload.tool_name === 'string') {
-        toolName = payload.tool_name;
-      } else if (typeof payload.toolName === 'string') {
-        toolName = payload.toolName;
+      const parsedToolName = parsePayloadToolName(parsed);
+      if (!parsedToolName.ok) {
+        return toResult('deny', parsedToolName.reason);
       }
-      const nested = payload.tool_input ?? payload.input;
-      if (nested !== undefined) {
-        if (typeof nested !== 'object' || nested === null || Array.isArray(nested)) {
-          return toResult(
-            'deny',
-            'Blocked tool invocation: tool_input must be a JSON object.',
-          );
-        }
-        toolInput = { ...(nested as Record<string, unknown>) };
+      toolName = parsedToolName.toolName;
+      const parsedInputs = parseHookPayloadInputs(parsed);
+      if (!parsedInputs.ok) {
+        return toResult('deny', parsedInputs.reason);
       }
+      toolInputs.push(...parsedInputs.inputs);
     }
   }
 
   const normalizedTool = toolName?.trim().toLowerCase() ?? '';
-  const candidatePaths = extractStringPaths(toolInput, normalizedTool);
+  const candidatePaths: string[] = [];
+  const searchFields: string[] = [];
+  const commands: string[] = [];
+  if (options.command !== undefined && options.command.trim().length > 0) {
+    commands.push(options.command);
+  }
+  for (const input of toolInputs) {
+    candidatePaths.push(...extractStringPaths(input, normalizedTool));
+    searchFields.push(...extractSearchFields(input));
+    commands.push(...extractCommands(input));
+  }
   if (options.path) {
     candidatePaths.push(options.path);
   }
   if (options.paths) {
     candidatePaths.push(...options.paths);
   }
-  const searchFields = extractSearchFields(toolInput);
-  const command = options.command ?? extractCommand(toolInput);
 
   // 1. Secret .env* check applies to EVERY tool (paths AND search/grep fields).
   for (const target of candidatePaths) {
@@ -1212,27 +1317,32 @@ export async function runHookPreTool(
   }
 
   // 2. Hardened shell/terminal safety checks.
-  const isShellTool = SHELL_TOOL_NAMES.has(normalizedTool) || command !== undefined;
-  if (isShellTool && command !== undefined) {
-    const shellDecision = await evaluateShellCommand(
-      realCwd,
-      realRepoRoot,
-      command,
-      protectedPaths,
-      protectedAncestors,
-    );
-    if (shellDecision) {
-      return shellDecision;
+  const isShellTool = SHELL_TOOL_NAMES.has(normalizedTool) || commands.length > 0;
+  if (isShellTool && commands.length > 0) {
+    for (const command of commands) {
+      const shellDecision = await evaluateShellCommand(
+        realCwd,
+        realRepoRoot,
+        command,
+        protectedPaths,
+        protectedAncestors,
+      );
+      if (shellDecision) {
+        return shellDecision;
+      }
     }
   }
 
   // 3. Strict read-only allow-list: ONLY known read-only tools with NO command may skip write checks.
-  if (READ_ONLY_TOOL_NAMES.has(normalizedTool) && command === undefined) {
+  if (READ_ONLY_TOOL_NAMES.has(normalizedTool) && commands.length === 0) {
     return toResult('allow', `Read-only tool "${toolName ?? ''}" allowed.`);
   }
 
   // 4. Every non-read-only tool (including unknown/custom tools & patch tools) with any path is checked.
-  const nonAddPatchPaths = extractNonAddPatchPaths(toolInput, normalizedTool);
+  const nonAddPatchPaths: string[] = [];
+  for (const input of toolInputs) {
+    nonAddPatchPaths.push(...extractNonAddPatchPaths(input, normalizedTool));
+  }
   const nonAddPatchRelPaths = new Set<string>();
   for (const patchPath of nonAddPatchPaths) {
     const decodedPatch = decodeCandidatePath(patchPath);
@@ -1271,7 +1381,6 @@ export async function runHookPreTool(
         realRepoRoot,
         target,
         normalizedTool,
-        toolInput,
         protectedPaths,
         nonAddPatchRelPaths,
       });

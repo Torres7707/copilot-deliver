@@ -7,6 +7,7 @@ import type { CommandResult, CommandRunner } from '../../src/core/exec.js';
 import type { GitClient } from '../../src/core/git.js';
 import { MockGitHubClient } from '../../src/core/github-client.js';
 import {
+  checkNodePath,
   type DoctorCheckItem,
   type DoctorReport,
   isPlaceholderCodeowner,
@@ -578,7 +579,7 @@ describe('runDoctor', () => {
     for (const check of validReport.checks) {
       expected[check.status] += 1;
     }
-    expect(validReport.checks).toHaveLength(13);
+    expect(validReport.checks).toHaveLength(14);
     expect(validReport.checks.map((c) => c.id)).toEqual([
       'node-version',
       'git',
@@ -593,6 +594,7 @@ describe('runDoctor', () => {
       'config',
       'unit-evidence',
       'runner-models',
+      'node-path',
     ]);
     expect(validReport.summary).toEqual(expected);
     expect(validReport.ok).toBe(expected.fail === 0);
@@ -771,5 +773,141 @@ describe('runner-models doctor check', () => {
 
     expect(findCheck(report, 'runner-models').status).toBe('skip');
     expect(report.ok).toBe(true);
+  });
+});
+
+describe('node-path doctor check', () => {
+  it('passes for standard POSIX system directories on darwin and linux', async () => {
+    const cwd = await makeTempDir();
+    const standardPaths = [
+      '/usr/bin/node',
+      '/bin/node',
+      '/usr/local/bin/node',
+      '/opt/homebrew/bin/node',
+      '/usr/local/bin/../bin/node',
+    ];
+
+    for (const platform of ['darwin', 'linux'] as const) {
+      for (const execPath of standardPaths) {
+        const direct = checkNodePath(execPath, platform);
+        expect(direct.id).toBe('node-path');
+        expect(direct.status, `expected pass for ${execPath} on ${platform}`).toBe('pass');
+        expect(direct.details?.standardPosixDir).toBe(true);
+
+        const report = await runDoctor({
+          cwd,
+          nodeVersion: 'v22.14.0',
+          nodeExecPath: execPath,
+          platform,
+          commandRunner: makeFakeRunner(),
+          git: makeFakeGit(true),
+          github: new MockGitHubClient({ authenticated: true }),
+        });
+        expect(findCheck(report, 'node-path').status).toBe('pass');
+        expect(report.ok).toBe(true);
+      }
+    }
+  });
+
+  it('warns without failing doctor for non-standard or version-manager POSIX paths', async () => {
+    const cwd = await makeTempDir();
+    await mkdir(path.join(cwd, '.github', 'agents'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'prompts'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'skills', 'deliver'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'hooks'), { recursive: true });
+    await writeFile(path.join(cwd, '.github', 'agents', 'deliver.agent.md'), '---\nname: deliver\n---\n', 'utf8');
+    await writeFile(
+      path.join(cwd, '.github', 'agents', 'deliver-verifier.agent.md'),
+      '---\nname: deliver-verifier\n---\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(cwd, '.github', 'prompts', 'deliver.prompt.md'),
+      '---\nagent: deliver\n---\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(cwd, '.github', 'skills', 'deliver', 'SKILL.md'),
+      '---\nname: deliver\ndescription: Run delivery.\n---\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(cwd, '.github', 'hooks', 'hooks.json'),
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          preToolUse: [{ type: 'command', command: 'copilot-deliver hook-pre-tool' }],
+          stop: [{ type: 'command', command: 'copilot-deliver hook-stop' }],
+        },
+      }),
+      'utf8',
+    );
+
+    const cases: Array<{ execPath: string; versionManager?: string }> = [
+      { execPath: '/home/dev/.local/state/fnm_multishells/12345_1700000000000/bin/node', versionManager: 'fnm' },
+      { execPath: '/home/dev/.local/share/fnm/node-versions/v22.14.0/installation/bin/node', versionManager: 'fnm' },
+      { execPath: '/home/dev/.nvm/versions/node/v22.14.0/bin/node', versionManager: 'nvm' },
+      { execPath: '/home/dev/.volta/tools/image/node/22.14.0/bin/node', versionManager: 'volta' },
+      { execPath: '/home/dev/.asdf/installs/nodejs/22.14.0/bin/node', versionManager: 'asdf' },
+      { execPath: '/home/dev/.local/share/mise/installs/node/22.14.0/bin/node', versionManager: 'mise' },
+      { execPath: '/opt/custom/node-22/bin/node' },
+      { execPath: '/usr/bin/nested/node' },
+      { execPath: '' },
+      { execPath: 'node' },
+    ];
+
+    for (const platform of ['darwin', 'linux'] as const) {
+      for (const tc of cases) {
+        const direct = checkNodePath(tc.execPath, platform);
+        expect(direct.status, `expected warn for ${tc.execPath} on ${platform}`).toBe('warn');
+        expect(direct.details?.standardPosixDir).toBe(false);
+        expect(direct.summary).toContain('.github/hooks/hooks.json');
+        expect(direct.summary).toContain('127');
+        expect(direct.remediation).toContain('code <repo>');
+        expect(direct.remediation).toMatch(/symlink/i);
+        if (tc.versionManager !== undefined) {
+          expect(direct.details?.versionManager).toBe(tc.versionManager);
+        } else {
+          expect(direct.details?.versionManager).toBeUndefined();
+        }
+      }
+    }
+
+    const report = await runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      nodeExecPath: '/home/dev/.local/state/fnm_multishells/12345_1700000000000/bin/node',
+      platform: 'darwin',
+      commandRunner: makeFakeRunner(),
+      git: makeFakeGit(true),
+      github: new MockGitHubClient({ authenticated: true }),
+    });
+    const check = findCheck(report, 'node-path');
+    expect(check.status).toBe('warn');
+    expect(report.ok).toBe(true);
+    expect(report.modes.every((m) => m.ready)).toBe(true);
+  });
+
+  it('skips the POSIX GUI PATH check on Windows', async () => {
+    const cwd = await makeTempDir();
+    for (const execPath of [
+      'C:\\Program Files\\nodejs\\node.exe',
+      'C:\\Users\\dev\\AppData\\Local\\fnm_multishells\\123\\node.exe',
+    ]) {
+      const direct = checkNodePath(execPath, 'win32');
+      expect(direct.status).toBe('skip');
+
+      const report = await runDoctor({
+        cwd,
+        nodeVersion: 'v22.14.0',
+        nodeExecPath: execPath,
+        platform: 'win32',
+        commandRunner: makeFakeRunner(),
+        git: makeFakeGit(true),
+        github: new MockGitHubClient({ authenticated: true }),
+      });
+      expect(findCheck(report, 'node-path').status).toBe('skip');
+      expect(report.ok).toBe(true);
+    }
   });
 });

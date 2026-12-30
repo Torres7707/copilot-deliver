@@ -28,6 +28,8 @@ export interface DoctorOptions {
   git?: GitClient;
   github?: GitHubClient;
   nodeVersion?: string;
+  nodeExecPath?: string;
+  platform?: NodeJS.Platform;
   strict?: boolean;
 }
 
@@ -1032,12 +1034,98 @@ async function checkRunnerModels(cwd: string): Promise<DoctorCheckItem> {
     details: { ...details, distinct: true },
   };
 }
+export const STANDARD_POSIX_NODE_DIRS: readonly string[] = [
+  '/usr/bin',
+  '/bin',
+  '/usr/local/bin',
+  '/opt/homebrew/bin',
+];
+const STANDARD_POSIX_NODE_DIR_SET: ReadonlySet<string> = new Set(STANDARD_POSIX_NODE_DIRS);
+
+function detectNodeVersionManager(normalizedPosixPath: string): string | undefined {
+  const segments = normalizedPosixPath.toLowerCase().split('/');
+  for (const segment of segments) {
+    if (segment === 'fnm_multishells' || segment === '.fnm' || segment === 'fnm') {
+      return 'fnm';
+    }
+    if (segment === '.nvm' || segment === 'nvm') {
+      return 'nvm';
+    }
+    if (segment === '.volta' || segment === 'volta') {
+      return 'volta';
+    }
+    if (segment === '.asdf' || segment === 'asdf') {
+      return 'asdf';
+    }
+    if (segment === '.mise' || segment === 'mise') {
+      return 'mise';
+    }
+  }
+  return undefined;
+}
+
+export function checkNodePath(
+  nodeExecPath: string,
+  platform: NodeJS.Platform = process.platform,
+): DoctorCheckItem {
+  if (platform === 'win32') {
+    return {
+      id: 'node-path',
+      name: 'Node.js PATH visibility (GUI hooks)',
+      status: 'skip',
+      summary: 'Skipped POSIX GUI PATH check on Windows',
+      details: { execPath: nodeExecPath, platform, skippedReason: 'non-POSIX platform' },
+    };
+  }
+
+  const trimmed = nodeExecPath.trim();
+  const isAbsolutePosix = trimmed.startsWith('/');
+  const normalized = isAbsolutePosix ? path.posix.normalize(trimmed) : trimmed;
+  const nodeDir = isAbsolutePosix ? path.posix.dirname(normalized) : '';
+
+  if (isAbsolutePosix && STANDARD_POSIX_NODE_DIR_SET.has(nodeDir)) {
+    return {
+      id: 'node-path',
+      name: 'Node.js PATH visibility (GUI hooks)',
+      status: 'pass',
+      summary: `Node.js binary (${normalized}) is in standard POSIX system directory ${nodeDir}`,
+      details: {
+        execPath: normalized,
+        dir: nodeDir,
+        platform,
+        standardPosixDir: true,
+      },
+    };
+  }
+
+  const versionManager = isAbsolutePosix ? detectNodeVersionManager(normalized) : undefined;
+  const locationLabel = nodeDir || trimmed || 'unknown';
+  return {
+    id: 'node-path',
+    name: 'Node.js PATH visibility (GUI hooks)',
+    status: 'warn',
+    summary: `Node.js (${locationLabel}) is outside standard POSIX system directories; launching VS Code from a GUI launcher (Dock/Spotlight) without shell PATH inheritance can cause .github/hooks/hooks.json (preToolUse/stop) to exit 127 (node: not found) — launch \`code <repo>\` from a shell or expose a stable \`node\` symlink`,
+    remediation:
+      'Launch VS Code from a shell with node on PATH (`code <repo>`), or expose a stable `node` symlink in a standard system directory such as `/usr/local/bin/node` or `/opt/homebrew/bin/node`.',
+    details: {
+      execPath: normalized,
+      dir: nodeDir || null,
+      platform,
+      standardPosixDir: false,
+      standardDirs: [...STANDARD_POSIX_NODE_DIRS],
+      ...(versionManager ? { versionManager } : {}),
+    },
+  };
+}
+
 export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> {
   const cwd = path.resolve(options?.cwd ?? process.cwd());
   const runner = options?.commandRunner ?? new NodeCommandRunner();
   const git = options?.git ?? new ExecGitClient(runner);
   const github = options?.github ?? new GhCliGitHubClient(runner);
   const nodeVersion = options?.nodeVersion ?? process.version;
+  const nodeExecPath = options?.nodeExecPath ?? process.execPath;
+  const platform = options?.platform ?? process.platform;
 
   const nodeCheck = checkNodeVersion(nodeVersion);
   const gitCheck = await checkGitCli(runner, cwd);
@@ -1057,6 +1145,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const configCheck = await checkConfig(cwd);
   const unitEvidenceCheck = await checkUnitEvidence(cwd);
   const runnerModelsCheck = await checkRunnerModels(cwd);
+  const nodePathCheck = checkNodePath(nodeExecPath, platform);
 
   const checks: DoctorCheckItem[] = [
     nodeCheck,
@@ -1072,6 +1161,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     configCheck,
     unitEvidenceCheck,
     runnerModelsCheck,
+    nodePathCheck,
   ];
 
   const modes = buildModeReadiness(checks);
