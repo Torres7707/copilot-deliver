@@ -47,6 +47,109 @@ spec / issue
 - **Single-repo limits vs GitHub Rulesets**: Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
 - **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, `model-policy: required`, read-only `tools`, and distinct `model`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
 
+## Logic Acceptance Criteria (Unit Test + Coverage Evidence)
+
+Since v0.1.2 every acceptance criterion (AC) carries an **evidence mode**. The mode is a property of the *spec*, never of the implementation: an AC that is `ui` in the base ref cannot be silently downgraded to `logic` to escape screenshots and axe checks.
+
+| Mode | Meaning | Required evidence |
+| --- | --- | --- |
+| `ui` (default) | User-visible behavior | Playwright test passed + screenshot (SHA-256) + axe 0 violations |
+| `logic` | Non-visual behavior (parsing, calculation, validation, permission rules) | Unit/component test passed + coverage thresholds met |
+
+### Spec syntax
+
+Inline tags on the AC line:
+
+```markdown
+- **AC-1**: The dashboard renders the summary table.
+- **AC-2** [logic]: Currency amounts are rounded half-up.
+- **AC-3** [evidence: logic] [sources: src/money.ts, src/ledger.ts]: Ledger entries reject negative amounts.
+```
+
+Table with an `Evidence` column:
+
+```markdown
+| AC | Requirement | Evidence | Source Files |
+| --- | --- | --- | --- |
+| AC-1 | The dashboard renders the summary table. | ui | |
+| AC-2 | Currency amounts are rounded half-up. | logic | src/money.ts |
+```
+
+- The `Evidence` column is detected by its header cell (`Evidence`, `Evidence Mode`, `证据`, `证据模式`); the source column by `Source Files`, `Sources`, `Source`, `源文件`, `覆盖范围`, `覆盖文件`.
+- An AC without a mode annotation is `ui`. An unrecognized mode value normalizes to `ui`, never to `logic`.
+- There is no "both" mode: split the requirement into one `ui` AC and one `logic` AC so each has exactly one evidence contract.
+
+### The `evidence.unit` configuration block
+
+`copilot-deliver init` detects the unit-test runner of the project and writes it into `.copilot-deliver.json`. The unit-test framework is **never hard-coded**: `evidence` reads reports through a format adapter layer (Jest/Vitest JSON, JUnit XML, TAP), so any runner that can emit a supported report format works — including a custom runner with `reportFormat: "junit"`.
+
+A Vitest project:
+
+```json
+{
+  "evidence": {
+    "outputDir": ".copilot-deliver/evidence",
+    "viewports": ["1440x900", "390x844"],
+    "requireAxe": true,
+    "unit": {
+      "runner": "vitest",
+      "reportFormat": "jest-json",
+      "reportCommand": "vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=.copilot-deliver/coverage",
+      "reportPath": ".copilot-deliver/unit-results.json",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": ".copilot-deliver/coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+A Jest project that emits JUnit XML (the same shape works for any custom runner with `reportFormat: "junit"`):
+
+```json
+{
+  "evidence": {
+    "unit": {
+      "runner": "jest",
+      "reportFormat": "junit",
+      "reportCommand": "jest --ci --reporters=jest-junit --coverage",
+      "reportPath": "junit.xml",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": "coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+A `logic` AC is bound to a unit/component test whose **full test title contains the token `AC-n`**, and the coverage scope is the declared `[sources: ...]` list. Reports are produced with the configured `evidence.unit.reportCommand`.
+
+### Generating the evidence
+
+```sh
+copilot-deliver evidence --spec docs/specs/my-feature.md \
+  --test-report .copilot-deliver/unit-results.json \
+  --coverage-report .copilot-deliver/coverage/coverage-summary.json
+```
+
+Precedence: **CLI flag > config > auto-discovered default paths** (`.copilot-deliver/unit-results.json`, `.copilot-deliver/coverage/coverage-summary.json`).
+
+### `evidence --check`
+
+```sh
+copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
+```
+
+`--check` re-verifies an existing manifest instead of generating one. It verifies that every referenced artifact exists, that its SHA-256 matches the hash recorded in the manifest, that the recorded `commitSha` matches the current HEAD, and that the unit evidence (test report and coverage report) is consistent with the manifest. A hand-written or tampered `evidence.json` therefore fails the check.
+
+### Anti-cheat rules for logic evidence
+
+- `ac-evidence-mode-downgraded` (error): an AC that exists as `ui` in the base-ref spec is changed to `logic` at head. Adding a **new** logic AC is allowed.
+- `evidence-coverage-threshold-lowered` (error): `.copilot-deliver.json` lowers or removes `evidence.unit.coverageThresholds`, sets `coverageFormat` to `none`, or drops `evidence.unit`.
+- `coverage-disabled` (error): a test-runner config sets `coverage.enabled = false`.
+
+`doctor` additionally reports a `unit-evidence` check (`pass` / `warn` / `skip`, never `fail` for a non-Vitest project).
+
 ## Explicit Non-Goals (v0.1)
 
 - Live IdP / SSO / MFA E2E tests (mocked auth boundaries only).

@@ -6,6 +6,11 @@ import {
   DEFAULT_VSCODE_RUNNER_CONFIG,
   type PackageManager,
   serializeConfig,
+  type UnitCoverageFormat,
+  type UnitEvidenceConfig,
+  UnitEvidenceConfigSchema,
+  type UnitReportFormat,
+  type UnitTestRunner,
 } from '../core/config.js';
 import type { DetectedProject } from './detect.js';
 
@@ -76,7 +81,87 @@ export function mergeCopilotInstructions(
   return `${existing}${separator}${fencedBlock}\n`;
 }
 
+/**
+ * Documented shape of `DetectedProject.unitTest` (detection lives in `./detect.js`).
+ * It is read defensively so `init` keeps working when detection does not expose it.
+ */
+interface DetectedUnitTest {
+  runner: UnitTestRunner;
+  reportFormat: UnitReportFormat;
+  reportCommand?: string;
+  reportPath?: string;
+  coverageFormat: UnitCoverageFormat;
+  coverageReportPath?: string;
+  coverageThresholds: { lines: number; branches: number };
+}
+
+function readDetectedUnitTest(detection: DetectedProject): DetectedUnitTest | undefined {
+  const candidate: unknown = (detection as unknown as { unitTest?: unknown }).unitTest;
+  if (typeof candidate !== 'object' || candidate === null) {
+    return undefined;
+  }
+
+  const record = candidate as Record<string, unknown>;
+  const thresholds = record.coverageThresholds;
+  if (
+    typeof record.runner !== 'string' ||
+    typeof record.reportFormat !== 'string' ||
+    typeof record.coverageFormat !== 'string' ||
+    typeof thresholds !== 'object' ||
+    thresholds === null
+  ) {
+    return undefined;
+  }
+
+  const { lines, branches } = thresholds as Record<string, unknown>;
+  if (typeof lines !== 'number' || typeof branches !== 'number') {
+    return undefined;
+  }
+
+  const detected: DetectedUnitTest = {
+    runner: record.runner as UnitTestRunner,
+    reportFormat: record.reportFormat as UnitReportFormat,
+    coverageFormat: record.coverageFormat as UnitCoverageFormat,
+    coverageThresholds: { lines, branches },
+  };
+  if (typeof record.reportCommand === 'string') {
+    detected.reportCommand = record.reportCommand;
+  }
+  if (typeof record.reportPath === 'string') {
+    detected.reportPath = record.reportPath;
+  }
+  if (typeof record.coverageReportPath === 'string') {
+    detected.coverageReportPath = record.coverageReportPath;
+  }
+  return detected;
+}
+
+/** Writes the detected unit-evidence block into the generated `.copilot-deliver.json`. */
+function buildUnitEvidenceConfig(detection: DetectedProject): UnitEvidenceConfig | undefined {
+  const detected = readDetectedUnitTest(detection);
+  if (detected === undefined) {
+    return undefined;
+  }
+
+  const parsed = UnitEvidenceConfigSchema.safeParse({
+    runner: detected.runner,
+    reportFormat: detected.reportFormat,
+    ...(detected.reportCommand !== undefined ? { reportCommand: detected.reportCommand } : {}),
+    ...(detected.reportPath !== undefined ? { reportPath: detected.reportPath } : {}),
+    coverageFormat: detected.coverageFormat,
+    ...(detected.coverageReportPath !== undefined
+      ? { coverageReportPath: detected.coverageReportPath }
+      : {}),
+    coverageThresholds: { ...detected.coverageThresholds },
+    defaultSourceFiles: [],
+  });
+
+  return parsed.success ? parsed.data : undefined;
+}
+
 function buildConfigContent(detection: DetectedProject): string {
+  const unit = buildUnitEvidenceConfig(detection);
+
   return serializeConfig({
     version: 1,
     mode: 'enforce',
@@ -92,6 +177,7 @@ function buildConfigContent(detection: DetectedProject): string {
       outputDir: DEFAULT_EVIDENCE_CONFIG.outputDir,
       viewports: [...DEFAULT_EVIDENCE_CONFIG.viewports],
       requireAxe: DEFAULT_EVIDENCE_CONFIG.requireAxe,
+      ...(unit !== undefined ? { unit } : {}),
     },
     workspace: {
       root: '.',
@@ -142,6 +228,10 @@ function buildCopilotInstructionsFencedBlock(detection: DetectedProject): string
     `- Package manager: \`${detection.packageManager}\` (${detection.monorepo ? 'monorepo workspace' : 'single package'})`,
     `- Contract mode: \`${detection.contract.type}\``,
     '- Keep changes strictly scoped to the assigned spec and acceptance criteria.',
+    '',
+    '## Evidence Modes',
+    '- `(ui)` acceptance criteria: Playwright test + screenshot + axe check.',
+    '- `(logic)` acceptance criteria: a unit/component test whose full test title contains `AC-n`, written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), plus the machine-readable report and coverage report from `evidence.unit.reportCommand`.',
     '',
     '## Non-Negotiable Redlines',
     '- Never weaken tests, lint rules, TypeScript strictness, or retry settings to pass checks.',
@@ -257,6 +347,11 @@ function buildImplementGuardSkill(): string {
     '   - On failure: `copilot-deliver checkpoint --run <runId> --stage 2 --status failed --error "<output>" --spec <specPath>`',
     '   - On frozen contract conflict: `copilot-deliver checkpoint --run <runId> --stage 2 --status contract_conflict --reason "<reason>" --spec <specPath>`',
     '',
+    '## Evidence Modes',
+    '- A `(ui)` acceptance criterion is proven by a Playwright test, a screenshot, and an axe accessibility check.',
+    '- A `(logic)` acceptance criterion is proven by a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose full test title contains the token `AC-n`, plus the machine-readable report and the coverage report produced by the configured `evidence.unit.reportCommand`.',
+    '- The evidence mode belongs to the frozen spec: never change it, and never downgrade a `(ui)` criterion to `(logic)` to escape screenshots or axe checks.',
+    '',
     '## Forbidden Mutations',
     '- Never modify frozen specs (`docs/specs/**`), API schemas (`schemas/**`), or generated contract artifacts by hand.',
     '- Never alter existing acceptance tests, weaken assertions, or add `.skip`, `.only`, or `.todo`.',
@@ -325,7 +420,7 @@ function buildDeliverAgent(): string {
     '3. Ask the user ONLY if there is a genuine blocking ambiguity or frozen-contract conflict.',
     '',
     '## Stage 1: Failing Acceptance Tests',
-    '1. Follow `.github/skills/deliver-implement-guard/SKILL.md` to write failing tests annotated with every `AC-N` ID.',
+    '1. Follow `.github/skills/deliver-implement-guard/SKILL.md` to write failing tests annotated with every `AC-N` ID: `(ui)` criteria get a Playwright test (plus screenshot and axe evidence), `(logic)` criteria get a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`) whose full test title contains the token `AC-n`.',
     '2. Record completion:',
     '   `copilot-deliver checkpoint --run <runId> --stage 1 --status done --summary "<tests added>" --spec <specPath>`',
     '',
@@ -341,7 +436,7 @@ function buildDeliverAgent(): string {
     '   `copilot-deliver checkpoint --run <runId> --stage 2 --status done --summary "<summary>" --spec <specPath>`',
     '',
     '## Stage 3: Evidence & Independent Verifier Handoff',
-    '1. Generate Playwright report evidence (for example `.copilot-deliver/evidence/playwright-raw.json` using `copilot-deliver/playwright-reporter`), then run `copilot-deliver evidence --spec <specPath> --json` in the integrated terminal and confirm every `AC-N` is verified.',
+    '1. Generate Playwright report evidence (for example `.copilot-deliver/evidence/playwright-raw.json` using `copilot-deliver/playwright-reporter`). For `(logic)` criteria, run the configured `evidence.unit.reportCommand` so the machine-readable unit-test report and the coverage report exist, then run `copilot-deliver evidence --spec <specPath> --test-report <reportPath> --coverage-report <coverageReportPath> --json` in the integrated terminal and confirm every `AC-N` is verified.',
     '2. Prompt the user to click the **Hand off to read-only deliver-verifier** button below so verification runs in a fresh, strictly read-only, distinct-model context.',
     '',
     '## Redlines',
@@ -395,8 +490,9 @@ function buildVerifierAgent(): string {
     '## Responsibilities',
     '1. Compare changed files and implementation against the frozen specification and acceptance criteria.',
     '2. Follow `.github/skills/deliver-pr-verifier/SKILL.md` to verify `AC <-> Test <-> Screenshot <-> Status` evidence.',
-    '3. Flag any missing, stale, skipped, or mismatched evidence explicitly as `UNVERIFIED` and reject approval.',
-    '4. Report concrete file/line findings, merge danger rating, and rollback guidance. When dispatched by `vscode-agent`, the configured `stop` hook notifies the runner automatically.',
+    '3. For every `(logic)` acceptance criterion, require a passing unit/component test whose full test title contains `AC-n` (written for the unit-test runner configured in `.copilot-deliver.json`) and a coverage report that meets the configured thresholds. A `(logic)` criterion without coverage evidence is **not verified**.',
+    '4. Flag any missing, stale, skipped, or mismatched evidence explicitly as `UNVERIFIED` and reject approval.',
+    '5. Report concrete file/line findings, merge danger rating, and rollback guidance. When dispatched by `vscode-agent`, the configured `stop` hook notifies the runner automatically.',
     '',
   ].join('\n');
 }
@@ -491,8 +587,10 @@ function buildSpecTemplate(): string {
     '',
     '## Acceptance Criteria',
     '',
-    '- **AC-1**: Describe the primary user flow and verifiable expected result.',
-    '- **AC-2**: Describe the key error or boundary behavior and verifiable expected result.',
+    '<!-- The default evidence mode is `ui` (Playwright test + screenshot + axe check). Mark a non-visual criterion with the inline tag `[logic]` (or `[evidence: logic]`) and declare its coverage scope with `[sources: ...]`. Logic evidence uses the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), which `copilot-deliver init` detects from the project - it is never hard-coded to a specific framework. -->',
+    '',
+    '- **AC-1**: The dashboard renders the summary table.',
+    '- **AC-2** [logic] [sources: src/money.ts]: Currency amounts are rounded half-up.',
     '',
     '## UI States',
     '',

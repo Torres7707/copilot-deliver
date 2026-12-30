@@ -67,8 +67,28 @@ function formatAcList(spec: ParsedSpec): string {
     return '- (No explicit AC-* identifiers found in spec)';
   }
   return spec.acceptanceCriteria
-    .map((ac) => (ac.description ? `- ${ac.id}: ${ac.description}` : `- ${ac.id}`))
+    .map((ac) => {
+      const mode = ac.evidenceMode === 'logic' ? 'logic' : 'ui';
+      const head = `- ${ac.id} (${mode})`;
+      return ac.description ? `${head}: ${ac.description}` : head;
+    })
     .join('\n');
+}
+
+/**
+ * Framework-agnostic evidence contract per acceptance criterion mode.
+ * The unit-test framework is never named here: it is read from
+ * `.copilot-deliver.json` (`evidence.unit`).
+ */
+function buildEvidenceModeRules(specPath: string): string[] {
+  const qSpecPath = shellSingleQuote(specPath);
+  return [
+    '### Evidence Mode Rules',
+    '- An acceptance criterion marked `(ui)` needs a Playwright test, a screenshot, and an axe accessibility check.',
+    '- An acceptance criterion marked `(logic)` needs a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose FULL test title contains the token `AC-n` (for example `AC-2`), plus a machine-readable report and a coverage report produced by the configured `evidence.unit.reportCommand`.',
+    '- The evidence mode is a property of the frozen spec: never change an acceptance criterion mode, and never downgrade a `(ui)` criterion to `(logic)` to escape screenshots or axe checks.',
+    `- After the implementation, run \`copilot-deliver evidence --spec ${qSpecPath} --test-report <evidence.unit.reportPath> --coverage-report <evidence.unit.coverageReportPath>\` so the logic evidence is generated.`,
+  ];
 }
 
 function formatOutOfScope(spec: ParsedSpec): string {
@@ -158,6 +178,8 @@ export function buildStage1Prompt(input: Stage1PromptInput): string {
     '### Acceptance Criteria',
     formatAcList(input.spec),
     '',
+    ...buildEvidenceModeRules(input.specPath),
+    '',
     '### Out of Scope',
     formatOutOfScope(input.spec),
     '',
@@ -194,6 +216,8 @@ export function buildStage2Prompt(input: Stage2PromptInput): string {
     '',
     '### Acceptance Criteria',
     formatAcList(input.spec),
+    '',
+    ...buildEvidenceModeRules(input.specPath),
     '',
     '### Out of Scope',
     formatOutOfScope(input.spec),
@@ -243,6 +267,11 @@ export function buildStage3VerifierPrompt(input: Stage3VerifierPromptInput): str
     '',
     '### Acceptance Criteria',
     formatAcList(input.spec),
+    '',
+    '### Evidence Modes',
+    '- A `(ui)` acceptance criterion is backed by a Playwright test, a screenshot with a recorded SHA-256, and an axe report with 0 violations.',
+    '- A `(logic)` acceptance criterion is backed by a unit/component test whose full test title contains the token `AC-n` (written for the unit-test runner configured in `.copilot-deliver.json`) and by a coverage report that meets the configured thresholds.',
+    '- A `(logic)` acceptance criterion without coverage evidence is **not verified**: mark it `UNVERIFIED` and reject approval.',
     '',
     '### Out of Scope',
     formatOutOfScope(input.spec),

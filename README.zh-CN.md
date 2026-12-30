@@ -47,6 +47,109 @@ spec / issue
 - **单仓库边界 vs GitHub Rulesets**：本地钩子与脚本可防误改；生产级防作弊必须配合 GitHub Rulesets / 分支保护、`CODEOWNERS` 审查和 CI 固定版本校验。
 - **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、`model-policy: required`、只读工具及独立模型。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
 
+## 逻辑验收标准（单元测试 + 覆盖率证据）
+
+自 v0.1.2 起，每条验收标准（AC）都带有一个**证据模式**。模式属于*规格书*，而不属于实现：基线中为 `ui` 的 AC 绝不能被悄悄降级为 `logic` 来逃避截图与 axe 检查。
+
+| 模式 | 含义 | 必需证据 |
+| --- | --- | --- |
+| `ui`（默认） | 用户可见行为 | Playwright 测试通过 + 截图（SHA-256）+ axe 0 违规 |
+| `logic` | 非视觉行为（解析、计算、校验、权限规则） | 单元/组件测试通过 + 覆盖率阈值达标 |
+
+### 规格书语法
+
+在 AC 行内使用标签：
+
+```markdown
+- **AC-1**: The dashboard renders the summary table.
+- **AC-2** [logic]: Currency amounts are rounded half-up.
+- **AC-3** [evidence: logic] [sources: src/money.ts, src/ledger.ts]: Ledger entries reject negative amounts.
+```
+
+带 `Evidence` 列的表格：
+
+```markdown
+| AC | Requirement | Evidence | Source Files |
+| --- | --- | --- | --- |
+| AC-1 | The dashboard renders the summary table. | ui | |
+| AC-2 | Currency amounts are rounded half-up. | logic | src/money.ts |
+```
+
+- `Evidence` 列按表头识别（`Evidence`、`Evidence Mode`、`证据`、`证据模式`）；源文件列按 `Source Files`、`Sources`、`Source`、`源文件`、`覆盖范围`、`覆盖文件` 识别。
+- 未标注模式的 AC 默认为 `ui`；无法识别的模式值同样归一化为 `ui`，绝不会归一化为 `logic`。
+- 不存在 "both" 模式：请把需求拆成一条 `ui` AC 与一条 `logic` AC，让每条 AC 只有一份证据契约。
+
+### `evidence.unit` 配置块
+
+`copilot-deliver init` 会检测项目的单元测试运行器并写入 `.copilot-deliver.json`。单元测试框架**从不硬编码**：`evidence` 通过格式适配层读取报告（Jest/Vitest JSON、JUnit XML、TAP），因此任何能输出受支持报告格式的运行器都可以，包括使用 `reportFormat: "junit"` 的自定义运行器。
+
+Vitest 项目：
+
+```json
+{
+  "evidence": {
+    "outputDir": ".copilot-deliver/evidence",
+    "viewports": ["1440x900", "390x844"],
+    "requireAxe": true,
+    "unit": {
+      "runner": "vitest",
+      "reportFormat": "jest-json",
+      "reportCommand": "vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=.copilot-deliver/coverage",
+      "reportPath": ".copilot-deliver/unit-results.json",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": ".copilot-deliver/coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+输出 JUnit XML 的 Jest 项目（自定义运行器配 `reportFormat: "junit"` 时结构相同）：
+
+```json
+{
+  "evidence": {
+    "unit": {
+      "runner": "jest",
+      "reportFormat": "junit",
+      "reportCommand": "jest --ci --reporters=jest-junit --coverage",
+      "reportPath": "junit.xml",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": "coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+`logic` AC 绑定到一条**完整测试标题包含 `AC-n` 标记**的单元/组件测试，覆盖范围即声明的 `[sources: ...]` 列表；报告由配置的 `evidence.unit.reportCommand` 生成。
+
+### 生成证据
+
+```sh
+copilot-deliver evidence --spec docs/specs/my-feature.md \
+  --test-report .copilot-deliver/unit-results.json \
+  --coverage-report .copilot-deliver/coverage/coverage-summary.json
+```
+
+优先级：**CLI 参数 > 配置 > 自动发现的默认路径**（`.copilot-deliver/unit-results.json`、`.copilot-deliver/coverage/coverage-summary.json`）。
+
+### `evidence --check`
+
+```sh
+copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
+```
+
+`--check` 不生成清单，而是校验已有清单：确认每个被引用的产物都存在、其 SHA-256 与清单记录的哈希一致、记录的 `commitSha` 与当前 HEAD 一致，以及单元证据（测试报告与覆盖率报告）与清单一致。因此手写或被篡改的 `evidence.json` 会校验失败。
+
+### 逻辑证据的反作弊规则
+
+- `ac-evidence-mode-downgraded`（error）：基线规格书中为 `ui` 的 AC 在 head 被改成 `logic`。**新增**一条 logic AC 是允许的。
+- `evidence-coverage-threshold-lowered`（error）：`.copilot-deliver.json` 调低或删除 `evidence.unit.coverageThresholds`、把 `coverageFormat` 设为 `none`，或删除整个 `evidence.unit`。
+- `coverage-disabled`（error）：测试运行器配置中出现 `coverage.enabled = false`。
+
+此外 `doctor` 会输出 `unit-evidence` 检查项（`pass` / `warn` / `skip`，对非 Vitest 项目绝不会 `fail`）。
+
 ## 明确的非目标（v0.1）
 
 - 真实 IdP / SSO / MFA 在线 E2E（仅覆盖 mocked 鉴权边界）。
