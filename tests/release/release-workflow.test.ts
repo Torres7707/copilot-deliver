@@ -54,7 +54,9 @@ function collectStrings(value: YamlValue, found: string[] = []): string[] {
     return found;
   }
   if (value !== null && typeof value === 'object') {
-    for (const entry of Object.values(value)) {
+    // Keys are collected as well: a bare `NODE_AUTH_TOKEN:` env key must not slip past.
+    for (const [key, entry] of Object.entries(value)) {
+      found.push(key);
       collectStrings(entry, found);
     }
   }
@@ -197,5 +199,27 @@ describe('release documentation: trusted publishing', () => {
     expect(doc).toContain('11.5.1');
     expect(doc).toContain('11.15.0');
     expect(doc).toContain('22.14.0');
+  });
+});
+
+describe('the YAML subset parser', () => {
+  it('parses flow collections and rejects malformed ones', () => {
+    expect(parseYamlSubset('types: [published, draft]')).toEqual({
+      types: ['published', 'draft'],
+    });
+    expect(parseYamlSubset('limits: { lines: 80, branches: 75 }')).toEqual({
+      limits: { lines: 80, branches: 75 },
+    });
+
+    for (const malformed of [
+      'types: [published',
+      'limits: { lines: 80',
+      'name: "unterminated',
+      "name: 'unterminated",
+      'name: "quoted"trailing',
+      'name: plain"quote',
+    ]) {
+      expect(() => parseYamlSubset(malformed)).toThrow();
+    }
   });
 });
