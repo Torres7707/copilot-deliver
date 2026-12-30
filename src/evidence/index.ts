@@ -861,6 +861,46 @@ async function detectOnlyTestFiles(
   return onlyFiles;
 }
 
+/**
+ * Files changed in the current working tree (undefined when the tree is clean or not a repository).
+ * Used for the stale-test warning: a bound test file that was not touched by the current change may
+ * still carry an `AC-n` token from an older requirement.
+ */
+async function collectWorkingTreeChanges(
+  git: GitClient,
+  cwd: string,
+): Promise<Set<string> | undefined> {
+  if (!(await git.isGitRepo(cwd).catch(() => false))) {
+    return undefined;
+  }
+  const status = await git.getStatusPorcelain(cwd).catch(() => [] as string[]);
+  if (status.length === 0) {
+    return undefined;
+  }
+  const changed = new Set<string>();
+  for (const line of status) {
+    const raw = line.slice(3).trim();
+    const target = raw.includes(' -> ') ? (raw.split(' -> ').pop() ?? raw) : raw;
+    const cleaned = target.replace(/^"|"$/g, '');
+    changed.add(toPosixPath(cleaned));
+  }
+  return changed;
+}
+
+/** Repo-relative candidates for a test file path recorded by a report. */
+function testFileCandidates(file: string, realRoot: string): string[] {
+  const posix = toPosixPath(file.trim());
+  const candidates = new Set<string>();
+  candidates.add(posix.replace(/^\.\//, ''));
+  if (path.isAbsolute(file)) {
+    const relative = path.relative(realRoot, file);
+    if (relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+      candidates.add(toPosixPath(relative));
+    }
+  }
+  return [...candidates];
+}
+
 async function archiveArtifact(
   sourcePath: string,
   outputDir: string,
@@ -899,6 +939,8 @@ interface LogicEntryContext {
   unitNotes: readonly string[];
   archivedUnitReport?: { fileName: string; sha256: string };
   archivedCoverage?: { fileName: string; sha256: string };
+  /** Bound test files that were not modified in the current working tree (stale-test warning). */
+  staleTestFiles?: readonly string[];
 }
 
 function buildLogicEntry(
@@ -920,6 +962,13 @@ function buildLogicEntry(
     notes.push(...evaluation.notes);
   } else {
     notes.push('No unit evidence could be evaluated for this logic acceptance criterion');
+  }
+
+  const staleFiles = context.staleTestFiles ?? [];
+  if (staleFiles.length > 0) {
+    notes.push(
+      `Stale test warning: the bound test file(s) ${staleFiles.join(', ')} were not modified in the current working tree; the recorded result may come from an older test run - verify that the assertions really cover this criterion`,
+    );
   }
 
   if (notes.length > 0) {
@@ -1248,15 +1297,35 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRes
     }
   }
 
+  const workingTreeChanges = await collectWorkingTreeChanges(git, cwd);
+
   const entries: EvidenceAcEntry[] = [];
   for (const ac of parsedSpec.acceptanceCriteria) {
     if (ac.evidenceMode === 'logic') {
+      const boundFiles = [
+        ...new Set(
+          unitTestCases
+            .filter((testCase) => extractAcIds(testCase.fullName).includes(ac.id))
+            .map((testCase) => testCase.file)
+            .filter((file): file is string => typeof file === 'string' && file.length > 0),
+        ),
+      ];
+      const staleTestFiles =
+        workingTreeChanges !== undefined && boundFiles.length > 0
+          ? boundFiles.filter(
+              (file) =>
+                !testFileCandidates(file, realRoot).some((candidate) =>
+                  workingTreeChanges.has(candidate),
+                ),
+            )
+          : [];
       entries.push(
         buildLogicEntry(ac, logicEvaluations.get(ac.id), {
           unitConfig,
           unitNotes,
           archivedUnitReport,
           archivedCoverage,
+          staleTestFiles,
         }),
       );
       continue;
@@ -2019,17 +2088,65 @@ export async function checkEvidenceManifest(options: {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const manifestPath = path.resolve(cwd, options.manifestPath);
   const explicit = options.expectedCommitSha?.trim();
-
-  if (explicit && explicit.length > 0) {
-    return verifyEvidenceIntegrity(manifestPath, explicit, undefined, options.specPath);
-  }
-
   const git = options.git ?? new ExecGitClient();
-  if (!(await git.isGitRepo(cwd))) {
-    throw new ConfigError(
-      'Unable to resolve HEAD outside a git repository; pass --commit-sha explicitly.',
-    );
+
+  const integrity = explicit && explicit.length > 0
+    ? await verifyEvidenceIntegrity(manifestPath, explicit, undefined, options.specPath)
+    : await (async (): Promise<EvidenceIntegrityResult> => {
+        if (!(await git.isGitRepo(cwd))) {
+          throw new ConfigError(
+            'Unable to resolve HEAD outside a git repository; pass --commit-sha explicitly.',
+          );
+        }
+        const headSha = await git.getHeadSha(cwd);
+        return verifyEvidenceIntegrity(manifestPath, headSha, undefined, options.specPath);
+      })();
+
+  const specIssue = await verifyPinnedSpecIsCommitted(cwd, options.specPath, git);
+  if (specIssue !== undefined) {
+    integrity.unitEvidenceMismatches.push(specIssue);
+    integrity.ok = false;
   }
-  const headSha = await git.getHeadSha(cwd);
-  return verifyEvidenceIntegrity(manifestPath, headSha, undefined, options.specPath);
+
+  return integrity;
+}
+
+/**
+ * A pinned specification must be the version committed at HEAD: a specification that only exists in
+ * the working tree (or differs from the committed one) is not part of the delivered change and must
+ * not be used to verify evidence.
+ */
+async function verifyPinnedSpecIsCommitted(
+  cwd: string,
+  specPath: string | undefined,
+  git: GitClient,
+): Promise<string | undefined> {
+  if (specPath === undefined || specPath.length === 0) {
+    return undefined;
+  }
+  if (!(await git.isGitRepo(cwd))) {
+    return undefined;
+  }
+
+  const repoRoot = await git.getRepoRoot(cwd).catch(() => cwd);
+  const absolute = path.resolve(cwd, specPath);
+  const relative = toPosixPath(path.relative(repoRoot, absolute));
+  if (relative.length === 0 || relative.startsWith('..') || path.isAbsolute(relative)) {
+    return `The pinned specification "${specPath}" is outside the repository root`;
+  }
+
+  const committed = await git.getFileAtRef(cwd, 'HEAD', relative).catch(() => null);
+  if (committed === null) {
+    return `The pinned specification "${relative}" is not committed at HEAD`;
+  }
+
+  const working = await readFile(absolute, 'utf8').catch(() => null);
+  if (working === null) {
+    return `The pinned specification "${relative}" is not readable`;
+  }
+  if (working !== committed) {
+    return `The pinned specification "${relative}" differs from the version committed at HEAD`;
+  }
+
+  return undefined;
 }

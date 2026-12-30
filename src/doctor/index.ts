@@ -64,6 +64,9 @@ const VSCODE_UI_ASSETS = [
   '.github/agents/deliver.agent.md',
   '.github/agents/deliver-verifier.agent.md',
   '.github/prompts/deliver.prompt.md',
+  // The VS Code 1.151+ agent runtime exposes the skill as the `/deliver` command; the prompt file is
+  // kept for older runtimes.
+  '.github/skills/deliver/SKILL.md',
   VSCODE_HOOKS_PATH,
 ] as const;
 

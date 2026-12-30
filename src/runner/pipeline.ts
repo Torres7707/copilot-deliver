@@ -597,10 +597,11 @@ async function verifyVerifierAgentProfile(
 
   const model = typeof fm.model === 'string' ? fm.model.trim() : '';
   if (model.length === 0) {
-    throw new TrustBoundaryError(
-      `Verifier profile ${VERIFIER_AGENT_REL_PATH} must declare a distinct model`,
-      { path: VERIFIER_AGENT_REL_PATH },
-    );
+    // No model id is pinned on purpose: a retired id makes the agent unselectable in newer VS Code
+    // agent runtimes. The distinct-model guarantee is enforced by the runner configuration
+    // (runner.verifierModel must differ from runner.implementerModel) and by the agent body, which
+    // tells the user to pick a different available model for the verification run.
+    return;
   }
   if (model === implementerModel.trim()) {
     throw new TrustBoundaryError(

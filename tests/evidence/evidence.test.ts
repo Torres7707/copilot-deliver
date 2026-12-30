@@ -1451,4 +1451,37 @@ describe('logic acceptance criteria evidence', () => {
     });
     expect(missing.ok).toBe(false);
   });
+
+  it('warns (without failing) when the bound test file was not modified in the current change', async () => {
+    const dir = await createLogicProject();
+    await realRunner.run('git', ['init', '-b', 'main'], { cwd: dir });
+    await realRunner.run('git', ['config', 'user.name', 'Test User'], { cwd: dir });
+    await realRunner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    await realRunner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir });
+    await realGit.addAllAndCommit(dir, 'base fixture');
+
+    // Only the source file changes: the bound test file stays untouched, so the recorded result
+    // may come from an older test run.
+    await writeFile(
+      path.join(dir, 'src', 'calc.ts'),
+      `export function roundHalfUp(value: number): number {\n  return Math.round(value * 100) / 100;\n}\n\nexport function formatMoney(value: number): string {\n  return \`$\${roundHalfUp(value).toFixed(2)}\`;\n}\n`,
+      'utf8',
+    );
+
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'stale-sha',
+      git: realGit,
+    });
+    const entry = result.manifest.entries.find((item) => item.id === 'AC-2');
+
+    // The warning is informational: the criterion is still verified, but a reviewer is told to
+    // check that the assertions really cover the requirement.
+    expect(entry?.status).toBe('verified');
+    expect(entry?.notes).toContain('Stale test warning');
+    expect(entry?.notes).toContain('tests/calc.test.ts');
+  });
 });

@@ -183,7 +183,7 @@ function buildCopilotInstructionsFencedBlock(detection: DetectedProject): string
     '- Orchestrator: `.github/agents/deliver.agent.md` + `.github/prompts/deliver.prompt.md`',
     '- Verifier: `.github/agents/deliver-verifier.agent.md` (read-only, distinct model)',
     '- Hooks: `.github/hooks/hooks.json` (`preToolUse` guard + silent `stop` signal)',
-    '- Skills: `.github/skills/deliver-{spec-seams,implement-guard,pr-verifier}/SKILL.md`',
+    '- Skills: `.github/skills/deliver/SKILL.md` (the `/deliver` command on VS Code 1.151+), `.github/skills/deliver-{spec-seams,implement-guard,pr-verifier}/SKILL.md`',
     COPILOT_INSTRUCTIONS_END,
   ];
 
@@ -291,6 +291,9 @@ function buildImplementGuardSkill(): string {
     '- A `(logic)` acceptance criterion is proven by a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose full test title contains the token `AC-n`, plus the machine-readable report and the coverage report produced by the configured `evidence.unit.reportCommand`.',
     '- The evidence mode belongs to the frozen spec: never change it, and never downgrade a `(ui)` criterion to `(logic)` to escape screenshots or axe checks.',
     '',
+    '4. **Evidence mode discipline**: a criterion that describes pure logic (parsing, escaping, rounding, validation) must be declared `logic` in the spec and covered by a unit test whose full title contains the `AC-n` token. Never let a pre-existing, unrelated test that happens to contain the same `AC-n` number stand in for the new behavior: the assertions of the new test must exercise the wording of that criterion.',
+    '5. **Single audit command**: run `copilot-deliver audit` (the one audit command; do not add a second, project-specific wrapper for the same check).',
+    '',
     '## Forbidden Mutations',
     '- Never modify frozen specs (`docs/specs/**`), API schemas (`schemas/**`), or generated contract artifacts by hand.',
     '- Never alter existing acceptance tests, weaken assertions, or add `.skip`, `.only`, or `.todo`.',
@@ -320,6 +323,8 @@ function buildPrVerifierSkill(): string {
     '1. **Cleanliness & scope**: Confirm the diff stays within the spec scope, touches no forbidden or protected paths, and leaves the working tree clean.',
     '2. **Minimal visual summary**: Summarize what changed in at most 5 short bullets plus one concise ASCII flow or file impact map when helpful.',
     '3. **Evidence traceability (`AC <-> Test <-> Screenshot <-> Status`)**: Verify every acceptance criterion from the spec against its test reference, screenshot hash (when applicable), accessibility result, and commit SHA.',
+    '   - **Open the bound test source.** A passing test whose title merely contains the `AC-n` number is not evidence: the assertions must really verify the criterion wording (the requirement keywords must appear in the assertions).',
+    '   - A criterion whose only evidence is an unrelated, pre-existing test that happens to carry the same number is `UNVERIFIED`.',
     '   - Mark any criterion lacking concrete passing test or artifact evidence as **`UNVERIFIED`**.',
     '   - Never infer verification from code inspection alone.',
     '4. **Merge danger & reversibility**:',
@@ -335,23 +340,13 @@ function buildPrVerifierSkill(): string {
   ].join('\n');
 }
 
-function buildDeliverAgent(): string {
+/**
+ * Stage 0-3 instructions shared by the `/deliver` skill (VS Code 1.151+ agent runtime, which loads
+ * `SKILL.md` as a slash command) and the `deliver` agent (older VS Code, which loads
+ * `deliver.agent.md`): one source of truth so the two entry points cannot drift apart.
+ */
+function buildDeliverStageInstructions(): string[] {
   return [
-    '---',
-    'name: deliver',
-    'description: Orchestrate the copilot-deliver Stage 0 to Stage 3 workflow inside VS Code Agent UI and hand off cleanly to the read-only deliver-verifier.',
-    'handoffs:',
-    '  - label: Hand off to read-only deliver-verifier',
-    '    agent: deliver-verifier',
-    '    prompt: Review the diff, evidence manifest, and every acceptance criterion in strictly read-only mode using deliver-pr-verifier.',
-    '    send: false',
-    '---',
-    '',
-    '# Copilot Deliver Orchestrator',
-    '',
-    'Run the full delivery workflow directly inside VS Code Agent UI with zero external runner required.',
-    'Default posture: **escalate only on blocker**.',
-    '',
     '## Stage 0: Spec Disambiguation',
     '1. Follow `.github/skills/deliver-spec-seams/SKILL.md`.',
     '2. Generate a short run ID (for example `feat-YYYYMMDD`) and record Stage 0 status:',
@@ -376,12 +371,74 @@ function buildDeliverAgent(): string {
     '',
     '## Stage 3: Evidence & Independent Verifier Handoff',
     '1. Generate Playwright report evidence (for example `.copilot-deliver/evidence/playwright-raw.json` using `copilot-deliver/playwright-reporter`). For `(logic)` criteria, run the configured `evidence.unit.reportCommand` so the machine-readable unit-test report and the coverage report exist, then run `copilot-deliver evidence --spec <specPath> --test-report <reportPath> --coverage-report <coverageReportPath> --json` in the integrated terminal and confirm every `AC-N` is verified.',
-    '2. Prompt the user to click the **Hand off to read-only deliver-verifier** button below so verification runs in a fresh, strictly read-only, distinct-model context.',
+    '2. **Commit before the final evidence run**: the manifest binds the evidence to `commitSha`. Commit the work locally (when committing is allowed) and then re-run `copilot-deliver evidence` so the recorded SHA matches the delivered commit. If the evidence had to be generated from an uncommitted working tree, say so explicitly and regenerate the evidence after the commit.',
+    '3. Hand off to the independent read-only verifier (see the handoff section below).',
     '',
     '## Redlines',
     '- Never weaken tests, lint rules, TypeScript config, or retry settings.',
     '- Never edit `.github/hooks/`, `.github/workflows/`, `schemas/`, `scripts/verify.sh`, `.copilot-deliver.json`, or `docs/specs/`.',
     '- Never read, print, or commit `.env*` secrets.',
+  ];
+}
+
+/**
+ * Dual-mode handoff guidance: the VS Code 1.151+ agent runtime exposes the `request_agent_handoff`
+ * tool, older runtimes only offer the agent `handoffs` button or the agent selector.
+ */
+const DELIVER_HANDOFF_GUIDANCE: readonly string[] = [
+  '## Handoff to the Independent Verifier',
+  '',
+  '- **Preferred (VS Code 1.151+ agent runtime)**: call the `request_agent_handoff` tool with `{ "handoffs": [{ "label": "Hand off to read-only deliver-verifier", "agent": "deliver-verifier", "prompt": "Review the diff, evidence manifest, and every acceptance criterion in strictly read-only mode using deliver-pr-verifier." }] }`; the user then picks the switch in the UI.',
+  '- **Fallback (older VS Code)**: ask the user to click the **Hand off to read-only deliver-verifier** button, or to select the `deliver-verifier` agent in the agent selector.',
+  '- The verifier is strictly read-only and must run in a fresh context with a different model than the implementer.',
+];
+
+function buildDeliverAgent(): string {
+  return [
+    '---',
+    'name: deliver',
+    'description: Orchestrate the copilot-deliver Stage 0 to Stage 3 workflow inside VS Code Agent UI and hand off cleanly to the read-only deliver-verifier.',
+    'handoffs:',
+    '  - label: Hand off to read-only deliver-verifier',
+    '    agent: deliver-verifier',
+    '    prompt: Review the diff, evidence manifest, and every acceptance criterion in strictly read-only mode using deliver-pr-verifier.',
+    '    send: false',
+    '---',
+    '',
+    '# Copilot Deliver Orchestrator',
+    '',
+    'Run the full delivery workflow directly inside VS Code Agent UI with zero external runner required.',
+    'Default posture: **escalate only on blocker**.',
+    '',
+    ...buildDeliverStageInstructions(),
+    '',
+    ...DELIVER_HANDOFF_GUIDANCE,
+    '',
+  ].join('\n');
+}
+
+/**
+ * `/deliver` as a VS Code skill: the VS Code 1.151+ agent runtime exposes every `SKILL.md` as a
+ * slash command and ignores `deliver.prompt.md`, so the skill carries the same workflow.
+ */
+function buildDeliverSkill(): string {
+  return [
+    '---',
+    'name: deliver',
+    'description: Run the copilot-deliver Stage 0 to Stage 3 delivery workflow for a specification file or feature request. Use when the user provides a spec path (for example `/deliver docs/specs/checkout.md`) or asks to deliver a feature end to end with deterministic PR evidence.',
+    'argument-hint: "[spec path or task description]"',
+    '---',
+    '',
+    '# Copilot Deliver Orchestrator',
+    '',
+    'The argument of this command is the specification path to deliver, or a short task description.',
+    'When no argument is given, ask the user for the specification path before writing any code.',
+    '',
+    'Default posture: **escalate only on blocker**.',
+    '',
+    ...buildDeliverStageInstructions(),
+    '',
+    ...DELIVER_HANDOFF_GUIDANCE,
     '',
   ].join('\n');
 }
@@ -398,11 +455,10 @@ function buildDeliverPrompt(): string {
     '',
     '- Start at Stage 0 (`deliver-spec-seams`) and escalate only on genuine blockers.',
     '- Use `copilot-deliver verify`, `copilot-deliver audit`, `copilot-deliver checkpoint` (stopping immediately on exit code `3` and surfacing `BLOCKED.md`), and `copilot-deliver evidence` in the integrated terminal.',
-    '- After deterministic checks and evidence pass, ask the user to click the handoff button to `deliver-verifier` for independent read-only review.',
+    '- After the deterministic checks and the evidence pass, hand off to `deliver-verifier`: prefer the `request_agent_handoff` tool when the runtime provides it, otherwise ask the user to click the handoff button or to select the `deliver-verifier` agent.',
     '',
   ].join('\n');
 }
-
 function buildVerifierAgent(): string {
   return [
     '---',
@@ -410,7 +466,6 @@ function buildVerifierAgent(): string {
     'description: Independent read-only verifier that audits diffs and AC evidence without write, edit, or shell access.',
     'tools: [read, search]',
     'strict-tools-list: true',
-    `model: ${DEFAULT_RUNNER_CONFIG.verifierModel}`,
     'model-policy: required',
     'handoffs: []',
     '---',
@@ -418,7 +473,12 @@ function buildVerifierAgent(): string {
     '# Independent Delivery Verifier',
     '',
     'You are the single end-of-run verifier for `copilot-deliver`. You operate in a fresh context with a distinct model from the implementer.',
-    'This agent can be triggered either from the `deliver` UI handoff button or headless via `code chat -m deliver-verifier -a <spec> -a <evidence.json> -`.',
+    'This agent can be triggered from the `deliver` UI handoff button, from the `request_agent_handoff` tool of the VS Code 1.151+ agent runtime, or headless via `code chat -m deliver-verifier -a <spec> -a <evidence.json> -`.',
+    '',
+    '## Model Selection',
+    '- No model id is pinned in this file on purpose: a retired model id makes the agent unselectable in newer VS Code agent runtimes.',
+    '- Run the verification on a model that differs from the implementer model (the runtime default is fine; pick a different one in the agent picker when the default is the same).',
+    '- The headless runner uses the model configured as `runner.verifierModel` in `.copilot-deliver.json`.',
     '',
     '## Hard Constraints',
     '- Strictly read-only: you have only `read` and `search` tools.',
@@ -752,6 +812,10 @@ export function buildManagedFiles(detection: DetectedProject): {
     {
       path: '.github/skills/deliver-pr-verifier/SKILL.md',
       content: buildPrVerifierSkill(),
+    },
+    {
+      path: '.github/skills/deliver/SKILL.md',
+      content: buildDeliverSkill(),
     },
     {
       path: '.github/agents/deliver.agent.md',

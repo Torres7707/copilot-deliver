@@ -19,11 +19,11 @@ spec / issue
 
 | | Mode 1: VS Code Agent UI Only (`vscode-ui`) | Mode 2: Local Auto-Runner (`vscode-agent` / `copilot-cli`) |
 | --- | --- | --- |
-| **Entry point** | Type `/deliver <spec>` in VS Code Agent Chat (`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`) | `copilot-deliver run <spec-or-issue>` or `copilot-deliver watch` |
+| **Entry point** | Type `/deliver <spec>` in VS Code Agent Chat. **VS Code 1.151+** loads the skill (`.github/skills/deliver/SKILL.md`); **older VS Code** loads the prompt (`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`). Both entry points are scaffolded by `init`. | `copilot-deliver run <spec-or-issue>` or `copilot-deliver watch` |
 | **Prerequisites** | Node `>= 22`, `git`, `.github/` assets (**works even if both `code` and `copilot` are absent from `PATH`**) | Node `>= 22`, `git`, `gh`, `.github/hooks/hooks.json`, plus `code` (`vscode-agent`) or optional `copilot` (`copilot-cli`) |
 | **Workspace** | Current checkout/branch | Isolated git worktree under `.copilot-deliver/worktrees/` |
 | **Gates & breaker** | Standalone `audit`, `verify`, `checkpoint` (exit `3` + `BLOCKED.md`), `evidence` in integrated terminal | Automated Stage 0–3 loop with same gates, dual-channel `checkpoint` + `stop` handshake, and `BLOCKED.md` draft PR |
-| **Independent Verifier** | Click the native **Hand off to read-only deliver-verifier** button | Fresh `code chat -m deliver-verifier` (no session resume) + hash/status clean-tree check |
+| **Independent Verifier** | The agent calls the `request_agent_handoff` tool (VS Code 1.151+); on older VS Code click the native **Hand off to read-only deliver-verifier** button or pick `deliver-verifier` in the agent selector | Fresh `code chat -m deliver-verifier` (no session resume) + hash/status clean-tree check |
 | **Honest UX boundary** | **Requires manually typing `/deliver` once and clicking the Handoff button.** | **Zero-click stage dispatch via `code chat`** (or optional `copilot` CLI). |
 
 > Pure UI mode avoids external CLI runners completely; zero-click auto-ignition requires the `code chat` Local Auto-Runner (or a future optional lightweight VS Code companion extension).
@@ -45,7 +45,7 @@ spec / issue
 - **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` via local-first binary resolution (`./node_modules/.bin/copilot-deliver`, `pnpm exec`, `npx --no-install`, then global `copilot-deliver`; stdin-safe probes redirect `</dev/null >/dev/null 2>&1`) returning exit `2` on deny and failing closed on malformed stdin. It enforces a strict read-only allow-list: non-read tools touching protected paths (including `apply_patch`, `uri`, `..` traversals, and `file://` URIs), `.env*` reads/searches (allowing `.env.example`), dangerous `git` commands (`push`, `reset --hard`, `branch -f/-D`, `apply`, `stash pop/drop/clear`), protected ancestor `rm`, and shell commands/interpreters touching protected paths are blocked.
 - **Authorized issue replies**: `watch` auto-resumes clarified issue runs only from `runner.allowedAnswerAuthors` (when configured) or the issue author, ignoring untrusted third-party comments.
 - **Single-repo limits vs GitHub Rulesets**: Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
-- **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, `model-policy: required`, read-only `tools`, and distinct `model`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
+- **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, read-only `tools`, and a distinct model. The agent file deliberately pins **no** model id: a retired model id makes the agent unselectable in newer VS Code agent runtimes. Pick a different available model in the agent picker for the verification run; the headless runner uses `runner.verifierModel` from `.copilot-deliver.json`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
 
 ## Logic Acceptance Criteria (Unit Test + Coverage Evidence)
 
@@ -195,9 +195,10 @@ copilot-deliver init --cwd /path/to/your-app --yes
 ### Run Mode 1: VS Code Agent UI Only (`/deliver`)
 
 1. Open the initialized repository in VS Code.
-2. Open Copilot Chat in Agent mode and type `/deliver docs/specs/my-feature.md`.
-3. `deliver` runs Stage 0 -> Stage 1 -> Stage 2 using `copilot-deliver verify`, `audit`, `checkpoint` (hard 3-round breaker exiting `3` with `BLOCKED.md`), and `evidence`.
-4. When deterministic checks pass, click **Hand off to read-only deliver-verifier** to complete independent review.
+2. Open Copilot Chat in Agent mode and type `/deliver docs/specs/my-feature.md` (VS Code 1.151+ runs the `/deliver` skill, older VS Code runs the `deliver` prompt file).
+3. `deliver` runs Stage 0 -> Stage 1 -> Stage 2 using `copilot-deliver verify`, `copilot-deliver audit`, `checkpoint` (hard 3-round breaker exiting `3` with `BLOCKED.md`), and `evidence`. The audit command has exactly one source: `copilot-deliver audit`.
+4. Commit the work locally (when allowed) and re-run `copilot-deliver evidence` so the manifest binds to the delivered commit; evidence generated from an uncommitted tree must be regenerated after the commit.
+5. When deterministic checks pass, hand off to the independent verifier: the agent prefers the `request_agent_handoff` tool (VS Code 1.151+); on older VS Code click **Hand off to read-only deliver-verifier**.
 
 ### Run Mode 2: Local Auto-Runner (`vscode-agent` / `copilot-cli` / `mock`)
 
@@ -240,7 +241,7 @@ copilot-deliver watch --once --label ready-for-ai
   copilot-instructions.md                          # <= 100 lines, fenced update block
   agents/
     deliver.agent.md                               # UI orchestrator with native handoffs -> deliver-verifier
-    deliver-verifier.agent.md                      # Read-only verifier (tools: [read, search], distinct model)
+    deliver-verifier.agent.md                      # Read-only verifier (tools: [read, search], no pinned model id)
   hooks/
     hooks.json                                     # preToolUse guard + silent stop signal
   instructions/
@@ -248,6 +249,7 @@ copilot-deliver watch --once --label ready-for-ai
   prompts/
     deliver.prompt.md                              # /deliver slash prompt for VS Code Agent UI
   skills/
+    deliver/SKILL.md                              # /deliver command for the VS Code 1.151+ agent runtime
     deliver-spec-seams/SKILL.md                    # Original MIT Stage 0 disambiguation skill
     deliver-implement-guard/SKILL.md               # Original MIT outer/inner TDD + breaker skill
     deliver-pr-verifier/SKILL.md                   # Original MIT read-only PR verifier skill

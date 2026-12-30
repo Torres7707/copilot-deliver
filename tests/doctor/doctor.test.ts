@@ -185,6 +185,7 @@ describe('runDoctor', () => {
     const cwd = await makeTempDir();
     await mkdir(path.join(cwd, '.github', 'agents'), { recursive: true });
     await mkdir(path.join(cwd, '.github', 'prompts'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'skills', 'deliver'), { recursive: true });
     await mkdir(path.join(cwd, '.github', 'hooks'), { recursive: true });
     await writeFile(path.join(cwd, '.github', 'agents', 'deliver.agent.md'), '---\nname: deliver\n---\n', 'utf8');
     await writeFile(
@@ -195,6 +196,11 @@ describe('runDoctor', () => {
     await writeFile(
       path.join(cwd, '.github', 'prompts', 'deliver.prompt.md'),
       '---\nagent: deliver\n---\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(cwd, '.github', 'skills', 'deliver', 'SKILL.md'),
+      '---\nname: deliver\ndescription: Run the delivery workflow.\n---\n',
       'utf8',
     );
     await writeFile(
