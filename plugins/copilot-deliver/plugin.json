@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "copilot-deliver",
+  "version": "0.1.1",
+  "description": "Copilot-native delivery skills: spec disambiguation, guarded test-first implementation with anti-cheat gates, and read-only pull request verification.",
+  "author": {
+    "name": "Torres7707",
+    "url": "https://github.com/Torres7707"
+  },
+  "homepage": "https://github.com/Torres7707/copilot-deliver#readme",
+  "repository": "https://github.com/Torres7707/copilot-deliver",
+  "license": "MIT",
+  "keywords": [
+    "copilot",
+    "delivery",
+    "tdd",
+    "verification",
+    "pull-request",
+    "anti-cheat",
+    "agent-skills",
+    "spec"
+  ]
+}
