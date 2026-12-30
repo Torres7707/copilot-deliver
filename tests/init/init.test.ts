@@ -1036,4 +1036,80 @@ describe('unit test runner detection (evidence.unit)', () => {
     expect(['jest-json', 'junit', 'tap', 'custom']).toContain(config.evidence.unit.reportFormat);
     expect(config.evidence.unit.coverageThresholds).toEqual({ lines: 80, branches: 75 });
   });
+
+  it('mirrors the detected runner into the generated configuration', async () => {
+    const cases: Array<{ name: string; scripts: Record<string, string>; expected: DetectedUnitTest }> = [
+      {
+        name: 'vitest-app',
+        scripts: { test: 'vitest run' },
+        expected: {
+          runner: 'vitest',
+          reportFormat: 'jest-json',
+          reportCommand: VITEST_COMMAND,
+          reportPath: '.copilot-deliver/unit-results.json',
+          coverageFormat: 'istanbul-json-summary',
+          coverageReportPath: '.copilot-deliver/coverage/coverage-summary.json',
+          coverageThresholds: THRESHOLDS,
+        },
+      },
+      {
+        name: 'jest-app',
+        scripts: { test: 'jest' },
+        expected: {
+          runner: 'jest',
+          reportFormat: 'jest-json',
+          reportCommand: JEST_COMMAND,
+          reportPath: '.copilot-deliver/unit-results.json',
+          coverageFormat: 'istanbul-json-summary',
+          coverageReportPath: '.copilot-deliver/coverage/coverage-summary.json',
+          coverageThresholds: THRESHOLDS,
+        },
+      },
+      {
+        name: 'mocha-app',
+        scripts: { test: 'mocha' },
+        expected: {
+          runner: 'mocha',
+          reportFormat: 'junit',
+          reportCommand: MOCHA_COMMAND,
+          reportPath: '.copilot-deliver/unit-results.xml',
+          coverageFormat: 'none',
+          coverageThresholds: THRESHOLDS,
+        },
+      },
+      {
+        name: 'node-app',
+        scripts: { test: 'node --test' },
+        expected: {
+          runner: 'node',
+          reportFormat: 'junit',
+          reportCommand: NODE_COMMAND,
+          reportPath: '.copilot-deliver/unit-results.xml',
+          coverageFormat: 'none',
+          coverageThresholds: THRESHOLDS,
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const cwd = await makeTempDir();
+      await writeFile(
+        path.join(cwd, 'package.json'),
+        JSON.stringify({ name: testCase.name, scripts: testCase.scripts }, null, 2),
+        'utf8',
+      );
+
+      const result = await runInit({ cwd, yes: true });
+      expect(result.ok).toBe(true);
+
+      const config = await loadConfig(cwd);
+      expect(config.evidence.unit.runner).toBe(testCase.expected.runner);
+      expect(config.evidence.unit.reportFormat).toBe(testCase.expected.reportFormat);
+      expect(config.evidence.unit.reportCommand).toBe(testCase.expected.reportCommand);
+      expect(config.evidence.unit.reportPath).toBe(testCase.expected.reportPath);
+      expect(config.evidence.unit.coverageFormat).toBe(testCase.expected.coverageFormat);
+      expect(config.evidence.unit.coverageReportPath).toBe(testCase.expected.coverageReportPath);
+      expect(config.evidence.unit.coverageThresholds).toEqual(testCase.expected.coverageThresholds);
+    }
+  });
 });
