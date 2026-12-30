@@ -1,0 +1,9 @@
+{
+  // Base TypeScript configuration
+  "compilerOptions": {
+    "target": "ES2023",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+  },
+  "include": ["src"],
+}

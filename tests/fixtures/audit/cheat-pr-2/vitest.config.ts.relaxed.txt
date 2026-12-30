@@ -1,0 +1,10 @@
+export default {
+  test: {
+    coverage: {
+      thresholds: {
+        lines: 50,
+        branches: 75,
+      },
+    },
+  },
+};
