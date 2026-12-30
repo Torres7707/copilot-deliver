@@ -23,6 +23,11 @@ npm's own requirements (see <https://docs.npmjs.com/trusted-publishers>):
 | Workflow file | must exist in `.github/workflows/` |
 | Publishing access | `id-token: write` (already declared in `release.yml`) |
 
+The release workflow enforces these two versions itself: it upgrades the npm CLI and then runs
+`node dist/release/check-trusted-publishing.js`, which fails the job with an explicit message when Node
+or the npm CLI is too old — so a release never reaches `npm publish` with a runtime npm does not
+support. A prerelease build (`22.14.0-rc.1`) does not satisfy the requirement either.
+
 Provenance attestations are attached automatically by npm for a trusted publish from a public
 repository publishing a public package — the `--provenance` flag is not needed.
 

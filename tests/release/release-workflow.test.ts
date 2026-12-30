@@ -2,6 +2,13 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import {
+  findTrustedPublishingProblems,
+  isAtLeastStableVersion,
+  TRUSTED_PUBLISHING_NODE_MINIMUM,
+  TRUSTED_PUBLISHING_NPM_MINIMUM,
+} from '../../src/release/npm-trusted-publishing.js';
+import { parseYamlSubset, type YamlMapping, type YamlValue } from './yaml-subset.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -9,46 +16,73 @@ async function readRepoFile(relativePath: string): Promise<string> {
   return readFile(path.join(repoRoot, relativePath), 'utf8');
 }
 
+function asMapping(value: YamlValue): YamlMapping {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Expected a YAML mapping');
+  }
+  return value;
+}
+
+function stepsOf(workflow: YamlMapping): YamlMapping[] {
+  const jobs = asMapping(workflow['jobs'] ?? null);
+  const publish = asMapping(jobs['publish'] ?? null);
+  const steps = publish['steps'];
+  if (!Array.isArray(steps)) {
+    throw new Error('Expected the publish job to declare steps');
+  }
+  return steps.map((step) => asMapping(step));
+}
+
+function stepNamed(workflow: YamlMapping, name: string): YamlMapping {
+  const step = stepsOf(workflow).find((candidate) => candidate['name'] === name);
+  if (!step) {
+    throw new Error(`Expected a step named "${name}"`);
+  }
+  return step;
+}
+
 describe('release workflow: npm trusted publishing', () => {
-  it('authenticates through OIDC and stores no npm token', async () => {
-    const workflow = await readRepoFile('.github/workflows/release.yml');
+  it('grants only the permissions npm trusted publishing needs', async () => {
+    const workflow = asMapping(parseYamlSubset(await readRepoFile('.github/workflows/release.yml')));
+    const permissions = asMapping(workflow['permissions'] ?? null);
 
-    // No long-lived npm credential anywhere in the release pipeline: neither the secret is
-    // read nor is a token environment variable assigned to a step.
-    expect(workflow).not.toMatch(/secrets\.NPM_TOKEN/);
-    expect(workflow).not.toMatch(/NODE_AUTH_TOKEN\s*:/);
-
-    // Minimal permissions: read the repository, mint an OIDC token, nothing else.
-    const permissionsBlock = /permissions:\n((?: {2}.*\n)+)/.exec(workflow)?.[1] ?? '';
-    expect(permissionsBlock).toContain('contents: read');
-    expect(permissionsBlock).toContain('id-token: write');
-    const granted = [...permissionsBlock.matchAll(/^ {2}([a-z-]+):\s*(\S+)/gm)].map(
-      (match) => `${match[1]}: ${match[2]}`,
-    );
-    expect(granted.sort()).toEqual(['contents: read', 'id-token: write']);
-
-    // The publish step itself carries no token.
-    const publishStep = /- name: Publish to npm\n((?: {8}.*\n)+)/.exec(workflow)?.[1] ?? '';
-    expect(publishStep).toContain('npm publish');
-    expect(publishStep).not.toMatch(/env:/);
-    expect(publishStep).not.toMatch(/NODE_AUTH_TOKEN\s*:/);
-
-    // The registry is still selected; npm performs the OIDC exchange itself.
-    expect(workflow).toContain("registry-url: 'https://registry.npmjs.org'");
+    expect(Object.entries(permissions).sort()).toEqual([
+      ['contents', 'read'],
+      ['id-token', 'write'],
+    ]);
   });
 
-  it('gates the publish on the npm and Node versions npm requires for trusted publishing', async () => {
-    const workflow = await readRepoFile('.github/workflows/release.yml');
+  it('publishes without any npm token', async () => {
+    const raw = await readRepoFile('.github/workflows/release.yml');
+    const workflow = asMapping(parseYamlSubset(raw));
+    const publish = stepNamed(workflow, 'Publish to npm');
 
-    expect(workflow).toContain('npm install --global npm@latest');
-    expect(workflow).toContain('22.14.0');
-    expect(workflow).toContain('11.5.1');
-    expect(workflow).toMatch(/npm trusted publishing requires Node >= 22\.14\.0/);
-    expect(workflow).toMatch(/npm trusted publishing requires npm CLI >= 11\.5\.1/);
+    expect(String(publish['run'] ?? '')).toContain('npm publish');
+    expect(publish['env']).toBeUndefined();
+    expect(raw).not.toMatch(/secrets\.NPM_TOKEN/);
+    expect(raw).not.toMatch(/NODE_AUTH_TOKEN\s*:/);
+  });
+
+  it('upgrades and verifies the npm CLI before the publish step', async () => {
+    const workflow = asMapping(parseYamlSubset(await readRepoFile('.github/workflows/release.yml')));
+    const steps = stepsOf(workflow);
+    const gateIndex = steps.findIndex(
+      (step) => step['name'] === 'Upgrade and verify the npm CLI for trusted publishing',
+    );
+    const publishIndex = steps.findIndex((step) => step['name'] === 'Publish to npm');
+
+    expect(gateIndex).toBeGreaterThanOrEqual(0);
+    expect(publishIndex).toBeGreaterThan(gateIndex);
+
+    const gate = steps[gateIndex];
+    const run = String(gate?.['run'] ?? '');
+    expect(run).toContain('npm install --global npm@latest');
+    expect(run).toContain('check-trusted-publishing.js');
   });
 
   it('keeps the release gates that protect the published artifact', async () => {
-    const workflow = await readRepoFile('.github/workflows/release.yml');
+    const workflow = asMapping(parseYamlSubset(await readRepoFile('.github/workflows/release.yml')));
+    const runs = stepsOf(workflow).map((step) => String(step['run'] ?? '')).join('\n');
 
     for (const gate of [
       'pnpm typecheck',
@@ -58,8 +92,41 @@ describe('release workflow: npm trusted publishing', () => {
       'node scripts/build-plugin.mjs --check',
       'npm pack --dry-run',
     ]) {
-      expect(workflow).toContain(gate);
+      expect(runs).toContain(gate);
     }
+  });
+});
+
+describe('npm trusted publishing requirements', () => {
+  it('compares versions like a release gate has to', () => {
+    expect(isAtLeastStableVersion('22.14.0', TRUSTED_PUBLISHING_NODE_MINIMUM)).toBe(true);
+    expect(isAtLeastStableVersion('22.13.9', TRUSTED_PUBLISHING_NODE_MINIMUM)).toBe(false);
+    expect(isAtLeastStableVersion('22.24.0', TRUSTED_PUBLISHING_NODE_MINIMUM)).toBe(true);
+    // A prerelease of the required version is lower than the stable release.
+    expect(isAtLeastStableVersion('22.14.0-rc.1', TRUSTED_PUBLISHING_NODE_MINIMUM)).toBe(false);
+    // A prerelease of a higher version still satisfies the minimum.
+    expect(isAtLeastStableVersion('22.15.0-rc.1', TRUSTED_PUBLISHING_NODE_MINIMUM)).toBe(true);
+
+    expect(isAtLeastStableVersion('11.5.1', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(true);
+    expect(isAtLeastStableVersion('11.5.0', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(false);
+    expect(isAtLeastStableVersion('11.6.0', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(true);
+    expect(isAtLeastStableVersion('11.5.1-beta.0', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(false);
+    expect(isAtLeastStableVersion('10.9.2', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(false);
+  });
+
+  it('reports one actionable problem per unmet requirement', () => {
+    expect(findTrustedPublishingProblems({ nodeVersion: '22.14.0', npmVersion: '11.5.1' })).toEqual([]);
+
+    const oldNode = findTrustedPublishingProblems({ nodeVersion: '22.13.0', npmVersion: '11.5.1' });
+    expect(oldNode).toHaveLength(1);
+    expect(oldNode[0]).toContain('Node >= 22.14.0');
+
+    const oldNpm = findTrustedPublishingProblems({ nodeVersion: '22.14.0', npmVersion: '11.5.0' });
+    expect(oldNpm).toHaveLength(1);
+    expect(oldNpm[0]).toContain('npm CLI >= 11.5.1');
+
+    const both = findTrustedPublishingProblems({ nodeVersion: '20.0.0', npmVersion: '10.0.0' });
+    expect(both).toHaveLength(2);
   });
 });
 
