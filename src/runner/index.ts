@@ -1,6 +1,5 @@
 import type { AuditOptions, AuditReport } from '../audit/index.js';
 import type { ClarificationQuestion, CopilotDriver } from '../core/copilot-driver.js';
-import { NotImplementedError } from '../core/errors.js';
 import type { CommandRunner } from '../core/exec.js';
 import type { GitClient } from '../core/git.js';
 import type { GitHubClient } from '../core/github-client.js';
@@ -22,6 +21,12 @@ export type RunStage =
   | 'stage-2-implement'
   | 'stage-3-verify';
 
+export interface AttemptedRepair {
+  round: number;
+  fingerprint: string;
+  summary: string;
+}
+
 export interface RunState {
   runId: string;
   slug: string;
@@ -35,6 +40,14 @@ export interface RunState {
   maxRepairRounds: number;
   questions?: ClarificationQuestion[];
   blockerReason?: string;
+  issueNumber?: number;
+  lastErrorFingerprint?: string;
+  sameErrorCount?: number;
+  attemptedRepairs?: AttemptedRepair[];
+  questionCommentId?: string;
+  prUrl?: string;
+  blockedFilePath?: string;
+  specPath?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -91,14 +104,51 @@ export interface WatchResult {
   processed: RunResult[];
 }
 
-export function runDelivery(_options: RunOptions): Promise<RunResult> {
-  return Promise.reject(
-    new NotImplementedError('run is scheduled for Wave 2 implementation'),
-  );
-}
-
-export function runWatch(_options: WatchOptions): Promise<WatchResult> {
-  return Promise.reject(
-    new NotImplementedError('watch is scheduled for Wave 2 implementation'),
-  );
-}
+export { runDelivery, parseIssueNumber } from './pipeline.js';
+export { runWatch } from './watch.js';
+export {
+  AttemptedRepairSchema,
+  RunStageSchema,
+  RunStateSchema,
+  RunStatusSchema,
+  canonicalizeCandidatePath,
+  findActiveStateByInput,
+  listRunStates,
+  loadRunState,
+  resolveStateDir,
+  resolveStateFilePath,
+  saveRunState,
+  validateRunId,
+  type RunStateMatcher,
+} from './state.js';
+export { fingerprintError, normalizeErrorText } from './fingerprint.js';
+export {
+  renderBlockedMarkdown,
+  writeBlockedFile,
+  type BlockedDecisionOption,
+  type BlockedProblemType,
+  type BlockedReportInput,
+} from './blocked.js';
+export {
+  QUESTION_COMMENT_MARKER,
+  buildStage0Prompt,
+  buildStage1Prompt,
+  buildStage2Prompt,
+  buildStage3VerifierPrompt,
+  detectContractConflict,
+  extractJsonFromOutput,
+  formatClarificationMarkdown,
+  parseStage0Verdict,
+  type ClarificationMarkdownInput,
+  type ContractConflictInfo,
+  type Stage0PromptInput,
+  type Stage1PromptInput,
+  type Stage2PromptInput,
+  type Stage3VerifierPromptInput,
+} from './prompts.js';
+export {
+  buildDraftBlockedPrBody,
+  buildPrBody,
+  type DraftBlockedPrBodyInput,
+  type PrBodyInput,
+} from './pr-body.js';
