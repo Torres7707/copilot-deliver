@@ -2,67 +2,145 @@
 
 This document covers the two outward-facing release surfaces:
 
-1. **npm** — publishing the CLI package with provenance.
+1. **npm** — publishing the CLI package with npm **trusted publishing** (OIDC, no long-lived token).
 2. **awesome-copilot** — submitting the Copilot plugin in `plugins/copilot-deliver/` as an external plugin.
 
 ---
 
-## 1. One-time setup: npm token
+## 1. One-time setup: npm trusted publishing (OIDC, no token)
 
-`.github/workflows/release.yml` publishes with `npm publish --provenance --access public` and reads the token from the `NPM_TOKEN` Actions secret.
+`.github/workflows/release.yml` publishes with `npm publish --access public` and authenticates through
+**npm trusted publishing**: GitHub hands the job a short-lived OIDC identity token, npm checks that the
+token comes from the authorized repository and workflow, and the publish proceeds. **No `NPM_TOKEN`
+secret is stored in this repository and none is needed.**
 
-### 1.1 Create a Granular Access Token on npmjs.com
+npm's own requirements (see <https://docs.npmjs.com/trusted-publishers>):
 
-1. Sign in to <https://www.npmjs.com> with the account that owns the `copilot-deliver` package.
-2. Open the account menu (top-right avatar) → **Access Tokens**.
-3. Click **Generate New Token** → **Granular Access Token**.
-4. Fill the form:
-   - **Token name**: `copilot-deliver-release` (any name you will recognise later).
-   - **Expiration**: pick a value your team can rotate. 90 days is a reasonable default; note the date — an expired token fails the release job with a `401`.
-   - **Packages and scopes** → **Permissions**: select **Read and write**.
-   - **Select packages**: choose **Only select packages and scopes**, then add `copilot-deliver`.
-   - **Organizations**: no organization access is needed.
-5. Under **Security** / **Two-factor authentication**, set **Bypass two-factor authentication for automation** to **enabled**. CI cannot answer an interactive 2FA prompt, so a token without this bypass will fail to publish.
-6. Click **Generate token**, then **copy the token immediately** — npm shows it only once. It starts with `npm_`.
+| Requirement | Value |
+| --- | --- |
+| npm CLI | **11.5.1** or later (the workflow upgrades the bundled CLI before publishing) |
+| Node | **22.14.0** or later |
+| Workflow file | must exist in `.github/workflows/` |
+| Publishing access | `id-token: write` (already declared in `release.yml`) |
 
-If the package does not exist on npm yet, the first publish needs the token to have write access to a package you are allowed to create; a Granular token scoped to `copilot-deliver` works once the package name is reserved, otherwise publish once locally with a Classic Automation token to claim the name, then switch to the Granular token.
+The release workflow enforces these two versions itself: it upgrades the npm CLI and then runs
+`node dist/release/check-trusted-publishing.js`, which fails the job with an explicit message when Node
+or the npm CLI is too old — so a release never reaches `npm publish` with a runtime npm does not
+support. A prerelease build (`22.14.0-rc.1`) does not satisfy the requirement either.
 
-### 1.2 Store the token in GitHub Actions secrets
+Provenance attestations are attached automatically by npm for a trusted publish from a public
+repository publishing a public package — the `--provenance` flag is not needed.
 
-1. Open <https://github.com/Torres7707/copilot-deliver>.
-2. Go to **Settings** → **Secrets and variables** → **Actions**.
-3. On the **Secrets** tab click **New repository secret**.
-4. **Name**: `NPM_TOKEN` (exact spelling — the workflow reads `${{ secrets.NPM_TOKEN }}`).
-5. **Secret**: paste the `npm_...` token.
-6. Click **Add secret**.
+### 1.1 Configure the trusted publisher
 
-The secret is write-only: GitHub never displays it again, and it is masked in workflow logs. If you ever leak it, revoke it on npmjs.com and generate a new one.
+npm keeps the trusted publisher in the **package settings** on npmjs.com, so this step needs a package
+that already exists on the registry. For the very first release see [1.2](#12-first-release-bootstrap-when-the-package-does-not-exist-yet).
 
-### 1.3 Verify the workflow can publish
+On npmjs.com open the `copilot-deliver` package → **Settings** → **Trusted Publisher** → **GitHub Actions**:
 
-The workflow job needs `id-token: write` (already declared in `release.yml`) for `--provenance`. No further GitHub-side configuration is required for token-based publishing.
+| Field | Value |
+| --- | --- |
+| Organization or user | `Torres7707` |
+| Repository | `copilot-deliver` |
+| Workflow filename | `release.yml` (the file name only, not the path) |
+| Environment name | leave empty — the release workflow declares no `environment:` |
+| Allowed actions | allow `npm publish` (`npm stage publish` is always allowed) |
+
+CLI equivalent (npm CLI 11.5.1 or later):
+
+```bash
+npm trust github copilot-deliver \
+  --repo Torres7707/copilot-deliver \
+  --file release.yml \
+  --allow-publish
+```
+
+Two npm behaviours to keep in mind:
+
+* **npm does not validate the configuration when you save it.** A typo in the repository or workflow
+  name only surfaces when a publish is attempted — double-check the three fields.
+* **A newly created trusted publisher expires if no successful publish happens within 2 days.** Configure
+  it right before the release, not days in advance. If it expired, delete it, create a new one and
+  publish within 2 days again.
+
+### 1.2 First-release bootstrap (when the package does not exist yet)
+
+npm cannot attach a trusted publisher to a package that does not exist yet — the setting lives in the
+package settings — and this repository stores no long-lived token. The token-free route for the *first*
+version is npm's **staged publishing** flow (npm CLI **11.15.0** or later, Node **22.14.0** or later,
+2FA enabled on the npm account, see <https://docs.npmjs.com/staged-publishing>):
+
+1. From a machine with npm installed, sign in and check what would be published:
+
+   ```bash
+   npm login
+   npm whoami
+   npm pack --dry-run
+   ```
+
+2. Set the version in `package.json` to `0.0.0` — a version number you will never release — and stage
+   it:
+
+   ```bash
+   npm stage publish --access public
+   ```
+
+   If `publishConfig.provenance` is enabled in `package.json`, add `--provenance=false`: provenance can
+   only be created in a supported CI environment, not on a laptop. npm publishes a placeholder version
+   `0.0.0-stage`; the package now exists on the registry, but the staged contents stay private.
+
+3. **Do not approve the staged version** — approving publishes it.
+
+4. Now that the package exists, configure the trusted publisher as in [1.1](#11-configure-the-trusted-publisher).
+
+5. Publish the real release normally ([section 2](#2-every-release-step-by-step)): set the version, tag
+   `vX.Y.Z`, publish the GitHub Release — the workflow publishes through OIDC without any token.
+
+6. Throw the placeholder away:
+
+   ```bash
+   npm stage list copilot-deliver
+   npm stage reject <stage-id>
+   ```
+
+### 1.3 After the first release
+
+Once a trusted publisher has published successfully, npm recommends locking the package down:
+
+* On npmjs.com: the package → **Settings** → **Publishing access** → **Require two-factor
+  authentication and disallow tokens**. Trusted publishers keep working; only token authentication is
+  affected.
+* Revoke any automation tokens that are no longer needed.
 
 ---
 
 ## 2. Every release: step by step
 
 1. **Merge the release PR into `main`.** Nothing is published from a feature branch.
-2. **Confirm `main` CI is green.** Open the **Actions** tab → **CI** workflow, and check that the latest `main` run shows all steps passing (`Typecheck`, `Lint`, `Test`, `Build`, `CLI smoke check`). Do not tag a red `main`.
-3. **Confirm the versions agree.** `package.json` `version` and `plugins/copilot-deliver/plugin.json` `version` must be identical, and `plugins/copilot-deliver/` must be regenerated:
+2. **Confirm `main` CI is green.** Open the **Actions** tab → **CI** workflow, and check that the latest
+   `main` run shows all steps passing (`Typecheck`, `Lint`, `Test`, `Build`, `CLI smoke check`). Do not tag
+   a red `main`.
+3. **Confirm the versions agree.** `package.json` `version` and `plugins/copilot-deliver/plugin.json`
+   `version` must be identical, and `plugins/copilot-deliver/` must be regenerated:
 
    ```bash
    pnpm install --frozen-lockfile
    pnpm build && node scripts/build-plugin.mjs --check   # must print "is up to date"
    ```
 
-   `pnpm test` includes `tests/init/plugin-package.test.ts`, which fails if the committed plugin files drift from the generator or if the two versions disagree.
+   `pnpm test` includes `tests/init/plugin-package.test.ts`, which fails if the committed plugin files
+   drift from the generator or if the two versions disagree.
 4. **Create the GitHub Release.** Go to **Releases** → **Draft a new release**:
-   - **Choose a tag**: `vX.Y.Z` — the leading `v` is required by the workflow, and `X.Y.Z` must equal `package.json` `version` (e.g. tag `v0.1.1` for version `0.1.1`).
+   - **Choose a tag**: `vX.Y.Z` — the leading `v` is required by the workflow, and `X.Y.Z` must equal
+     `package.json` `version` (e.g. tag `v0.1.2` for version `0.1.2`).
    - **Target**: `main`.
    - **Release title**: `vX.Y.Z`.
    - Describe the changes in the notes.
    - Click **Publish release**.
-5. **Actions publishes to npm automatically.** The `Release` workflow triggers on `release: [published]`, re-runs the full gate (`typecheck`, `lint`, `test`, `build`), verifies the tag matches the version, inspects the tarball, then runs `npm publish --provenance --access public`.
+5. **Actions publishes to npm automatically.** The `Release` workflow triggers on `release: [published]`,
+   re-runs the full gate (`typecheck`, `lint`, `test`, `build`), verifies the tag matches the version,
+   inspects the tarball, then publishes with `npm publish --access public`. The job authenticates
+   through the workflow's OIDC identity token — there is no token to leak, rotate or revoke.
 6. **Verify the publish.**
 
    ```bash
@@ -70,30 +148,25 @@ The workflow job needs `id-token: write` (already declared in `release.yml`) for
    npm view copilot-deliver version dist.tarball
    ```
 
-   The npm package page shows a **provenance** badge (green check with "Provenance" / "Built and signed on GitHub Actions"). Provenance can only be issued for packages published from a **public** repository through GitHub Actions with OIDC — which is exactly what this workflow does.
+   The npm package page shows a **provenance** badge (green check with "Provenance" / "Built and signed
+   on GitHub Actions"). npm attaches the attestation automatically for a trusted publish from a public
+   repository.
 
 ### Re-running a failed release
 
-If the workflow failed before the publish step (for example a version mismatch), fix the cause and re-run it from the **Actions** tab → **Release** → **Run workflow**, passing the tag in the `tag` input. Do not create a second Release for the same tag.
+If the workflow failed before the publish step (for example a version mismatch), fix the cause and re-run
+it from the **Actions** tab → **Release** → **Run workflow**, passing the tag in the `tag` input. Do not
+create a second Release for the same tag.
 
-If the workflow failed *after* publishing, the version already exists on npm; npm refuses to overwrite it. Bump the version and cut a new tag instead.
+If the workflow failed *after* publishing, the version already exists on npm; npm refuses to overwrite
+it. Bump the version and cut a new tag instead.
 
----
-
-## 3. Optional advanced path: npm Trusted Publishing (OIDC, no token)
-
-npm supports **Trusted Publishing**, where GitHub Actions authenticates with OIDC and no `NPM_TOKEN` is stored at all. It is optional — the current workflow works with a token — but it removes the token-rotation burden.
-
-To adopt it later:
-
-1. On npmjs.com open the `copilot-deliver` package → **Settings** → **Trusted Publisher** → **GitHub Actions**.
-2. Enter owner `Torres7707`, repository `copilot-deliver`, and workflow filename `release.yml`.
-3. Remove the `NODE_AUTH_TOKEN` env from the `Publish to npm` step and keep `id-token: write`; npm then authenticates from the OIDC token alone.
-
-Keep the `NPM_TOKEN` secret until a Trusted Publishing release has succeeded end to end.
+If the publish failed with an authentication error, the trusted publisher configuration is the first
+thing to check: it must list `Torres7707` / `copilot-deliver` / `release.yml`, it must have been created
+less than 2 days ago, and the `npm publish` action must be allowed for it.
 
 ---
 
-## 4. Submitting the plugin to awesome-copilot
+## 3. Submitting the plugin to awesome-copilot
 
 See [AWESOME_COPILOT_SUBMISSION.md](./AWESOME_COPILOT_SUBMISSION.md) for the full submission procedure, form fields, and the validation gates the submission must pass. Submit **after** the npm publish has succeeded and the `vX.Y.Z` GitHub Release exists.

@@ -12,7 +12,8 @@ on:
 
 permissions:
   contents: read
-  # Required for `npm publish --provenance` (npm OIDC attestation).
+  # Required for npm trusted publishing: the job asks GitHub for a short-lived OIDC
+  # identity token, which npm exchanges for publish credentials. No npm token is stored.
   id-token: write
 
 concurrency:
@@ -116,7 +117,15 @@ jobs:
             console.log(`bin shebang: ${bin}`);
           '
 
+      - name: Upgrade and verify the npm CLI for trusted publishing
+        run: |
+          # npm trusted publishing requires npm CLI >= 11.5.1 and Node >= 22.14.0. The npm CLI
+          # bundled with Node 22 is older than that, so upgrade it before publishing.
+          npm install --global npm@latest
+          node dist/release/check-trusted-publishing.js --npm "$(npm --version)"
+
       - name: Publish to npm
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # No NODE_AUTH_TOKEN and no npm token secret: npm trusted publishing authenticates this
+        # job through the OIDC identity token of the workflow, and attaches provenance
+        # attestations automatically for a public repository and a public package.
+        run: npm publish --access public

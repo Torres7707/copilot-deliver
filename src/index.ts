@@ -23,6 +23,7 @@ export * from './verify/index.js';
 export * from './evidence/index.js';
 export * from './evidence/unit-adapters.js';
 export * from './evidence/unit-evidence.js';
+export * from './release/npm-trusted-publishing.js';
 export {
   CopilotDeliverPlaywrightReporter,
   type PlaywrightReporterOptions,

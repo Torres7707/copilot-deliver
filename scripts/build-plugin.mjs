@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console, process */
 /**
  * Regenerate `plugins/copilot-deliver/` from the init templates and the root package version.
  *
