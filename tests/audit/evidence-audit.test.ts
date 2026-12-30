@@ -106,6 +106,43 @@ describe('ac-evidence-mode-downgraded', () => {
     expect(report.antiCheatOk).toBe(false);
   });
 
+  it('does not flag an AC id that only existed as a prose mention in the base spec', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
+    await writeRepoFile(
+      repo,
+      'docs/specs/checkout.md',
+      `# Checkout
+
+## Acceptance Criteria
+
+- **AC-1**: The dashboard renders the summary table.
+
+## Risks
+
+- AC-2 was deferred and is not implemented yet.
+`,
+    );
+    await git.addAllAndCommit(repo, 'base spec');
+
+    await runGit(repo, ['checkout', '-b', 'feat/promote-prose-ac']);
+    await writeRepoFile(
+      repo,
+      'docs/specs/checkout.md',
+      `# Checkout
+
+## Acceptance Criteria
+
+- **AC-1**: The dashboard renders the summary table.
+- **AC-2** [logic]: Currency amounts are rounded half-up.
+`,
+    );
+    await git.addAllAndCommit(repo, 'define AC-2 as a logic criterion');
+
+    const report = await runAudit({ cwd: repo });
+    expect(report.findings.filter((f) => f.rule === 'ac-evidence-mode-downgraded')).toEqual([]);
+  });
+
   it('does not flag a newly added logic AC, a deleted spec, or an added spec', async () => {
     const repo = await createRepo();
     await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));

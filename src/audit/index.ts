@@ -314,8 +314,13 @@ export function diffSpecEvidenceModes(
 
   const beforeSpec = parseSpecMarkdown(beforeContent, filePath);
   const afterSpec = parseSpecMarkdown(afterContent, filePath);
+  // Only criteria that are actually declared in the base spec (a table row or a list item with a
+  // description) can be downgraded. An AC id that merely appears in prose in the base spec is not an
+  // existing criterion, so declaring it as a logic AC later is a new criterion, not a downgrade.
   const beforeModes = new Map(
-    beforeSpec.acceptanceCriteria.map((criterion) => [criterion.id, criterion.evidenceMode]),
+    beforeSpec.acceptanceCriteria
+      .filter((criterion) => criterion.description.trim().length > 0)
+      .map((criterion) => [criterion.id, criterion.evidenceMode]),
   );
 
   const findings: AuditFinding[] = [];
