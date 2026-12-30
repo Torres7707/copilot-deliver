@@ -114,6 +114,35 @@ describe('copilot-driver', () => {
     expect(empty.stdout).toBe('');
   });
 
+  it('F5: keeps programmatic responses, handler, and enqueue() fully compatible with built-in defaults', async () => {
+    // 1. Explicit `responses` queue wins; built-in defaults must NOT override it.
+    const queued = new MockCopilotDriver({
+      responses: [{ exitCode: 0, stdout: '{"status":"clear"}', sessionId: 'q-1' }],
+    });
+    const firstQueued = await queued.invoke({ prompt: 'deliver-spec-seams', cwd: '/repo', stage: 0 });
+    expect(firstQueued.stdout).toBe('{"status":"clear"}');
+    expect(firstQueued.sessionId).toBe('q-1');
+    expect(firstQueued.checkpoint).toBeUndefined();
+
+    // 2. A handler takes precedence over both the queue and built-in defaults.
+    const handled = new MockCopilotDriver({
+      handler: (opts, idx) => ({ stdout: `${idx}:${opts.stage ?? 'none'}` }),
+    });
+    expect((await handled.invoke({ prompt: 'p', cwd: '/repo', stage: 2 })).stdout).toBe('0:2');
+    expect((await handled.invoke({ prompt: 'p', cwd: '/repo', stage: 3 })).stdout).toBe('1:3');
+
+    // 3. enqueue() is still consumed first and falls back to built-in defaults when drained.
+    const mixed = new MockCopilotDriver();
+    mixed.enqueue({ exitCode: 0, stdout: 'queued-stage-0', sessionId: 'e-1' });
+    const enqueued = await mixed.invoke({ prompt: 'deliver-spec-seams', cwd: '/repo', stage: 0 });
+    expect(enqueued.stdout).toBe('queued-stage-0');
+    expect(enqueued.sessionId).toBe('e-1');
+    const fallback = await mixed.invoke({ prompt: 'stage 1', cwd: '/repo', runId: 'r2', stage: 1 });
+    expect(fallback.checkpoint?.stage).toBe(1);
+    expect(fallback.checkpoint?.status).toBe('done');
+    expect(fallback.sessionId).toBe('mock-session-r2');
+  });
+
   it('extracts sessionId and checks version in CliCopilotDriver via CommandRunner', async () => {
     const seen: Array<{ cmd: string; args: string[] }> = [];
     const fakeRunner: CommandRunner = {
