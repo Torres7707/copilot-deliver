@@ -18,12 +18,18 @@ interface ParsedVersion {
   prerelease: string | undefined;
 }
 
-function parseVersion(value: string): ParsedVersion {
-  const [core, ...rest] = value.trim().replace(/^v/, '').split('-');
-  const parts = (core ?? '')
-    .split('.')
-    .map((part) => Number.parseInt(part, 10) || 0);
-  return { parts, prerelease: rest.length > 0 ? rest.join('-') : undefined };
+/** A version is only accepted when it is exactly `major.minor.patch` with an optional prerelease. */
+const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+
+function parseVersion(value: string): ParsedVersion | null {
+  const match = VERSION_PATTERN.exec(value.trim().replace(/^v/, ''));
+  if (!match) {
+    return null;
+  }
+  return {
+    parts: [Number(match[1]), Number(match[2]), Number(match[3])],
+    prerelease: match[4],
+  };
 }
 
 /**
@@ -35,6 +41,10 @@ function parseVersion(value: string): ParsedVersion {
 export function isAtLeastStableVersion(value: string, required: string): boolean {
   const left = parseVersion(value);
   const right = parseVersion(required);
+  if (left === null || right === null) {
+    // An unparsable version never satisfies a requirement: the gate has to fail closed.
+    return false;
+  }
   const length = Math.max(left.parts.length, right.parts.length);
   for (let index = 0; index < length; index += 1) {
     const leftPart = left.parts[index] ?? 0;

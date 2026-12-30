@@ -34,11 +34,25 @@ function parseScalar(raw: string): YamlValue {
   if (value.length === 0) {
     return null;
   }
-  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
-    return value.slice(1, -1).replace(/''/g, "'");
+  if (value.startsWith("'") || value.startsWith('"')) {
+    const quote = value[0] ?? '';
+    if (!value.endsWith(quote) || value.length < 2) {
+      throw new Error(`Unterminated quoted scalar: ${raw}`);
+    }
+    return value.slice(1, -1).replace(/''/g, "'").replace(/\\"/g, '"');
   }
-  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-    return value.slice(1, -1).replace(/\\"/g, '"');
+  if (value.includes('"') || value.includes("'")) {
+    throw new Error(`Unexpected quote in scalar: ${raw}`);
+  }
+  if (value.startsWith('[') || value.startsWith('{')) {
+    if (!value.endsWith(']') && !value.endsWith('}')) {
+      throw new Error(`Unterminated flow collection: ${raw}`);
+    }
+    const inner = value.slice(1, -1).trim();
+    if (inner.length === 0) {
+      return [];
+    }
+    return inner.split(',').map((entry) => parseScalar(entry));
   }
   if (value === 'true') {
     return true;

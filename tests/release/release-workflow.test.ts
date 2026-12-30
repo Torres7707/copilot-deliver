@@ -41,6 +41,26 @@ function stepNamed(workflow: YamlMapping, name: string): YamlMapping {
   return step;
 }
 
+/** Every string in the parsed workflow, so a token reference can be found structurally. */
+function collectStrings(value: YamlValue, found: string[] = []): string[] {
+  if (typeof value === 'string') {
+    found.push(value);
+    return found;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectStrings(item, found);
+    }
+    return found;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const entry of Object.values(value)) {
+      collectStrings(entry, found);
+    }
+  }
+  return found;
+}
+
 describe('release workflow: npm trusted publishing', () => {
   it('grants only the permissions npm trusted publishing needs', async () => {
     const workflow = asMapping(parseYamlSubset(await readRepoFile('.github/workflows/release.yml')));
@@ -53,14 +73,27 @@ describe('release workflow: npm trusted publishing', () => {
   });
 
   it('publishes without any npm token', async () => {
-    const raw = await readRepoFile('.github/workflows/release.yml');
-    const workflow = asMapping(parseYamlSubset(raw));
+    const workflow = asMapping(parseYamlSubset(await readRepoFile('.github/workflows/release.yml')));
     const publish = stepNamed(workflow, 'Publish to npm');
 
     expect(String(publish['run'] ?? '')).toContain('npm publish');
     expect(publish['env']).toBeUndefined();
-    expect(raw).not.toMatch(/secrets\.NPM_TOKEN/);
-    expect(raw).not.toMatch(/NODE_AUTH_TOKEN\s*:/);
+
+    // No token reference anywhere in the parsed workflow (structurally, not by text matching).
+    const references = collectStrings(workflow).filter((value) =>
+      /NPM_TOKEN|NODE_AUTH_TOKEN/.test(value),
+    );
+    expect(references).toEqual([]);
+
+    // And no step smuggles a token in through an env or with block.
+    for (const step of stepsOf(workflow)) {
+      for (const key of ['env', 'with'] as const) {
+        const tokenish = collectStrings(step[key] ?? null).filter((value) =>
+          /NPM_TOKEN|NODE_AUTH_TOKEN/.test(value),
+        );
+        expect(tokenish).toEqual([]);
+      }
+    }
   });
 
   it('upgrades and verifies the npm CLI before the publish step', async () => {
@@ -112,6 +145,11 @@ describe('npm trusted publishing requirements', () => {
     expect(isAtLeastStableVersion('11.6.0', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(true);
     expect(isAtLeastStableVersion('11.5.1-beta.0', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(false);
     expect(isAtLeastStableVersion('10.9.2', TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(false);
+
+    // A malformed version never satisfies a requirement: the gate has to fail closed.
+    for (const malformed of ['11.5.1garbage', '11.5', 'v', '', 'latest', '11.5.1.2']) {
+      expect(isAtLeastStableVersion(malformed, TRUSTED_PUBLISHING_NPM_MINIMUM)).toBe(false);
+    }
   });
 
   it('reports one actionable problem per unmet requirement', () => {
