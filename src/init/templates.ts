@@ -6,13 +6,10 @@ import {
   DEFAULT_VSCODE_RUNNER_CONFIG,
   type PackageManager,
   serializeConfig,
-  type UnitCoverageFormat,
   type UnitEvidenceConfig,
   UnitEvidenceConfigSchema,
-  type UnitReportFormat,
-  type UnitTestRunner,
 } from '../core/config.js';
-import type { DetectedProject } from './detect.js';
+import type { DetectedProject, DetectedUnitTest } from './detect.js';
 
 export const COPILOT_INSTRUCTIONS_PATH = '.github/copilot-instructions.md';
 export const VERIFY_SCRIPT_PATH = 'scripts/verify.sh';
@@ -81,69 +78,13 @@ export function mergeCopilotInstructions(
   return `${existing}${separator}${fencedBlock}\n`;
 }
 
-/**
- * Documented shape of `DetectedProject.unitTest` (detection lives in `./detect.js`).
- * It is read defensively so `init` keeps working when detection does not expose it.
- */
-interface DetectedUnitTest {
-  runner: UnitTestRunner;
-  reportFormat: UnitReportFormat;
-  reportCommand?: string;
-  reportPath?: string;
-  coverageFormat: UnitCoverageFormat;
-  coverageReportPath?: string;
-  coverageThresholds: { lines: number; branches: number };
-}
-
-function readDetectedUnitTest(detection: DetectedProject): DetectedUnitTest | undefined {
-  const candidate: unknown = (detection as unknown as { unitTest?: unknown }).unitTest;
-  if (typeof candidate !== 'object' || candidate === null) {
-    return undefined;
-  }
-
-  const record = candidate as Record<string, unknown>;
-  const thresholds = record.coverageThresholds;
-  if (
-    typeof record.runner !== 'string' ||
-    typeof record.reportFormat !== 'string' ||
-    typeof record.coverageFormat !== 'string' ||
-    typeof thresholds !== 'object' ||
-    thresholds === null
-  ) {
-    return undefined;
-  }
-
-  const { lines, branches } = thresholds as Record<string, unknown>;
-  if (typeof lines !== 'number' || typeof branches !== 'number') {
-    return undefined;
-  }
-
-  const detected: DetectedUnitTest = {
-    runner: record.runner as UnitTestRunner,
-    reportFormat: record.reportFormat as UnitReportFormat,
-    coverageFormat: record.coverageFormat as UnitCoverageFormat,
-    coverageThresholds: { lines, branches },
-  };
-  if (typeof record.reportCommand === 'string') {
-    detected.reportCommand = record.reportCommand;
-  }
-  if (typeof record.reportPath === 'string') {
-    detected.reportPath = record.reportPath;
-  }
-  if (typeof record.coverageReportPath === 'string') {
-    detected.coverageReportPath = record.coverageReportPath;
-  }
-  return detected;
-}
-
 /** Writes the detected unit-evidence block into the generated `.copilot-deliver.json`. */
-function buildUnitEvidenceConfig(detection: DetectedProject): UnitEvidenceConfig | undefined {
-  const detected = readDetectedUnitTest(detection);
-  if (detected === undefined) {
-    return undefined;
-  }
+function buildUnitEvidenceConfig(detection: DetectedProject): UnitEvidenceConfig {
+  const detected: DetectedUnitTest = detection.unitTest;
 
-  const parsed = UnitEvidenceConfigSchema.safeParse({
+  // Detection always produces enum-backed values; parsing them through the schema keeps the
+  // generated configuration identical to what loadConfig() accepts.
+  return UnitEvidenceConfigSchema.parse({
     runner: detected.runner,
     reportFormat: detected.reportFormat,
     ...(detected.reportCommand !== undefined ? { reportCommand: detected.reportCommand } : {}),
@@ -155,8 +96,6 @@ function buildUnitEvidenceConfig(detection: DetectedProject): UnitEvidenceConfig
     coverageThresholds: { ...detected.coverageThresholds },
     defaultSourceFiles: [],
   });
-
-  return parsed.success ? parsed.data : undefined;
 }
 
 function buildConfigContent(detection: DetectedProject): string {
@@ -177,7 +116,7 @@ function buildConfigContent(detection: DetectedProject): string {
       outputDir: DEFAULT_EVIDENCE_CONFIG.outputDir,
       viewports: [...DEFAULT_EVIDENCE_CONFIG.viewports],
       requireAxe: DEFAULT_EVIDENCE_CONFIG.requireAxe,
-      ...(unit !== undefined ? { unit } : {}),
+      unit,
     },
     workspace: {
       root: '.',
