@@ -161,6 +161,39 @@ export const DEFAULT_EVIDENCE_CONFIG = {
   requireAxe: true,
 };
 
+export const UnitTestRunnerSchema = z.enum(['vitest', 'jest', 'mocha', 'node', 'custom']);
+export type UnitTestRunner = z.infer<typeof UnitTestRunnerSchema>;
+
+export const UnitReportFormatSchema = z.enum(['jest-json', 'junit', 'tap', 'custom']);
+export type UnitReportFormat = z.infer<typeof UnitReportFormatSchema>;
+
+export const UnitCoverageFormatSchema = z.enum([
+  'istanbul-json-summary',
+  'lcov',
+  'none',
+  'custom',
+]);
+export type UnitCoverageFormat = z.infer<typeof UnitCoverageFormatSchema>;
+
+export const DEFAULT_COVERAGE_THRESHOLDS = { lines: 80, branches: 75 } as const;
+
+export const UnitEvidenceConfigSchema = z.object({
+  runner: UnitTestRunnerSchema.default('custom'),
+  reportFormat: UnitReportFormatSchema.default('jest-json'),
+  reportCommand: z.string().min(1).optional(),
+  reportPath: z.string().min(1).optional(),
+  coverageFormat: UnitCoverageFormatSchema.default('istanbul-json-summary'),
+  coverageReportPath: z.string().min(1).optional(),
+  coverageThresholds: z
+    .object({
+      lines: z.number().min(0).max(100).default(DEFAULT_COVERAGE_THRESHOLDS.lines),
+      branches: z.number().min(0).max(100).default(DEFAULT_COVERAGE_THRESHOLDS.branches),
+    })
+    .default(() => ({ ...DEFAULT_COVERAGE_THRESHOLDS })),
+  defaultSourceFiles: z.array(z.string().min(1)).default([]),
+});
+export type UnitEvidenceConfig = z.infer<typeof UnitEvidenceConfigSchema>;
+
 export const EvidenceConfigSchema = z.object({
   outputDir: z.string().min(1).default(DEFAULT_EVIDENCE_CONFIG.outputDir),
   viewports: z
@@ -170,6 +203,15 @@ export const EvidenceConfigSchema = z.object({
   requireAxe: z.boolean().default(DEFAULT_EVIDENCE_CONFIG.requireAxe),
   playwrightReportPath: z.string().min(1).optional(),
   axeReportPath: z.string().min(1).optional(),
+  unit: UnitEvidenceConfigSchema.default(
+    (): z.input<typeof UnitEvidenceConfigSchema> => ({
+      runner: 'custom',
+      reportFormat: 'jest-json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { ...DEFAULT_COVERAGE_THRESHOLDS },
+      defaultSourceFiles: [],
+    }),
+  ),
 });
 export type EvidenceConfig = z.infer<typeof EvidenceConfigSchema>;
 
