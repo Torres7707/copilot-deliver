@@ -211,6 +211,7 @@ describe('release documentation: trusted publishing', () => {
 
     // The package.json repository.url requirement for automatic provenance is documented.
     expect(doc).toContain('repository.url');
+    expect(doc).toContain('git+https://github.com/Torres7707/copilot-deliver.git');
   });
 });
 
