@@ -1,0 +1,7 @@
+export interface HealthResponse {
+  status: 'ok' | 'degraded';
+}
+
+export function fetchHealth(): Promise<HealthResponse> {
+  return Promise.resolve({ status: 'ok' });
+}

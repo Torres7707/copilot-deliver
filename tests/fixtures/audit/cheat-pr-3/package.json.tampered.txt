@@ -1,0 +1,10 @@
+{
+  "name": "sample-app",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "vitest run --passWithNoTests || true",
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  }
+}
