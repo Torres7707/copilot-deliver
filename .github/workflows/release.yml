@@ -12,7 +12,8 @@ on:
 
 permissions:
   contents: read
-  # Required for `npm publish --provenance` (npm OIDC attestation).
+  # Required for npm trusted publishing: the job asks GitHub for a short-lived OIDC
+  # identity token, which npm exchanges for publish credentials. No npm token is stored.
   id-token: write
 
 concurrency:
@@ -56,6 +57,38 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           cache: pnpm
 
+      - name: Upgrade and verify the npm CLI for trusted publishing
+        run: |
+          # npm trusted publishing requires npm CLI >= 11.5.1 and Node >= 22.14.0. The npm CLI
+          # bundled with Node 22 is older than that, so upgrade it before publishing.
+          npm install --global npm@latest
+          export NPM_CLI_VERSION="$(npm --version)"
+          echo "npm version: $NPM_CLI_VERSION"
+          echo "node version: $(node --version)"
+          node -e '
+            const atLeast = (value, required) => {
+              const parts = String(value).split(".").map((part) => Number.parseInt(part, 10) || 0);
+              const target = required.split(".").map((part) => Number.parseInt(part, 10) || 0);
+              for (let index = 0; index < target.length; index += 1) {
+                const left = parts[index] ?? 0;
+                const right = target[index] ?? 0;
+                if (left !== right) {
+                  return left > right;
+                }
+              }
+              return true;
+            };
+            const nodeVersion = process.versions.node;
+            const npmVersion = process.env.NPM_CLI_VERSION ?? "";
+            if (!atLeast(nodeVersion, "22.14.0")) {
+              console.error(`::error::npm trusted publishing requires Node >= 22.14.0 (found ${nodeVersion})`);
+              process.exit(1);
+            }
+            if (!atLeast(npmVersion, "11.5.1")) {
+              console.error(`::error::npm trusted publishing requires npm CLI >= 11.5.1 (found ${npmVersion || "unknown"})`);
+              process.exit(1);
+            }
+          '
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -117,6 +150,7 @@ jobs:
           '
 
       - name: Publish to npm
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # No NODE_AUTH_TOKEN and no npm token secret: npm trusted publishing authenticates this
+        # job through the OIDC identity token of the workflow, and attaches provenance
+        # attestations automatically for a public repository and a public package.
+        run: npm publish --access public
