@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  # Required for `npm publish --provenance` (npm OIDC attestation).
+  id-token: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to npm (Node 22 / Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "::error::No release tag resolved. Trigger this workflow from a published GitHub Release or pass the tag input."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Publishing release tag $TAG"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Verify tag matches package.json version
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${TAG#v}"
+          if [ "$TAG_VERSION" != "$VERSION" ]; then
+            echo "::error::Release tag $TAG does not match package.json version $VERSION (tag without the leading v is $TAG_VERSION). Bump package.json or re-tag, then re-run this workflow."
+            exit 1
+          fi
+          echo "Release tag $TAG matches package.json version $VERSION"
+
+      - name: Verify plugin package is in sync
+        run: node scripts/build-plugin.mjs --check
+
+      - name: Inspect tarball contents
+        run: |
+          npm pack --dry-run --json > pack.json
+          node --input-type=commonjs -e '
+            const fs = require("node:fs");
+            const pack = JSON.parse(fs.readFileSync("pack.json", "utf8"))[0];
+            const paths = new Set(pack.files.map((file) => file.path));
+            const required = ["package.json", "LICENSE", "README.md", "dist/bin/copilot-deliver.js"];
+            const missing = required.filter((entry) => !paths.has(entry));
+            if (missing.length > 0) {
+              console.error(`::error::npm pack is missing required entries: ${missing.join(", ")}`);
+              process.exit(1);
+            }
+            const leaked = [...paths].filter((entry) => entry.startsWith("plugins/"));
+            if (leaked.length > 0) {
+              console.error(`::error::npm tarball must not ship plugins/ (found ${leaked.length} entries); keep package.json "files" limited to dist/README/LICENSE.`);
+              process.exit(1);
+            }
+            console.log(`npm pack is clean: ${pack.files.length} files, ${pack.name}@${pack.version}`);
+          '
+          node -e '
+            const fs = require("node:fs");
+            const bin = fs.readFileSync("dist/bin/copilot-deliver.js", "utf8").split(/\r?\n/)[0];
+            if (!bin.startsWith("#!")) {
+              console.error("::error::dist/bin/copilot-deliver.js is missing a shebang line; the published bin would not be executable.");
+              process.exit(1);
+            }
+            console.log(`bin shebang: ${bin}`);
+          '
+
+      - name: Publish to npm
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
