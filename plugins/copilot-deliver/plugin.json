@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "copilot-deliver",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Copilot-native delivery skills: spec disambiguation, guarded test-first implementation with anti-cheat gates, and read-only pull request verification.",
   "author": {
     "name": "Torres7707",

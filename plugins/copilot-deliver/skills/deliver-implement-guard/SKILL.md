@@ -17,6 +17,14 @@ Use this skill after Stage 0 reports `clear` and the contract is frozen.
    - On failure: `copilot-deliver checkpoint --run <runId> --stage 2 --status failed --error "<output>" --spec <specPath>`
    - On frozen contract conflict: `copilot-deliver checkpoint --run <runId> --stage 2 --status contract_conflict --reason "<reason>" --spec <specPath>`
 
+## Evidence Modes
+- A `(ui)` acceptance criterion is proven by a Playwright test, a screenshot, and an axe accessibility check.
+- A `(logic)` acceptance criterion is proven by a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose full test title contains the token `AC-n`, plus the machine-readable report and the coverage report produced by the configured `evidence.unit.reportCommand`.
+- The evidence mode belongs to the frozen spec: never change it, and never downgrade a `(ui)` criterion to `(logic)` to escape screenshots or axe checks.
+
+4. **Evidence mode discipline**: a criterion that describes pure logic (parsing, escaping, rounding, validation) must be declared `logic` in the spec and covered by a unit test whose full title contains the `AC-n` token. Never let a pre-existing, unrelated test that happens to contain the same `AC-n` number stand in for the new behavior: the assertions of the new test must exercise the wording of that criterion.
+5. **Single audit command**: run `copilot-deliver audit` (the one audit command; do not add a second, project-specific wrapper for the same check).
+
 ## Forbidden Mutations
 - Never modify frozen specs (`docs/specs/**`), API schemas (`schemas/**`), or generated contract artifacts by hand.
 - Never alter existing acceptance tests, weaken assertions, or add `.skip`, `.only`, or `.todo`.

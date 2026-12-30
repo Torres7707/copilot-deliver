@@ -1,6 +1,6 @@
 # copilot-deliver (Copilot plugin)
 
-Agent Plugins v1.0.0 package for [`copilot-deliver`](https://github.com/Torres7707/copilot-deliver) 0.1.1.
+Agent Plugins v1.0.0 package for [`copilot-deliver`](https://github.com/Torres7707/copilot-deliver) 0.1.2.
 
 This directory is the **Copilot plugin** distribution of the same skills that
 `copilot-deliver init` scaffolds into a repository. It is intentionally small: it ships

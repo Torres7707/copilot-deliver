@@ -112,6 +112,13 @@ const NEUTRAL_DETECTION: DetectedProject = {
   workspacePackages: [],
   commands: {},
   contract: { type: 'none' },
+  // No unit-test runner is detected in the neutral project, and no model id is ever shipped.
+  unitTest: {
+    runner: 'custom',
+    reportFormat: 'jest-json',
+    coverageFormat: 'istanbul-json-summary',
+    coverageThresholds: { lines: 80, branches: 75 },
+  },
   warnings: [],
 };
 
