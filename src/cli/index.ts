@@ -29,7 +29,7 @@ import { runDelivery, runWatch } from '../runner/index.js';
 import { runVerify } from '../verify/index.js';
 import { z } from 'zod';
 
-const PACKAGE_VERSION = '0.1.1';
+const PACKAGE_VERSION = '0.1.2';
 
 function parseContractType(value: string): ContractType {
   const parsed = ContractTypeSchema.safeParse(value);

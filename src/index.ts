@@ -21,6 +21,8 @@ export * from './init/index.js';
 export * from './audit/index.js';
 export * from './verify/index.js';
 export * from './evidence/index.js';
+export * from './evidence/unit-adapters.js';
+export * from './evidence/unit-evidence.js';
 export {
   CopilotDeliverPlaywrightReporter,
   type PlaywrightReporterOptions,
