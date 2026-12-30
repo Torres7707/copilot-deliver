@@ -4,6 +4,10 @@
   "license": "MIT",
   "type": "module",
   "description": "Copilot-native, frontend-stack-agnostic automated delivery pipeline with anti-cheat gates and deterministic PR evidence.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Torres7707/copilot-deliver.git"
+  },
   "engines": {
     "node": ">=22.0.0"
   },

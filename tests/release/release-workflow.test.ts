@@ -130,6 +130,15 @@ describe('release workflow: npm trusted publishing', () => {
       expect(runs).toContain(gate);
     }
   });
+
+  it('declares package.json repository metadata required for npm OIDC provenance', async () => {
+    const pkg = JSON.parse(await readRepoFile('package.json')) as { repository?: unknown };
+
+    expect(pkg.repository).toEqual({
+      type: 'git',
+      url: 'git+https://github.com/Torres7707/copilot-deliver.git',
+    });
+  });
 });
 
 describe('npm trusted publishing requirements', () => {
@@ -199,6 +208,10 @@ describe('release documentation: trusted publishing', () => {
     expect(doc).toContain('11.5.1');
     expect(doc).toContain('11.15.0');
     expect(doc).toContain('22.14.0');
+
+    // The package.json repository.url requirement for automatic provenance is documented.
+    expect(doc).toContain('repository.url');
+    expect(doc).toContain('git+https://github.com/Torres7707/copilot-deliver.git');
   });
 });
 

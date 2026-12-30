@@ -22,6 +22,7 @@ npm's own requirements (see <https://docs.npmjs.com/trusted-publishers>):
 | Node | **22.14.0** or later |
 | Workflow file | must exist in `.github/workflows/` |
 | Publishing access | `id-token: write` (already declared in `release.yml`) |
+| Package repository | `package.json` `repository.url` must point to `git+https://github.com/Torres7707/copilot-deliver.git` (npm strips the `git+` prefix and trailing `.git` suffix before comparing it case-sensitively against `https://github.com/Torres7707/copilot-deliver` for automatic provenance) |
 
 The release workflow enforces these two versions itself: it upgrades the npm CLI and then runs
 `node dist/release/check-trusted-publishing.js`, which fails the job with an explicit message when Node
