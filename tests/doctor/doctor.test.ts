@@ -572,7 +572,7 @@ describe('runDoctor', () => {
     for (const check of validReport.checks) {
       expected[check.status] += 1;
     }
-    expect(validReport.checks).toHaveLength(11);
+    expect(validReport.checks).toHaveLength(12);
     expect(validReport.checks.map((c) => c.id)).toEqual([
       'node-version',
       'git',
@@ -585,8 +585,99 @@ describe('runDoctor', () => {
       'branch-protection',
       'codeowners',
       'config',
+      'unit-evidence',
     ]);
     expect(validReport.summary).toEqual(expected);
     expect(validReport.ok).toBe(expected.fail === 0);
+  });
+});
+
+describe('unit-evidence doctor check', () => {
+  async function runForUnitConfig(unit: unknown | null): Promise<DoctorReport> {
+    const cwd = await makeTempDir();
+    if (unit !== null) {
+      const config: Record<string, unknown> = { version: 1, mode: 'enforce' };
+      if (unit !== undefined) {
+        config.evidence = { unit };
+      }
+      await writeFile(path.join(cwd, DEFAULT_CONFIG_FILENAME), JSON.stringify(config), 'utf8');
+    }
+    return runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      commandRunner: makeFakeRunner(),
+      git: makeFakeGit(true),
+      github: new MockGitHubClient({ authenticated: true }),
+    });
+  }
+
+  it('passes for a fully configured project and never fails a custom junit runner', async () => {
+    const configured = await runForUnitConfig({
+      runner: 'vitest',
+      reportFormat: 'jest-json',
+      reportCommand: 'vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { lines: 80, branches: 75 },
+    });
+    const configuredCheck = findCheck(configured, 'unit-evidence');
+    expect(configuredCheck.status).toBe('pass');
+
+    const customJunit = await runForUnitConfig({
+      runner: 'custom',
+      reportFormat: 'junit',
+      reportCommand: 'my-runner --junit .copilot-deliver/unit-results.xml',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { lines: 80, branches: 75 },
+    });
+    const customCheck = findCheck(customJunit, 'unit-evidence');
+    expect(customCheck.status).toBe('pass');
+    expect(customCheck.status).not.toBe('fail');
+    expect(customJunit.ok).toBe(true);
+  });
+
+  it('warns when reportCommand is missing or coverageFormat is none, naming the config keys', async () => {
+    const noCommand = await runForUnitConfig({
+      runner: 'jest',
+      reportFormat: 'jest-json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { lines: 80, branches: 75 },
+    });
+    const noCommandCheck = findCheck(noCommand, 'unit-evidence');
+    expect(noCommandCheck.status).toBe('warn');
+    expect(noCommandCheck.summary).toContain('reportCommand');
+    expect(noCommandCheck.remediation).toContain('evidence.unit.reportCommand');
+    expect(noCommandCheck.remediation).toContain('evidence.unit.reportFormat');
+    expect(noCommandCheck.remediation).toContain('evidence.unit.coverageFormat');
+    expect(noCommandCheck.remediation).toContain('evidence.unit.coverageThresholds');
+
+    const noCoverage = await runForUnitConfig({
+      runner: 'mocha',
+      reportFormat: 'junit',
+      reportCommand: 'mocha --reporter mocha-junit-reporter',
+      coverageFormat: 'none',
+      coverageThresholds: { lines: 80, branches: 75 },
+    });
+    const noCoverageCheck = findCheck(noCoverage, 'unit-evidence');
+    expect(noCoverageCheck.status).toBe('warn');
+    expect(noCoverageCheck.summary).toContain('coverageFormat');
+
+    const unparseable = await runForUnitConfig({
+      runner: 'custom',
+      reportFormat: 'custom',
+      reportCommand: 'my-runner',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { lines: 80, branches: 75 },
+    });
+    expect(findCheck(unparseable, 'unit-evidence').status).toBe('warn');
+
+    const legacy = await runForUnitConfig(undefined);
+    expect(findCheck(legacy, 'unit-evidence').status).toBe('warn');
+  });
+
+  it('skips when the project has no .copilot-deliver.json', async () => {
+    const report = await runForUnitConfig(null);
+    const check = findCheck(report, 'unit-evidence');
+    expect(check.status).toBe('skip');
+    expect(check.summary).toContain(DEFAULT_CONFIG_FILENAME);
   });
 });

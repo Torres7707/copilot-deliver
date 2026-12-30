@@ -11,6 +11,7 @@ import type { GitClient } from '../../src/core/git.js';
 import { MockGitHubClient } from '../../src/core/github-client.js';
 import { parseSpecMarkdown } from '../../src/core/spec-parser.js';
 import { runDoctor } from '../../src/doctor/index.js';
+import { type DetectedUnitTest, detectProject } from '../../src/init/detect.js';
 import { planInit, runInit } from '../../src/init/index.js';
 import {
   COPILOT_INSTRUCTIONS_END,
@@ -854,5 +855,185 @@ describe('init', () => {
       Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
       Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
     }
+  });
+});
+
+describe('unit test runner detection (evidence.unit)', () => {
+  const VITEST_COMMAND =
+    'vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=.copilot-deliver/coverage';
+  const JEST_COMMAND =
+    'jest --json --outputFile=.copilot-deliver/unit-results.json --coverage --coverageReporters=json-summary --coverageDirectory=.copilot-deliver/coverage';
+  const MOCHA_COMMAND =
+    'mocha --reporter mocha-junit-reporter --reporter-options output=.copilot-deliver/unit-results.xml';
+  const NODE_COMMAND =
+    'node --test --test-reporter=junit --test-reporter-destination=.copilot-deliver/unit-results.xml';
+  const THRESHOLDS = { lines: 80, branches: 75 };
+
+  async function detectFromPackageJson(
+    pkg: unknown,
+  ): Promise<{ unitTest: DetectedUnitTest; warnings: string[] }> {
+    const cwd = await makeTempDir();
+    await writeFile(path.join(cwd, 'package.json'), JSON.stringify(pkg, null, 2), 'utf8');
+    const detection = await detectProject(cwd);
+    if (!detection.hasPackageJson) {
+      throw new Error('expected a detected project');
+    }
+    return { unitTest: detection.unitTest, warnings: detection.warnings };
+  }
+
+  it('detects vitest, jest, mocha, node --test and an unknown custom script with exact defaults', async () => {
+    const vitest = await detectFromPackageJson({
+      name: 'vitest-app',
+      scripts: { test: 'vitest run' },
+      devDependencies: { vitest: '^3.0.0', '@vitest/coverage-v8': '^3.0.0' },
+    });
+    expect(vitest.unitTest).toEqual({
+      runner: 'vitest',
+      reportFormat: 'jest-json',
+      reportCommand: VITEST_COMMAND,
+      reportPath: '.copilot-deliver/unit-results.json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageReportPath: '.copilot-deliver/coverage/coverage-summary.json',
+      coverageThresholds: THRESHOLDS,
+    });
+
+    const jest = await detectFromPackageJson({
+      name: 'jest-app',
+      scripts: { test: 'jest --coverage' },
+      devDependencies: { jest: '^29.0.0' },
+    });
+    expect(jest.unitTest).toEqual({
+      runner: 'jest',
+      reportFormat: 'jest-json',
+      reportCommand: JEST_COMMAND,
+      reportPath: '.copilot-deliver/unit-results.json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageReportPath: '.copilot-deliver/coverage/coverage-summary.json',
+      coverageThresholds: THRESHOLDS,
+    });
+
+    const mocha = await detectFromPackageJson({
+      name: 'mocha-app',
+      scripts: { 'test:unit': 'mocha --reporter spec' },
+      devDependencies: { mocha: '^11.0.0' },
+    });
+    expect(mocha.unitTest).toEqual({
+      runner: 'mocha',
+      reportFormat: 'junit',
+      reportCommand: MOCHA_COMMAND,
+      reportPath: '.copilot-deliver/unit-results.xml',
+      coverageFormat: 'none',
+      coverageThresholds: THRESHOLDS,
+    });
+
+    const node = await detectFromPackageJson({
+      name: 'node-app',
+      scripts: { test: 'node --test' },
+    });
+    expect(node.unitTest).toEqual({
+      runner: 'node',
+      reportFormat: 'junit',
+      reportCommand: NODE_COMMAND,
+      reportPath: '.copilot-deliver/unit-results.xml',
+      coverageFormat: 'none',
+      coverageThresholds: THRESHOLDS,
+    });
+
+    const custom = await detectFromPackageJson({
+      name: 'custom-app',
+      scripts: { test: 'node scripts/run-tests.mjs' },
+    });
+    expect(custom.unitTest).toEqual({
+      runner: 'custom',
+      reportFormat: 'junit',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: THRESHOLDS,
+    });
+    const customWarnings = custom.warnings.join('\n');
+    expect(customWarnings).toContain('evidence.unit.reportFormat');
+    expect(customWarnings).toContain('evidence.unit.reportCommand');
+    expect(customWarnings).toContain('JUnit XML');
+  });
+
+  it('falls back to config files and then to dependency names, and warns about missing vitest coverage', async () => {
+    const configCwd = await makeTempDir();
+    await writeFile(
+      path.join(configCwd, 'package.json'),
+      JSON.stringify({ name: 'config-app', scripts: { test: 'run-tests' } }),
+      'utf8',
+    );
+    await writeFile(path.join(configCwd, 'vitest.config.ts'), 'export default {};\n', 'utf8');
+    const fromConfig = await detectProject(configCwd);
+    if (!fromConfig.hasPackageJson) {
+      throw new Error('expected a detected project');
+    }
+    expect(fromConfig.unitTest.runner).toBe('vitest');
+    expect(fromConfig.warnings.join('\n')).toContain('@vitest/coverage-v8');
+
+    const depCwd = await makeTempDir();
+    await writeFile(
+      path.join(depCwd, 'package.json'),
+      JSON.stringify({ name: 'dep-app', devDependencies: { jest: '^29.0.0' } }),
+      'utf8',
+    );
+    const fromDep = await detectProject(depCwd);
+    if (!fromDep.hasPackageJson) {
+      throw new Error('expected a detected project');
+    }
+    expect(fromDep.unitTest.runner).toBe('jest');
+    expect(fromDep.unitTest.reportCommand).toBe(JEST_COMMAND);
+
+    // vite.config.* only counts when it declares a test section
+    const viteCwd = await makeTempDir();
+    await writeFile(
+      path.join(viteCwd, 'package.json'),
+      JSON.stringify({ name: 'vite-app' }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(viteCwd, 'vite.config.ts'),
+      'export default { plugins: [] };\n',
+      'utf8',
+    );
+    const noTestSection = await detectProject(viteCwd);
+    if (!noTestSection.hasPackageJson) {
+      throw new Error('expected a detected project');
+    }
+    expect(noTestSection.unitTest.runner).toBe('custom');
+  });
+
+  it('writes an evidence.unit block into the generated .copilot-deliver.json', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({
+        name: 'generated-app',
+        scripts: { test: 'vitest run' },
+        devDependencies: { vitest: '^3.0.0', '@vitest/coverage-v8': '^3.0.0' },
+      }),
+      'utf8',
+    );
+
+    const result = await runInit({ cwd, yes: true });
+    expect(result.ok).toBe(true);
+
+    const raw = await readFile(path.join(cwd, '.copilot-deliver.json'), 'utf8');
+    const parsed = JSON.parse(raw) as {
+      evidence?: { unit?: Record<string, unknown> };
+    };
+    expect(parsed.evidence?.unit).toBeDefined();
+    expect(Object.keys(parsed.evidence?.unit ?? {})).toEqual(
+      expect.arrayContaining([
+        'runner',
+        'reportFormat',
+        'coverageFormat',
+        'coverageThresholds',
+      ]),
+    );
+
+    const config = await loadConfig(cwd);
+    expect(['vitest', 'jest', 'mocha', 'node', 'custom']).toContain(config.evidence.unit.runner);
+    expect(['jest-json', 'junit', 'tap', 'custom']).toContain(config.evidence.unit.reportFormat);
+    expect(config.evidence.unit.coverageThresholds).toEqual({ lines: 80, branches: 75 });
   });
 });

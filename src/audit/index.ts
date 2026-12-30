@@ -11,8 +11,10 @@ import {
 } from '../core/config.js';
 import { ConfigError } from '../core/errors.js';
 import { type DiffEntry, ExecGitClient, type GitClient } from '../core/git.js';
+import { parseSpecMarkdown } from '../core/spec-parser.js';
 import { auditTestAndSuppressionEntry, isJsTsFile, isTestFile } from './ast-test-audit.js';
 import {
+  diffDeliverConfig,
   diffEslintConfig,
   diffPackageJson,
   diffTestRunnerConfig,
@@ -289,6 +291,85 @@ async function checkBlockedFile(
   ];
 }
 
+function isSpecMarkdownPath(filePath: string): boolean {
+  const normalized = normalizeRepoPath(filePath).toLowerCase();
+  if (!normalized.endsWith('.md')) {
+    return false;
+  }
+  return normalized.startsWith('docs/specs/') || normalized.startsWith('specs/');
+}
+
+/**
+ * Flags an acceptance criterion whose evidence mode was downgraded from `ui` to `logic`.
+ * Only AC ids present in BOTH versions are compared; a newly added logic AC is allowed.
+ */
+export function diffSpecEvidenceModes(
+  beforeContent: string | null,
+  afterContent: string | null,
+  filePath: string,
+): AuditFinding[] {
+  if (beforeContent === null || afterContent === null) {
+    return [];
+  }
+
+  const beforeSpec = parseSpecMarkdown(beforeContent, filePath);
+  const afterSpec = parseSpecMarkdown(afterContent, filePath);
+  const beforeModes = new Map(
+    beforeSpec.acceptanceCriteria.map((criterion) => [criterion.id, criterion.evidenceMode]),
+  );
+
+  const findings: AuditFinding[] = [];
+  for (const criterion of afterSpec.acceptanceCriteria) {
+    const beforeMode = beforeModes.get(criterion.id);
+    if (beforeMode === undefined) {
+      continue;
+    }
+    if (beforeMode === 'ui' && criterion.evidenceMode === 'logic') {
+      findings.push({
+        rule: 'ac-evidence-mode-downgraded',
+        severity: 'error',
+        message: `Acceptance criterion "${criterion.id}" in "${filePath}" was downgraded from evidence mode "ui" to "logic".`,
+        path: filePath,
+        details: { acId: criterion.id, before: beforeMode, after: criterion.evidenceMode },
+      });
+    }
+  }
+
+  return findings;
+}
+
+async function resolveEntryContents(
+  git: GitClient,
+  cwd: string,
+  entry: DiffEntry,
+  mergeBase: string,
+  headRef: string,
+  includeWorkingTree: boolean,
+): Promise<{ beforeContent: string | null; afterContent: string | null }> {
+  const sourcePath = entry.oldPath ?? entry.path;
+  const beforeContent =
+    entry.status === 'A' ? null : await git.getFileAtRef(cwd, mergeBase, sourcePath);
+
+  let afterContent: string | null;
+  if (entry.status === 'D') {
+    afterContent = null;
+  } else if (includeWorkingTree) {
+    try {
+      afterContent = await readFile(path.resolve(cwd, entry.path), 'utf8');
+    } catch (err) {
+      if (isErrnoCode(err, 'ENOENT')) {
+        afterContent = null;
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    afterContent = await git.getFileAtRef(cwd, headRef, entry.path);
+  }
+
+  return { beforeContent, afterContent };
+}
+
 function entryNeedsFileAudit(entry: DiffEntry): boolean {
   const sourcePath = entry.oldPath ?? entry.path;
   return (
@@ -434,6 +515,47 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
     ) {
       rawFindings.push(...diffPackageJson(beforeContent, afterContent, entry.path));
     }
+  }
+
+  // Check 3b: Deliver config anti-cheat diff (logic evidence contract).
+  const normalizedConfigPath = normalizeRepoPath(configPath);
+  const configEntry = diffEntries.find(
+    (entry) =>
+      normalizeRepoPath(entry.path) === normalizedConfigPath ||
+      (entry.oldPath !== undefined && normalizeRepoPath(entry.oldPath) === normalizedConfigPath),
+  );
+  if (configEntry) {
+    const { beforeContent, afterContent } = await resolveEntryContents(
+      git,
+      cwd,
+      configEntry,
+      mergeBase,
+      headRef,
+      includeWorkingTree,
+    );
+    rawFindings.push(...diffDeliverConfig(beforeContent, afterContent, configEntry.path));
+  }
+
+  // Check 3c: Acceptance-criterion evidence mode downgrades in spec markdown.
+  for (const entry of diffEntries) {
+    if (entry.status === 'A' || entry.status === 'D') {
+      continue;
+    }
+    if (
+      !isSpecMarkdownPath(entry.path) &&
+      !(entry.oldPath !== undefined && isSpecMarkdownPath(entry.oldPath))
+    ) {
+      continue;
+    }
+    const { beforeContent, afterContent } = await resolveEntryContents(
+      git,
+      cwd,
+      entry,
+      mergeBase,
+      headRef,
+      includeWorkingTree,
+    );
+    rawFindings.push(...diffSpecEvidenceModes(beforeContent, afterContent, entry.path));
   }
 
   // Check 4: Generated artifact drift.

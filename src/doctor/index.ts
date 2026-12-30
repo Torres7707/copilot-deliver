@@ -776,6 +776,142 @@ async function checkConfig(cwd: string): Promise<DoctorCheckItem> {
   }
 }
 
+const SUPPORTED_UNIT_RUNNERS: ReadonlySet<string> = new Set(['vitest', 'jest', 'mocha', 'node']);
+const PARSEABLE_UNIT_REPORT_FORMATS: ReadonlySet<string> = new Set(['jest-json', 'junit', 'tap']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function checkUnitEvidence(cwd: string): Promise<DoctorCheckItem> {
+  const configPath = path.join(cwd, DEFAULT_CONFIG_FILENAME);
+  let raw: string;
+  try {
+    raw = await readFile(configPath, 'utf8');
+  } catch (err) {
+    if (isEnoentError(err)) {
+      return {
+        id: 'unit-evidence',
+        name: 'Unit-test evidence (evidence.unit)',
+        status: 'skip',
+        summary: `Skipped: no ${DEFAULT_CONFIG_FILENAME} in the project`,
+        remediation:
+          'Run `copilot-deliver init` to create .copilot-deliver.json with an evidence.unit block.',
+        details: { path: DEFAULT_CONFIG_FILENAME, exists: false },
+      };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      id: 'unit-evidence',
+      name: 'Unit-test evidence (evidence.unit)',
+      status: 'warn',
+      summary: `Unable to read ${DEFAULT_CONFIG_FILENAME}: ${message}`,
+      remediation: `Ensure ${DEFAULT_CONFIG_FILENAME} is readable, then configure evidence.unit.reportCommand, evidence.unit.reportFormat, evidence.unit.coverageFormat, and evidence.unit.coverageThresholds.`,
+      details: { path: DEFAULT_CONFIG_FILENAME, error: message },
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      id: 'unit-evidence',
+      name: 'Unit-test evidence (evidence.unit)',
+      status: 'warn',
+      summary: `Unable to evaluate unit evidence: ${DEFAULT_CONFIG_FILENAME} is not valid JSON (${message})`,
+      remediation: `Fix ${DEFAULT_CONFIG_FILENAME}, then configure evidence.unit.reportCommand, evidence.unit.reportFormat, evidence.unit.coverageFormat, and evidence.unit.coverageThresholds.`,
+      details: { path: DEFAULT_CONFIG_FILENAME, error: message },
+    };
+  }
+
+  const remediation =
+    'Set evidence.unit.reportCommand, evidence.unit.reportFormat, evidence.unit.coverageFormat, and evidence.unit.coverageThresholds in .copilot-deliver.json (runner: "custom" with reportFormat: "junit" is supported).';
+  const evidence = isPlainRecord(parsed) ? parsed.evidence : undefined;
+  const unit = isPlainRecord(evidence) ? evidence.unit : undefined;
+
+  if (!isPlainRecord(unit)) {
+    return {
+      id: 'unit-evidence',
+      name: 'Unit-test evidence (evidence.unit)',
+      status: 'warn',
+      summary: 'No evidence.unit block configured; logic acceptance criteria cannot be verified',
+      remediation,
+      details: { path: DEFAULT_CONFIG_FILENAME, hasUnitBlock: false },
+    };
+  }
+
+  const runner = typeof unit.runner === 'string' ? unit.runner : 'custom';
+  const reportFormat = typeof unit.reportFormat === 'string' ? unit.reportFormat : 'jest-json';
+  const reportCommand =
+    typeof unit.reportCommand === 'string' && unit.reportCommand.trim().length > 0
+      ? unit.reportCommand
+      : undefined;
+  const coverageFormat =
+    typeof unit.coverageFormat === 'string' ? unit.coverageFormat : 'istanbul-json-summary';
+  const thresholds = isPlainRecord(unit.coverageThresholds) ? unit.coverageThresholds : undefined;
+  const hasThresholds =
+    thresholds !== undefined &&
+    typeof thresholds.lines === 'number' &&
+    typeof thresholds.branches === 'number';
+
+  const formatParseable = PARSEABLE_UNIT_REPORT_FORMATS.has(reportFormat);
+  const combinationSupported =
+    (SUPPORTED_UNIT_RUNNERS.has(runner) && formatParseable) ||
+    (runner === 'custom' && reportFormat === 'junit');
+
+  const problems: string[] = [];
+  if (!combinationSupported) {
+    problems.push(
+      runner === 'custom'
+        ? `runner "custom" needs reportFormat "junit" (found "${reportFormat}")`
+        : `runner "${runner}" with reportFormat "${reportFormat}" is not supported`,
+    );
+  }
+  if (reportFormat === 'custom') {
+    problems.push('reportFormat "custom" is not machine-parseable');
+  }
+  if (reportCommand === undefined) {
+    problems.push('reportCommand is missing');
+  }
+  if (coverageFormat === 'none') {
+    problems.push('coverageFormat is "none" (no coverage evidence)');
+  }
+  if (!hasThresholds) {
+    problems.push('coverageThresholds are missing');
+  }
+
+  const details: Record<string, unknown> = {
+    path: DEFAULT_CONFIG_FILENAME,
+    hasUnitBlock: true,
+    runner,
+    reportFormat,
+    reportCommand: reportCommand ?? null,
+    coverageFormat,
+    hasCoverageThresholds: hasThresholds,
+  };
+
+  if (problems.length === 0) {
+    return {
+      id: 'unit-evidence',
+      name: 'Unit-test evidence (evidence.unit)',
+      status: 'pass',
+      summary: `evidence.unit is configured (runner=${runner}, reportFormat=${reportFormat}, coverageFormat=${coverageFormat})`,
+      details,
+    };
+  }
+
+  return {
+    id: 'unit-evidence',
+    name: 'Unit-test evidence (evidence.unit)',
+    status: 'warn',
+    summary: `evidence.unit is incomplete: ${problems.join('; ')}`,
+    remediation,
+    details: { ...details, problems },
+  };
+}
+
 function buildModeReadiness(checks: readonly DoctorCheckItem[]): DoctorModeReadiness[] {
   const byId = new Map(checks.map((item) => [item.id, item]));
   const statusOf = (id: string): DoctorCheckStatus => byId.get(id)?.status ?? 'fail';
@@ -856,6 +992,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   );
   const codeownersCheck = await checkCodeowners(cwd);
   const configCheck = await checkConfig(cwd);
+  const unitEvidenceCheck = await checkUnitEvidence(cwd);
 
   const checks: DoctorCheckItem[] = [
     nodeCheck,
@@ -869,6 +1006,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     branchProtectionCheck,
     codeownersCheck,
     configCheck,
+    unitEvidenceCheck,
   ];
 
   const modes = buildModeReadiness(checks);
