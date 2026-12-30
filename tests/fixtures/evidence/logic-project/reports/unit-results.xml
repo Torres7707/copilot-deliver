@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="2" failures="0" errors="0" time="0.001211916">
+    <testsuite name="tests/calc.test.ts" timestamp="2026-12-30T13:19:27.223Z" hostname="elazar" tests="2" failures="0" errors="0" skipped="0" time="0.001211916">
+        <testcase classname="tests/calc.test.ts" name="money &gt; rounds half up AC-2" time="0.000621416">
+        </testcase>
+        <testcase classname="tests/calc.test.ts" name="money &gt; formats AC-2" time="0.00008475">
+        </testcase>
+    </testsuite>
+</testsuites>
