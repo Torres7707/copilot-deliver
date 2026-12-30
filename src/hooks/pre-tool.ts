@@ -200,8 +200,16 @@ function buildOutput(decision: PreToolDecision, reason: string): VsCodePreToolOu
   };
 }
 
+const ANSI_CSI_REGEX = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+
 export function formatPreToolDenyStderr(reason: string): string {
-  return reason.replace(/[\r\n]+/g, ' ').trim();
+  const withoutAnsi = reason.replace(ANSI_CSI_REGEX, '');
+  let cleaned = '';
+  for (let i = 0; i < withoutAnsi.length; i += 1) {
+    const code = withoutAnsi.charCodeAt(i);
+    cleaned += code < 0x20 || code === 0x7f ? ' ' : withoutAnsi.charAt(i);
+  }
+  return cleaned.replace(/ +/g, ' ').trim();
 }
 
 function toResult(decision: PreToolDecision, reason: string): HookPreToolResult {
@@ -1210,15 +1218,56 @@ function parseHookPayloadInputs(
   return { ok: true, inputs };
 }
 
-function extractCommands(input: Record<string, unknown>): string[] {
-  const commands: string[] = [];
-  for (const key of ['command', 'CommandLine', 'cmd', 'script']) {
-    const val = input[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      commands.push(val);
-    }
+const SAFE_SHELL_ARG_REGEX = /^[^\s"'`$&|;<>()\\*?[\]{}~#!]+$/;
+
+function shellQuoteArg(arg: string): string {
+  if (SAFE_SHELL_ARG_REGEX.test(arg)) {
+    return arg;
   }
-  return commands;
+  return `"${arg.replace(/([\\"`$])/g, '\\$1')}"`;
+}
+
+function formatArgvCommand(args: readonly string[]): string {
+  if (args.every((arg) => arg.trim().length === 0)) {
+    return '';
+  }
+  return args.map(shellQuoteArg).join(' ');
+}
+
+function extractCommands(
+  input: Record<string, unknown>,
+): { ok: true; commands: string[] } | { ok: false; reason: string } {
+  const commands: string[] = [];
+  for (const key of ['command', 'CommandLine', 'cmd', 'script'] as const) {
+    if (!Object.hasOwn(input, key) || input[key] === undefined) {
+      continue;
+    }
+    const val = input[key];
+    if (typeof val === 'string') {
+      if (val.trim().length > 0) {
+        commands.push(val);
+      }
+      continue;
+    }
+    if (Array.isArray(val)) {
+      if (!val.every((entry): entry is string => typeof entry === 'string')) {
+        return {
+          ok: false,
+          reason: `Blocked tool invocation: ${key} array must contain only strings.`,
+        };
+      }
+      const formatted = formatArgvCommand(val);
+      if (formatted.length > 0) {
+        commands.push(formatted);
+      }
+      continue;
+    }
+    return {
+      ok: false,
+      reason: `Blocked tool invocation: ${key} must be a string or string array.`,
+    };
+  }
+  return { ok: true, commands };
 }
 
 export async function runHookPreTool(
@@ -1281,7 +1330,11 @@ export async function runHookPreTool(
   for (const input of toolInputs) {
     candidatePaths.push(...extractStringPaths(input, normalizedTool));
     searchFields.push(...extractSearchFields(input));
-    commands.push(...extractCommands(input));
+    const extractedCommands = extractCommands(input);
+    if (!extractedCommands.ok) {
+      return toResult('deny', extractedCommands.reason);
+    }
+    commands.push(...extractedCommands.commands);
   }
   if (options.path) {
     candidatePaths.push(options.path);

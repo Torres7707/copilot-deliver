@@ -1104,7 +1104,7 @@ export function checkNodePath(
     id: 'node-path',
     name: 'Node.js PATH visibility (GUI hooks)',
     status: 'warn',
-    summary: `Node.js (${locationLabel}) is outside standard POSIX system directories; launching VS Code from a GUI launcher (Dock/Spotlight) without shell PATH inheritance can cause .github/hooks/hooks.json (preToolUse/stop) to exit 127 (node: not found) — launch \`code <repo>\` from a shell or expose a stable \`node\` symlink`,
+    summary: `Resolved Node.js binary (${locationLabel}) is outside standard POSIX system directories; launching VS Code from a GUI launcher (Dock/Spotlight) without shell PATH inheritance can cause .github/hooks/hooks.json (preToolUse/stop) to exit 127 (node: not found) — launch \`code <repo>\` from a shell or expose a stable \`node\` symlink`,
     remediation:
       'Launch VS Code from a shell with node on PATH (`code <repo>`), or expose a stable `node` symlink in a standard system directory such as `/usr/local/bin/node` or `/opt/homebrew/bin/node`.',
     details: {
