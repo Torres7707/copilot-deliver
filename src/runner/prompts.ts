@@ -69,7 +69,7 @@ function formatAcList(spec: ParsedSpec): string {
   return spec.acceptanceCriteria
     .map((ac) => {
       const mode = ac.evidenceMode === 'logic' ? 'logic' : 'ui';
-      const head = `- ${ac.id} (${mode})`;
+      const head = `- ${ac.id} [evidence mode: ${mode}]`;
       return ac.description ? `${head}: ${ac.description}` : head;
     })
     .join('\n');
@@ -84,9 +84,10 @@ function buildEvidenceModeRules(specPath: string): string[] {
   const qSpecPath = shellSingleQuote(specPath);
   return [
     '### Evidence Mode Rules',
-    '- An acceptance criterion marked `(ui)` needs a Playwright test, a screenshot, and an axe accessibility check.',
-    '- An acceptance criterion marked `(logic)` needs a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose FULL test title contains the token `AC-n` (for example `AC-2`), plus a machine-readable report and a coverage report produced by the configured `evidence.unit.reportCommand`.',
-    '- The evidence mode is a property of the frozen spec: never change an acceptance criterion mode, and never downgrade a `(ui)` criterion to `(logic)` to escape screenshots or axe checks.',
+    '- An acceptance criterion listed as `[evidence mode: ui]` needs a Playwright test, a screenshot, and an axe accessibility check.',
+    '- An acceptance criterion listed as `[evidence mode: logic]` needs a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose FULL test title contains the token `AC-n` (for example `AC-2`), plus a machine-readable report and a coverage report produced by the configured `evidence.unit.reportCommand`.',
+    '- The mode shown here is read from the frozen spec; it is declared in the spec itself with an inline tag (`[logic]`, `[evidence: logic]`, `[逻辑]`) or an `Evidence` table column. Never edit the spec to change a mode.',
+    '- The evidence mode is a property of the frozen spec: never change an acceptance criterion mode, and never downgrade a `ui` criterion to `logic` to escape screenshots or axe checks.',
     `- After the implementation, run \`copilot-deliver evidence --spec ${qSpecPath} --test-report <evidence.unit.reportPath> --coverage-report <evidence.unit.coverageReportPath>\` so the logic evidence is generated.`,
   ];
 }
@@ -269,9 +270,9 @@ export function buildStage3VerifierPrompt(input: Stage3VerifierPromptInput): str
     formatAcList(input.spec),
     '',
     '### Evidence Modes',
-    '- A `(ui)` acceptance criterion is backed by a Playwright test, a screenshot with a recorded SHA-256, and an axe report with 0 violations.',
-    '- A `(logic)` acceptance criterion is backed by a unit/component test whose full test title contains the token `AC-n` (written for the unit-test runner configured in `.copilot-deliver.json`) and by a coverage report that meets the configured thresholds.',
-    '- A `(logic)` acceptance criterion without coverage evidence is **not verified**: mark it `UNVERIFIED` and reject approval.',
+    '- A `ui` acceptance criterion is backed by a Playwright test, a screenshot with a recorded SHA-256, and an axe report with 0 violations.',
+    '- A `logic` acceptance criterion is backed by a unit/component test whose full test title contains the token `AC-n` (written for the unit-test runner configured in `.copilot-deliver.json`) and by a coverage report that meets the configured thresholds.',
+    '- A `logic` acceptance criterion without coverage evidence is **not verified**: mark it `UNVERIFIED` and reject approval.',
     '',
     '### Out of Scope',
     formatOutOfScope(input.spec),

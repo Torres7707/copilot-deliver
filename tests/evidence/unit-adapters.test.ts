@@ -165,6 +165,26 @@ describe('unit-adapters: junit', () => {
     ]);
     expect(cases[0]?.durationMs).toBe(12);
   });
+
+  it('attributes every test case to the file of its enclosing testsuite', () => {
+    const adapter = getUnitTestReportAdapter('junit');
+    const cases = adapter.parseTests(
+      `<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests">
+  <testsuite name="tests/calc.test.ts">
+    <testcase classname="tests/calc.test.ts" name="money &gt; rounds half up AC-2" time="0.001" />
+  </testsuite>
+  <testsuite name="jest tests">
+    <testcase classname="money" name="formats AC-2" />
+  </testsuite>
+</testsuites>`,
+      'unit-results.xml',
+    );
+
+    expect(cases[0]?.file).toBe('tests/calc.test.ts');
+    // A human-readable suite name is not a path and must not become a file.
+    expect(cases[1]?.file).toBeUndefined();
+  });
 });
 
 describe('unit-adapters: tap', () => {
@@ -187,7 +207,6 @@ ok 6 - inline skip # SKIP missing feature`;
     const cases = adapter.parseTests(tap, 'unit-results.tap');
     const byName = new Map(cases.map((testCase) => [testCase.fullName, testCase]));
 
-    expect(byName.get('money')?.status).toBe('passed');
     expect(byName.get('standalone')?.status).toBe('passed');
     expect(byName.get('failing test AC-3')?.status).toBe('failed');
     expect(byName.get('skipped test')?.status).toBe('skipped');
@@ -195,16 +214,29 @@ ok 6 - inline skip # SKIP missing feature`;
     expect(byName.get('inline skip')?.status).toBe('skipped');
   });
 
-  it('prefixes nested test names with the subtest name and does not count the parent summary twice', () => {
+  it('prefixes nested test names with the subtest name and drops container subtests', () => {
     const adapter = getUnitTestReportAdapter('tap');
     const cases = adapter.parseTests(tap, 'unit-results.tap');
     const names = cases.map((testCase) => testCase.fullName);
 
     expect(names).toContain('money rounds half up AC-2');
     expect(names).toContain('money rejects negatives AC-2');
-    // The parent summary line describes the subtest itself and is not counted twice.
-    expect(names.filter((name) => name === 'money')).toHaveLength(1);
-    expect(cases).toHaveLength(8);
+    // A subtest that only groups nested results is a container: counting it would inflate the
+    // bound test numbers of an acceptance criterion.
+    expect(names).not.toContain('money');
+    expect(cases).toHaveLength(7);
+  });
+
+  it('keeps a subtest that has no nested results as a test of its own', () => {
+    const adapter = getUnitTestReportAdapter('tap');
+    const cases = adapter.parseTests(
+      `TAP version 13\n# Subtest: solo AC-5\nok 1 - solo AC-5`,
+      'unit-results.tap',
+    );
+
+    expect(cases).toHaveLength(1);
+    expect(cases[0]?.fullName).toBe('solo AC-5');
+    expect(cases[0]?.status).toBe('passed');
   });
 });
 

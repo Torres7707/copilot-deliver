@@ -1121,4 +1121,105 @@ describe('logic acceptance criteria evidence', () => {
     expect(entry?.status).toBe('unverified');
     expect(entry?.notes).toContain('.only()');
   });
+
+  it('rejects a manifest that records a coverage report without its sha256', async () => {
+    const dir = await createLogicProject();
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'hash-sha',
+    });
+
+    const raw = JSON.parse(await readFile(result.manifestPath, 'utf8')) as {
+      unitEvidence?: Record<string, unknown>;
+    };
+    delete raw.unitEvidence?.coverageSha256;
+    await writeFile(result.manifestPath, JSON.stringify(raw, null, 2), 'utf8');
+
+    const check = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'hash-sha',
+    });
+    expect(check.ok).toBe(false);
+    expect(check.unitEvidenceMismatches.join(' ')).toContain('no sha256 recorded');
+  });
+
+  it('rejects a hand-edited logic status', async () => {
+    const dir = await createLogicProject();
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'status-sha',
+    });
+
+    const raw = JSON.parse(await readFile(result.manifestPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>;
+    };
+    const logicEntry = raw.entries.find((item) => item.id === 'AC-2');
+    expect(logicEntry?.status).toBe('verified');
+    if (logicEntry) {
+      logicEntry.status = 'failed';
+    }
+    await writeFile(result.manifestPath, JSON.stringify(raw, null, 2), 'utf8');
+
+    const check = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'status-sha',
+    });
+    expect(check.ok).toBe(false);
+    expect(check.unitEvidenceMismatches.join(' ')).toContain('status mismatch');
+  });
+
+  it('does not verify a logic AC bound through a .only.each() test file reported as JUnit XML', async () => {
+    const dir = await createLogicProject();
+    await writeFile(
+      path.join(dir, '.copilot-deliver.json'),
+      JSON.stringify({
+        evidence: {
+          unit: {
+            runner: 'custom',
+            reportFormat: 'junit',
+            coverageFormat: 'istanbul-json-summary',
+            reportPath: 'reports/unit-results.xml',
+            coverageReportPath: 'reports/coverage-summary.json',
+            coverageThresholds: { lines: 80, branches: 75 },
+            defaultSourceFiles: [],
+          },
+        },
+      }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(dir, 'tests', 'calc.test.ts'),
+      [
+        "import { describe, expect, it } from 'vitest';",
+        "import { roundHalfUp } from '../src/calc.js';",
+        "describe('money', () => {",
+        "  it.only.each([1, 2])('rounds half up AC-2 %s', () => {",
+        '    expect(roundHalfUp(2.5)).toBe(2.5);',
+        '  });',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.xml',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'junit-only-sha',
+    });
+    const entry = result.manifest.entries.find((item) => item.id === 'AC-2');
+
+    expect(entry?.status).toBe('unverified');
+    expect(entry?.notes).toContain('.only()');
+  });
 });

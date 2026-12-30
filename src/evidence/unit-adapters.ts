@@ -177,6 +177,8 @@ function parseJestJson(raw: string, sourcePath: string): NormalizedTestCase[] {
 /* -------------------------------------------------------------------------- */
 
 const TEST_CASE_PATTERN = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase\s*>)/gi;
+const SUITE_TOKEN_PATTERN = /<testsuite\b([^>]*?)(?:\/>|>)|<\/testsuite\s*>/gi;
+const TEST_FILE_PATTERN = /[\\/]|\.(?:[cm]?[jt]sx?)$/i;
 const ATTRIBUTE_PATTERN = /([A-Za-z_:][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
 function decodeXmlEntities(value: string): string {
@@ -200,14 +202,40 @@ function parseAttributes(raw: string): Record<string, string> {
   return attributes;
 }
 
+function suiteFileOf(attributes: Record<string, string>): string | undefined {
+  const explicit = (attributes.file ?? attributes.filepath ?? '').trim();
+  if (explicit.length > 0) {
+    return explicit;
+  }
+  const name = (attributes.name ?? '').trim();
+  // Only a suite name that looks like a path identifies a file (jest-junit uses a human name).
+  return TEST_FILE_PATTERN.test(name) ? name : undefined;
+}
+
 function parseJunit(raw: string): NormalizedTestCase[] {
   const cases: NormalizedTestCase[] = [];
-  TEST_CASE_PATTERN.lastIndex = 0;
+  // Walk suite open/close tags and test cases in document order so every test case can be
+  // attributed to the file of its enclosing <testsuite> (Vitest and node put the path there).
+  const tokenPattern = new RegExp(
+    `${SUITE_TOKEN_PATTERN.source}|${TEST_CASE_PATTERN.source}`,
+    'gi',
+  );
+  const suiteFiles: Array<string | undefined> = [];
   let match: RegExpExecArray | null;
 
-  while ((match = TEST_CASE_PATTERN.exec(raw)) !== null) {
-    const attributes = parseAttributes(match[1] ?? '');
-    const body = match[2] ?? '';
+  while ((match = tokenPattern.exec(raw)) !== null) {
+    const token = match[0];
+    if (/^<\/testsuite/i.test(token)) {
+      suiteFiles.pop();
+      continue;
+    }
+    if (/^<testsuite/i.test(token)) {
+      suiteFiles.push(suiteFileOf(parseAttributes(match[1] ?? '')));
+      continue;
+    }
+
+    const attributes = parseAttributes(match[2] ?? '');
+    const body = match[3] ?? '';
     const name = (attributes.name ?? '').trim();
     const classname = (attributes.classname ?? '').trim();
     const fullName = classname.length > 0 ? `${classname} ${name}`.trim() : name;
@@ -220,6 +248,10 @@ function parseJunit(raw: string): NormalizedTestCase[] {
     }
 
     const testCase: NormalizedTestCase = { fullName, status };
+    const file = (attributes.file ?? suiteFiles[suiteFiles.length - 1] ?? '').trim();
+    if (file.length > 0) {
+      testCase.file = file;
+    }
     const time = attributes.time;
     if (time !== undefined) {
       const seconds = Number.parseFloat(time);
@@ -258,12 +290,21 @@ interface TapSubtest {
   indent: number;
   /** Index of the test case in the result list. */
   caseIndex: number;
+  /** True once a nested result line was seen inside this subtest block. */
+  hasChildren: boolean;
 }
 
 function parseTap(raw: string): NormalizedTestCase[] {
   const lines = raw.split(/\r?\n/);
   const cases: NormalizedTestCase[] = [];
   const stack: TapSubtest[] = [];
+  /** Indices of subtest entries that only group nested results (containers, not tests). */
+  const containerIndices = new Set<number>();
+  const closeEntry = (entry: TapSubtest): void => {
+    if (entry.hasChildren) {
+      containerIndices.add(entry.caseIndex);
+    }
+  };
 
   for (let index = 0; index < lines.length; index += 1) {
     const rawLine = lines[index] ?? '';
@@ -280,7 +321,7 @@ function parseTap(raw: string): NormalizedTestCase[] {
       const fullName = prefix.length > 0 ? `${prefix} ${name}` : name;
       const caseIndex = cases.length;
       cases.push({ fullName, status: 'skipped' });
-      stack.push({ name, indent, caseIndex });
+      stack.push({ name, indent, caseIndex, hasChildren: false });
       continue;
     }
 
@@ -311,7 +352,10 @@ function parseTap(raw: string): NormalizedTestCase[] {
 
     // Subtests whose block ended (their content was less indented) are closed.
     while (stack.length > 0 && (stack[stack.length - 1]?.indent ?? 0) > indent) {
-      stack.pop();
+      const closed = stack.pop();
+      if (closed !== undefined) {
+        closeEntry(closed);
+      }
     }
 
     let isSubtestSummary = false;
@@ -328,13 +372,20 @@ function parseTap(raw: string): NormalizedTestCase[] {
         }
         isSubtestSummary = true;
         stack.pop();
+        closeEntry(top);
         break;
       }
       stack.pop();
+      closeEntry(top);
     }
 
     if (isSubtestSummary) {
       continue;
+    }
+
+    const parent = stack[stack.length - 1];
+    if (parent !== undefined) {
+      parent.hasChildren = true;
     }
 
     const prefix = stack.map((entry) => entry.name).join(' ').trim();
@@ -342,7 +393,12 @@ function parseTap(raw: string): NormalizedTestCase[] {
     cases.push({ fullName, status: tapStatus(isOk, directive) });
   }
 
-  return cases;
+  // A subtest that only groups nested results is a container, not a test of its own: counting it
+  // would inflate the bound test numbers of an acceptance criterion.
+  for (const entry of stack) {
+    closeEntry(entry);
+  }
+  return cases.filter((_testCase, index) => !containerIndices.has(index));
 }
 
 /* -------------------------------------------------------------------------- */

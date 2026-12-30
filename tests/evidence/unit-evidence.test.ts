@@ -247,6 +247,24 @@ describe('evaluateLogicAc', () => {
     expect(evaluation?.notes.join(' ')).toContain('No coverage report is available');
   });
 
+  it('treats a metric with nothing to cover as fully covered', () => {
+    const noBranches: NormalizedCoverage = {
+      total: fileCoverage(10, 10, 0, 0),
+      byFile: { 'src/calc.ts': fileCoverage(10, 10, 0, 0) },
+    };
+
+    const [evaluation] = evaluateLogicAc({
+      acs: [ac()],
+      testCases: [testCase()],
+      coverage: noBranches,
+      coverageThresholds: THRESHOLDS,
+      defaultSourceFiles: [],
+    });
+
+    expect(evaluation?.status).toBe('verified');
+    expect(evaluation?.coverage?.branchesPct).toBe(100);
+  });
+
   it('fails when a declared source pattern matches no coverage file', () => {
     const [evaluation] = evaluateLogicAc({
       acs: [ac({ sourceFiles: ['src/calc.ts', 'src/typo.ts'] })],

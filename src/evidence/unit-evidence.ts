@@ -149,9 +149,11 @@ function aggregateCoverage(files: readonly NormalizedFileCoverage[]): {
     branchesTotal += file.branches.total;
   }
 
+  // A metric with nothing to cover (for example a file without branches) counts as fully covered;
+  // reporting 0% would fail the threshold for a scope that cannot be improved.
   return {
-    linesPct: linesTotal > 0 ? round2((100 * linesCovered) / linesTotal) : 0,
-    branchesPct: branchesTotal > 0 ? round2((100 * branchesCovered) / branchesTotal) : 0,
+    linesPct: linesTotal > 0 ? round2((100 * linesCovered) / linesTotal) : 100,
+    branchesPct: branchesTotal > 0 ? round2((100 * branchesCovered) / branchesTotal) : 100,
   };
 }
 

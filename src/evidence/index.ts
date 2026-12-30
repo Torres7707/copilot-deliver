@@ -705,7 +705,8 @@ async function resolveArtifactPath(
   return { ok: false, reason: `Missing artifact: ${rawPath}` };
 }
 
-const ONLY_CALL_PATTERN = /\b(?:it|test|describe|suite|context)\s*\.\s*only\s*\(/;
+// Matches `it.only(`, `test.only.each(`, `describe.only`, ... (any chained form).
+const ONLY_CALL_PATTERN = /\b(?:it|test|describe|suite|context)\s*\.\s*only\b/;
 
 function defaultUnitConfig(): UnitEvidenceConfig {
   return {
@@ -1659,7 +1660,13 @@ async function verifyUnitEvidence(
     } else {
       const bytes = await readFile(resolved);
       const actual = computeSha256(bytes);
-      if (coverageRef.sha256.length > 0 && actual !== coverageRef.sha256) {
+      if (coverageRef.sha256.length === 0) {
+        // A manifest that records a coverage report without its hash must never pass: the hash is
+        // what binds the archived file to the manifest.
+        mismatches.push(
+          `Archived coverage report ${coverageRef.path} has no sha256 recorded in the manifest`,
+        );
+      } else if (actual !== coverageRef.sha256) {
         mismatches.push(
           `Archived coverage report ${coverageRef.path} sha256 mismatch (expected ${coverageRef.sha256}, actual ${actual})`,
         );
@@ -1683,6 +1690,40 @@ async function verifyUnitEvidence(
           mismatches.push(`Unable to re-parse archived coverage report ${coverageRef.path}: ${message}`);
         }
       }
+    }
+  }
+
+  const onlyFiles = testCases ? await detectOnlyTestFiles(testCases, realRoot) : [];
+
+  // Re-derive the status of every logic entry from the recomputed evidence, so editing a status
+  // (for example UNVERIFIED -> VERIFIED) in a hand-written manifest fails the check.
+  for (const entry of manifest.entries) {
+    const isLogic = entry.evidenceMode === 'logic' || entry.unitEvidence !== undefined;
+    if (!isLogic) {
+      continue;
+    }
+    if (!entry.unitEvidence) {
+      mismatches.push(`${entry.id}: logic entry without a unitEvidence record`);
+    }
+    const [recomputed] = evaluateLogicAc({
+      acs: [
+        {
+          id: entry.id,
+          description: entry.description,
+          evidenceMode: 'logic',
+          sourceFiles: entry.coverage?.sourceFiles ?? [],
+        },
+      ],
+      testCases: testCases ?? [],
+      ...(coverage ? { coverage } : {}),
+      coverageThresholds: entry.coverage?.thresholds ?? DEFAULT_COVERAGE_THRESHOLDS,
+      defaultSourceFiles: [],
+      onlyFiles,
+    });
+    if (recomputed !== undefined && recomputed.status !== entry.status) {
+      mismatches.push(
+        `${entry.id}: status mismatch (manifest ${entry.status}, recomputed ${recomputed.status})`,
+      );
     }
   }
 

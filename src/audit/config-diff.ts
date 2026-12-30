@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import { DEFAULT_COVERAGE_THRESHOLDS } from '../core/config.js';
 import type { AuditFinding } from './index.js';
 import { normalizeRepoPath } from './protected-paths.js';
 
@@ -973,9 +974,6 @@ export function diffDeliverConfig(
     return [];
   }
   const beforeUnit = readRecordField(readRecordField(before, 'evidence'), 'unit');
-  if (beforeUnit === null) {
-    return [];
-  }
 
   const after = afterContent === null ? null : parseJsonc(afterContent);
   if (afterContent !== null && after === null) {
@@ -987,6 +985,9 @@ export function diffDeliverConfig(
   const afterUnit = after === null ? null : readRecordField(readRecordField(after, 'evidence'), 'unit');
 
   if (afterUnit === null) {
+    if (beforeUnit === null) {
+      return findings;
+    }
     findings.push({
       rule: 'evidence-coverage-threshold-lowered',
       severity: 'error',
@@ -1000,33 +1001,37 @@ export function diffDeliverConfig(
   const beforeThresholds = readRecordField(beforeUnit, 'coverageThresholds');
   const afterThresholds = readRecordField(afterUnit, 'coverageThresholds');
 
+  // A key that is absent in a configuration is not "unconfigured": the schema default applies.
+  // Comparing against the default keeps a lowered or silently dropped threshold detectable even
+  // when the base configuration never spelled it out.
   for (const key of ['lines', 'branches'] as const) {
-    const prev = readNumericField(beforeThresholds, key);
-    if (prev === undefined) {
-      continue;
-    }
-    const next = readNumericField(afterThresholds, key);
-    if (next === undefined) {
+    const explicitPrev = readNumericField(beforeThresholds, key);
+    const prev = explicitPrev ?? DEFAULT_COVERAGE_THRESHOLDS[key];
+    const explicitNext = readNumericField(afterThresholds, key);
+    const next = explicitNext ?? DEFAULT_COVERAGE_THRESHOLDS[key];
+    if (next < prev) {
       findings.push({
         rule: 'evidence-coverage-threshold-lowered',
         severity: 'error',
-        message: `"evidence.unit.coverageThresholds.${key}" (${prev}) was removed from "${filePath}".`,
+        message: `"evidence.unit.coverageThresholds.${key}" in "${filePath}" was lowered from ${prev} to ${next}${
+          explicitNext === undefined ? ' (the key was removed and the default now applies)' : ''
+        }.`,
         path: filePath,
-        details: { metric: key, before: prev, after: null },
-      });
-    } else if (next < prev) {
-      findings.push({
-        rule: 'evidence-coverage-threshold-lowered',
-        severity: 'error',
-        message: `"evidence.unit.coverageThresholds.${key}" in "${filePath}" was lowered from ${prev} to ${next}.`,
-        path: filePath,
-        details: { metric: key, before: prev, after: next },
+        details: {
+          metric: key,
+          before: prev,
+          after: explicitNext ?? null,
+          effectiveAfter: next,
+          baseline: explicitPrev === undefined ? 'schema-default' : 'explicit',
+        },
       });
     }
   }
 
   const beforeFormat =
-    typeof beforeUnit.coverageFormat === 'string' ? beforeUnit.coverageFormat : undefined;
+    beforeUnit !== null && typeof beforeUnit.coverageFormat === 'string'
+      ? beforeUnit.coverageFormat
+      : undefined;
   const afterFormat =
     typeof afterUnit.coverageFormat === 'string' ? afterUnit.coverageFormat : undefined;
   if (afterFormat === 'none' && beforeFormat !== 'none') {

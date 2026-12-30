@@ -128,6 +128,8 @@ AC-1：Loads existing profile fields from API
 - **AC-6** [逻辑]: The sum matches the ledger total.
 - **AC-7** [LOGIC]: Case-insensitive tags are supported.
 - **AC-8** [Evidence: Logic]: The prefix is case-insensitive too.
+- **AC-9** [证据: 逻辑]: The Chinese prefix is supported too.
+- **AC-10** [证据：界面]: The Chinese prefix with a full-width colon is supported.
 `;
 
     const parsed = parseSpecMarkdown(markdown);
@@ -141,6 +143,8 @@ AC-1：Loads existing profile fields from API
     expect(byId.get('AC-6')?.evidenceMode).toBe('logic');
     expect(byId.get('AC-7')?.evidenceMode).toBe('logic');
     expect(byId.get('AC-8')?.evidenceMode).toBe('logic');
+    expect(byId.get('AC-9')?.evidenceMode).toBe('logic');
+    expect(byId.get('AC-10')?.evidenceMode).toBe('ui');
   });
 
   it('strips mode tags from the AC description', () => {

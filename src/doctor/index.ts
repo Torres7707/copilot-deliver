@@ -1,6 +1,11 @@
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DEFAULT_CONFIG_FILENAME, loadConfig } from '../core/config.js';
+import {
+  DEFAULT_CONFIG_FILENAME,
+  loadConfig,
+  parseConfigJson,
+  type UnitEvidenceConfig,
+} from '../core/config.js';
 import { type CommandRunner, NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient, type GitClient } from '../core/git.js';
 import { GhCliGitHubClient, type GitHubClient } from '../core/github-client.js';
@@ -811,66 +816,45 @@ async function checkUnitEvidence(cwd: string): Promise<DoctorCheckItem> {
     };
   }
 
-  let parsed: unknown;
+  const remediation =
+    'Set evidence.unit.reportCommand, evidence.unit.reportFormat, evidence.unit.coverageFormat, and evidence.unit.coverageThresholds in .copilot-deliver.json (any runner works as long as reportFormat is machine-parseable; runner: "custom" with reportFormat: "junit" is a valid combination).';
+
+  // Parse through the schema so the documented defaults apply: a configuration without an explicit
+  // evidence.unit block still resolves to the default block, and that block is what the evidence
+  // command will use.
+  let unit: UnitEvidenceConfig;
+  let hasUnitBlock = false;
   try {
-    parsed = JSON.parse(raw);
+    const config = parseConfigJson(raw, configPath);
+    unit = config.evidence.unit;
+    const parsedJson = JSON.parse(raw) as { evidence?: { unit?: unknown } };
+    hasUnitBlock = isPlainRecord(parsedJson.evidence?.unit);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
       id: 'unit-evidence',
       name: 'Unit-test evidence (evidence.unit)',
       status: 'warn',
-      summary: `Unable to evaluate unit evidence: ${DEFAULT_CONFIG_FILENAME} is not valid JSON (${message})`,
-      remediation: `Fix ${DEFAULT_CONFIG_FILENAME}, then configure evidence.unit.reportCommand, evidence.unit.reportFormat, evidence.unit.coverageFormat, and evidence.unit.coverageThresholds.`,
+      summary: `Unable to evaluate unit evidence: ${message}`,
+      remediation,
       details: { path: DEFAULT_CONFIG_FILENAME, error: message },
     };
   }
 
-  const remediation =
-    'Set evidence.unit.reportCommand, evidence.unit.reportFormat, evidence.unit.coverageFormat, and evidence.unit.coverageThresholds in .copilot-deliver.json (runner: "custom" with reportFormat: "junit" is supported).';
-  const evidence = isPlainRecord(parsed) ? parsed.evidence : undefined;
-  const unit = isPlainRecord(evidence) ? evidence.unit : undefined;
-
-  if (!isPlainRecord(unit)) {
-    return {
-      id: 'unit-evidence',
-      name: 'Unit-test evidence (evidence.unit)',
-      status: 'warn',
-      summary: 'No evidence.unit block configured; logic acceptance criteria cannot be verified',
-      remediation,
-      details: { path: DEFAULT_CONFIG_FILENAME, hasUnitBlock: false },
-    };
-  }
-
-  const runner = typeof unit.runner === 'string' ? unit.runner : 'custom';
-  const reportFormat = typeof unit.reportFormat === 'string' ? unit.reportFormat : 'jest-json';
+  const runner = unit.runner;
+  const reportFormat = unit.reportFormat;
   const reportCommand =
-    typeof unit.reportCommand === 'string' && unit.reportCommand.trim().length > 0
+    unit.reportCommand !== undefined && unit.reportCommand.trim().length > 0
       ? unit.reportCommand
       : undefined;
-  const coverageFormat =
-    typeof unit.coverageFormat === 'string' ? unit.coverageFormat : 'istanbul-json-summary';
-  const thresholds = isPlainRecord(unit.coverageThresholds) ? unit.coverageThresholds : undefined;
-  const hasThresholds =
-    thresholds !== undefined &&
-    typeof thresholds.lines === 'number' &&
-    typeof thresholds.branches === 'number';
-
-  const formatParseable = PARSEABLE_UNIT_REPORT_FORMATS.has(reportFormat);
-  const combinationSupported =
-    (SUPPORTED_UNIT_RUNNERS.has(runner) && formatParseable) ||
-    (runner === 'custom' && reportFormat === 'junit');
+  const coverageFormat = unit.coverageFormat;
 
   const problems: string[] = [];
-  if (!combinationSupported) {
-    problems.push(
-      runner === 'custom'
-        ? `runner "custom" needs reportFormat "junit" (found "${reportFormat}")`
-        : `runner "${runner}" with reportFormat "${reportFormat}" is not supported`,
-    );
+  if (!PARSEABLE_UNIT_REPORT_FORMATS.has(reportFormat)) {
+    problems.push(`reportFormat "${reportFormat}" is not machine-parseable`);
   }
-  if (reportFormat === 'custom') {
-    problems.push('reportFormat "custom" is not machine-parseable');
+  if (!SUPPORTED_UNIT_RUNNERS.has(runner) && runner !== 'custom') {
+    problems.push(`runner "${runner}" is not a known unit-test runner`);
   }
   if (reportCommand === undefined) {
     problems.push('reportCommand is missing');
@@ -878,18 +862,15 @@ async function checkUnitEvidence(cwd: string): Promise<DoctorCheckItem> {
   if (coverageFormat === 'none') {
     problems.push('coverageFormat is "none" (no coverage evidence)');
   }
-  if (!hasThresholds) {
-    problems.push('coverageThresholds are missing');
-  }
 
   const details: Record<string, unknown> = {
     path: DEFAULT_CONFIG_FILENAME,
-    hasUnitBlock: true,
+    hasUnitBlock,
     runner,
     reportFormat,
     reportCommand: reportCommand ?? null,
     coverageFormat,
-    hasCoverageThresholds: hasThresholds,
+    coverageThresholds: unit.coverageThresholds,
   };
 
   if (problems.length === 0) {

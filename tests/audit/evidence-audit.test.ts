@@ -272,6 +272,68 @@ describe('evidence-coverage-threshold-lowered', () => {
   });
 });
 
+describe('evidence-coverage-threshold-lowered (schema default baseline)', () => {
+  function configWithoutThresholds(): string {
+    return JSON.stringify(
+      {
+        version: 1,
+        mode: 'enforce',
+        evidence: {
+          unit: {
+            runner: 'vitest',
+            reportFormat: 'jest-json',
+            reportCommand: 'vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json',
+            coverageFormat: 'istanbul-json-summary',
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
+
+  it('flags thresholds introduced below the schema default', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, configWithoutThresholds());
+    await git.addAllAndCommit(repo, 'base config without explicit thresholds');
+
+    await runGit(repo, ['checkout', '-b', 'feat/introduce-low-thresholds']);
+    const head = JSON.parse(configWithoutThresholds()) as {
+      evidence: { unit: Record<string, unknown> };
+    };
+    head.evidence.unit.coverageThresholds = { lines: 50, branches: 40 };
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, JSON.stringify(head, null, 2));
+    await git.addAllAndCommit(repo, 'introduce thresholds below the default');
+
+    const report = await runAudit({ cwd: repo });
+    const lowered = report.findings.filter(
+      (f) => f.rule === 'evidence-coverage-threshold-lowered',
+    );
+    expect(lowered).toHaveLength(2);
+    expect(lowered.every((f) => f.details?.baseline === 'schema-default')).toBe(true);
+    expect(report.ok).toBe(false);
+  });
+
+  it('does not flag thresholds introduced at or above the schema default', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, configWithoutThresholds());
+    await git.addAllAndCommit(repo, 'base config without explicit thresholds');
+
+    await runGit(repo, ['checkout', '-b', 'feat/introduce-strict-thresholds']);
+    const head = JSON.parse(configWithoutThresholds()) as {
+      evidence: { unit: Record<string, unknown> };
+    };
+    head.evidence.unit.coverageThresholds = { lines: 90, branches: 85 };
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, JSON.stringify(head, null, 2));
+    await git.addAllAndCommit(repo, 'introduce stricter thresholds');
+
+    const report = await runAudit({ cwd: repo });
+    expect(
+      report.findings.filter((f) => f.rule === 'evidence-coverage-threshold-lowered'),
+    ).toEqual([]);
+  });
+});
+
 describe('coverage-disabled', () => {
   it('flags coverage.enabled = false in vitest.config.ts', async () => {
     const repo = await createRepo();

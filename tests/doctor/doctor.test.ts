@@ -635,6 +635,28 @@ describe('unit-evidence doctor check', () => {
     expect(customJunit.ok).toBe(true);
   });
 
+  it('passes a custom runner that emits a machine-parseable report and honours schema defaults', async () => {
+    const customJson = await runForUnitConfig({
+      runner: 'custom',
+      reportFormat: 'jest-json',
+      reportCommand: 'my-runner --json .copilot-deliver/unit-results.json',
+      coverageFormat: 'istanbul-json-summary',
+    });
+    const customJsonCheck = findCheck(customJson, 'unit-evidence');
+    expect(customJsonCheck.status).toBe('pass');
+    expect(customJsonCheck.details).toMatchObject({
+      coverageThresholds: { lines: 80, branches: 75 },
+    });
+
+    // A config without an evidence.unit block resolves to the schema defaults, so the check warns
+    // about the missing reportCommand instead of claiming there is no configuration at all.
+    const defaults = await runForUnitConfig(undefined);
+    const defaultsCheck = findCheck(defaults, 'unit-evidence');
+    expect(defaultsCheck.status).toBe('warn');
+    expect(defaultsCheck.summary).toContain('reportCommand');
+    expect(defaultsCheck.details).toMatchObject({ hasUnitBlock: false, runner: 'custom' });
+  });
+
   it('warns when reportCommand is missing or coverageFormat is none, naming the config keys', async () => {
     const noCommand = await runForUnitConfig({
       runner: 'jest',

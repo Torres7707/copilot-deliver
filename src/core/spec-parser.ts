@@ -33,7 +33,7 @@ const INLINE_OUT_OF_SCOPE_PATTERN =
 const LIST_ITEM_PATTERN = /^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$/;
 
 /** [ui], [logic], [evidence: ui], [evidence: logic], [界面], [逻辑] (case-insensitive). */
-const MODE_TAG_PATTERN = /\[\s*(?:evidence\s*[:：]\s*)?(ui|logic|界面|逻辑)\s*\]/gi;
+const MODE_TAG_PATTERN = /\[\s*(?:(?:evidence|证据)\s*[:：]\s*)?(ui|logic|界面|逻辑)\s*\]/gi;
 /** Any [evidence: ...] / [证据: ...] tag with an unrecognized value still normalizes to 'ui'. */
 const GENERIC_EVIDENCE_TAG_PATTERN = /\[\s*(?:evidence|证据)\s*[:：]\s*([^\]]*)\]/gi;
 /** [sources: ...], [source: ...], [sourceFiles: ...], [源文件: ...] */

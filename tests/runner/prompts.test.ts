@@ -84,8 +84,8 @@ describe('buildStage1Prompt', () => {
   const prompt = buildStage1Prompt({ spec: makeSpec(), specPath: SPEC_PATH, runId: 'run-1' });
 
   it('lists every acceptance criterion together with its evidence mode', () => {
-    expect(prompt).toContain('- AC-1 (ui): The dashboard renders the summary table.');
-    expect(prompt).toContain('- AC-2 (logic): Currency amounts are rounded half-up.');
+    expect(prompt).toContain('- AC-1 [evidence mode: ui]: The dashboard renders the summary table.');
+    expect(prompt).toContain('- AC-2 [evidence mode: logic]: Currency amounts are rounded half-up.');
   });
 
   it('states what a ui acceptance criterion requires', () => {
@@ -120,8 +120,8 @@ describe('buildStage2Prompt', () => {
   const prompt = buildStage2Prompt({ spec: makeSpec(), specPath: SPEC_PATH, round: 0, runId: 'run-1' });
 
   it('lists every acceptance criterion together with its evidence mode', () => {
-    expect(prompt).toContain('- AC-1 (ui): The dashboard renders the summary table.');
-    expect(prompt).toContain('- AC-2 (logic): Currency amounts are rounded half-up.');
+    expect(prompt).toContain('- AC-1 [evidence mode: ui]: The dashboard renders the summary table.');
+    expect(prompt).toContain('- AC-2 [evidence mode: logic]: Currency amounts are rounded half-up.');
   });
 
   it('states what a ui acceptance criterion requires', () => {
