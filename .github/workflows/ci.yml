@@ -36,7 +36,9 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        # `--package-import-method=copy` avoids the pnpm virtual-store slot race that fails a
+        # fresh install on the GitHub hosted runner with ERR_PNPM_PACKAGE_MANAGER_CREATE_SLOT_DIR.
+        run: pnpm install --frozen-lockfile --package-import-method=copy
 
       - name: Typecheck
         run: pnpm typecheck
