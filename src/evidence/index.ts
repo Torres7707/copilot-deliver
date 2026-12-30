@@ -127,6 +127,8 @@ export const EvidenceManifestSchema = z.object({
     unverified: z.number().int().min(0),
   }),
   unitEvidence: EvidenceManifestUnitEvidenceSchema.optional(),
+  /** SHA-256 of the specification file the manifest was generated from (optional, additive). */
+  specSha256: z.string().regex(SHA256_PATTERN).optional(),
 });
 
 export interface EvidenceOptions {
@@ -185,6 +187,7 @@ export interface EvidenceManifest {
   version: 1;
   specPath: string;
   specSlug: string;
+  specSha256?: string;
   commitSha: string;
   generatedAt: string;
   entries: EvidenceAcEntry[];
@@ -1429,6 +1432,7 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRes
     version: 1,
     specPath: formatRelativeOrAbsolute(cwd, absSpecPath),
     specSlug: parsedSpec.slug,
+    specSha256: computeSha256(Buffer.from(specRaw, 'utf8')),
     commitSha,
     generatedAt: new Date().toISOString(),
     entries,
@@ -1599,19 +1603,30 @@ async function readSpecForCheck(
   manifest: EvidenceManifest,
   manifestDir: string,
   realRoot: string,
-): Promise<{ spec?: ParsedSpec; error?: string }> {
-  const candidates = [path.resolve(realRoot, manifest.specPath), path.resolve(manifestDir, manifest.specPath)];
+  specPathOverride?: string,
+): Promise<{ spec?: ParsedSpec; sha256?: string; resolvedPath?: string; error?: string }> {
+  const candidates = [
+    ...(specPathOverride !== undefined && specPathOverride.length > 0
+      ? [path.resolve(realRoot, specPathOverride)]
+      : []),
+    path.resolve(realRoot, manifest.specPath),
+    path.resolve(manifestDir, manifest.specPath),
+  ];
   for (const candidate of candidates) {
     if (await isRegularFile(candidate)) {
       try {
-        const raw = await readFile(candidate, 'utf8');
-        return { spec: parseSpecMarkdown(raw, candidate) };
+        const bytes = await readFile(candidate);
+        return {
+          spec: parseSpecMarkdown(bytes.toString('utf8'), candidate),
+          sha256: computeSha256(bytes),
+          resolvedPath: candidate,
+        };
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
       }
     }
   }
-  return { error: `spec "${manifest.specPath}" is not readable from the repository root` };
+  return { error: `spec "${specPathOverride ?? manifest.specPath}" is not readable from the repository root` };
 }
 
 /**
@@ -1627,6 +1642,7 @@ async function verifyUnitEvidence(
   manifest: EvidenceManifest,
   manifestDir: string,
   realRoot: string,
+  specPathOverride?: string,
 ): Promise<string[]> {
   const mismatches: string[] = [];
   const reportRef = resolveUnitReportRef(manifest);
@@ -1634,10 +1650,7 @@ async function verifyUnitEvidence(
   const logicEntries = manifest.entries.filter(
     (entry) => entry.evidenceMode === 'logic' || entry.unitEvidence !== undefined,
   );
-
-  if (!reportRef && !coverageRef && logicEntries.length === 0) {
-    return mismatches;
-  }
+  const hasUnitEvidence = reportRef !== undefined || coverageRef !== undefined || logicEntries.length > 0;
 
   let testCases: NormalizedTestCase[] | undefined;
   if (reportRef) {
@@ -1738,11 +1751,24 @@ async function verifyUnitEvidence(
 
   // The specification and the configuration decide the evidence contract; the manifest only records
   // what the generator produced.
-  const specResult = await readSpecForCheck(manifest, manifestDir, realRoot);
+  const specResult = await readSpecForCheck(manifest, manifestDir, realRoot, specPathOverride);
   const configResult = await loadCheckConfig(realRoot);
   if (specResult.error !== undefined) {
+    if (!hasUnitEvidence) {
+      // A legacy ui-only manifest is checked exactly as before: without unit evidence there is
+      // nothing to re-derive, and an unreadable spec must not turn a v0.1.1 manifest into a failure.
+      return mismatches;
+    }
     mismatches.push(
       `Cannot re-read the specification (${specResult.error}); acceptance criteria cannot be re-derived`,
+    );
+  } else if (
+    manifest.specSha256 !== undefined &&
+    specResult.sha256 !== undefined &&
+    manifest.specSha256 !== specResult.sha256
+  ) {
+    mismatches.push(
+      `Specification sha256 mismatch (manifest ${manifest.specSha256}, file ${specResult.sha256})`,
     );
   }
   if (configResult.error !== undefined) {
@@ -1781,8 +1807,18 @@ async function verifyUnitEvidence(
         `${entry.id}: evidence mode mismatch (manifest ${recordedMode}, spec ${criterion.evidenceMode})`,
       );
     }
+    if (
+      criterion !== undefined &&
+      criterion.description.length > 0 &&
+      entry.description !== criterion.description
+    ) {
+      mismatches.push(`${entry.id}: recorded description does not match the specification`);
+    }
 
-    const isLogic = recordedMode === 'logic' || entry.unitEvidence !== undefined;
+    // The specification decides the mode: a manifest that claims "ui" for a criterion the spec
+    // declares as logic must still be held to the logic contract.
+    const effectiveMode = criterion?.evidenceMode ?? recordedMode;
+    const isLogic = effectiveMode === 'logic' || entry.unitEvidence !== undefined;
     if (!isLogic) {
       if (entry.status === 'verified' && entry.tests.length === 0) {
         mismatches.push(`${entry.id}: verified ui entry without any recorded test`);
@@ -1867,6 +1903,7 @@ export async function verifyEvidenceIntegrity(
   manifestPath: string,
   expectedCommitSha: string,
   baseDir?: string,
+  specPathOverride?: string,
 ): Promise<EvidenceIntegrityResult> {
   const absManifestPath = path.resolve(manifestPath);
   const raw = await readJsonFile(absManifestPath, 'evidence manifest');
@@ -1917,7 +1954,12 @@ export async function verifyEvidenceIntegrity(
     }
   }
 
-  const unitEvidenceMismatches = await verifyUnitEvidence(manifest, manifestDir, realRoot);
+  const unitEvidenceMismatches = await verifyUnitEvidence(
+    manifest,
+    manifestDir,
+    realRoot,
+    specPathOverride,
+  );
 
   return {
     ok:
@@ -1964,6 +2006,8 @@ export async function checkEvidenceManifest(options: {
   manifestPath: string;
   cwd?: string;
   expectedCommitSha?: string;
+  /** Explicit specification to verify against (never taken from the manifest). */
+  specPath?: string;
   git?: GitClient;
 }): Promise<EvidenceIntegrityResult> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
@@ -1971,7 +2015,7 @@ export async function checkEvidenceManifest(options: {
   const explicit = options.expectedCommitSha?.trim();
 
   if (explicit && explicit.length > 0) {
-    return verifyEvidenceIntegrity(manifestPath, explicit);
+    return verifyEvidenceIntegrity(manifestPath, explicit, undefined, options.specPath);
   }
 
   const git = options.git ?? new ExecGitClient();
@@ -1981,5 +2025,5 @@ export async function checkEvidenceManifest(options: {
     );
   }
   const headSha = await git.getHeadSha(cwd);
-  return verifyEvidenceIntegrity(manifestPath, headSha);
+  return verifyEvidenceIntegrity(manifestPath, headSha, undefined, options.specPath);
 }

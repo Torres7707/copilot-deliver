@@ -1288,4 +1288,74 @@ describe('logic acceptance criteria evidence', () => {
       'acceptance criterion from the specification is missing',
     );
   });
+
+  it('rejects a manifest that deletes every unit evidence record while the spec declares a logic AC', async () => {
+    const dir = await createLogicProject();
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'stripped-sha',
+    });
+
+    const raw = JSON.parse(await readFile(result.manifestPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>;
+      unitEvidence?: Record<string, unknown>;
+    };
+    delete raw.unitEvidence;
+    for (const entry of raw.entries) {
+      if (entry.id === 'AC-2') {
+        entry.evidenceMode = 'ui';
+        delete entry.unitEvidence;
+        delete entry.coverage;
+        entry.tests = ['fake'];
+        entry.screenshots = [];
+        entry.status = 'verified';
+      }
+    }
+    await writeFile(result.manifestPath, JSON.stringify(raw, null, 2), 'utf8');
+
+    const check = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'stripped-sha',
+    });
+    expect(check.ok).toBe(false);
+    const joined = check.unitEvidenceMismatches.join(' ');
+    expect(joined).toContain('evidence mode mismatch');
+    expect(joined).toContain('logic entry without a unitEvidence record');
+  });
+
+  it('rejects a manifest whose recorded specification hash no longer matches, and honors an explicit spec', async () => {
+    const dir = await createLogicProject();
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'spec-sha',
+    });
+
+    const specPath = path.join(dir, 'spec.md');
+    const original = await readFile(specPath, 'utf8');
+    await writeFile(specPath, `${original}\n<!-- edited after the manifest was generated -->\n`, 'utf8');
+
+    const edited = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'spec-sha',
+    });
+    expect(edited.ok).toBe(false);
+    expect(edited.unitEvidenceMismatches.join(' ')).toContain('Specification sha256 mismatch');
+
+    await writeFile(specPath, original, 'utf8');
+    const restored = await checkEvidenceManifest({
+      manifestPath: result.manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'spec-sha',
+      specPath: 'spec.md',
+    });
+    expect(restored.ok).toBe(true);
+  });
 });

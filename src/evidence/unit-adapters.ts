@@ -178,7 +178,9 @@ function parseJestJson(raw: string, sourcePath: string): NormalizedTestCase[] {
 
 const TEST_CASE_PATTERN = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase\s*>)/gi;
 const SUITE_TOKEN_PATTERN = /<testsuite\b([^>]*?)(?:\/>|>)|<\/testsuite\s*>/gi;
-const TEST_FILE_PATTERN = /[\\/]|\.(?:[cm]?[jt]sx?)$/i;
+// A report path is only inferred from a name that ends in a source extension: a suite title that
+// merely contains a slash (for example "checkout/cart") must not be mistaken for a file.
+const TEST_FILE_PATTERN = /\.(?:[cm]?[jt]sx?)$/i;
 const ATTRIBUTE_PATTERN = /([A-Za-z_:][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
 function decodeXmlEntities(value: string): string {

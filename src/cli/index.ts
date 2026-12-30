@@ -349,6 +349,7 @@ export function createProgram(): Command {
             manifestPath,
             cwd: opts.cwd,
             expectedCommitSha: opts.commitSha,
+            ...(opts.spec !== undefined ? { specPath: opts.spec } : {}),
           });
           if (opts.json) {
             writeJson(integrity);
