@@ -3,6 +3,7 @@ import {
   DEFAULT_EVIDENCE_CONFIG,
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUNNER_CONFIG,
+  DEFAULT_VSCODE_RUNNER_CONFIG,
   type PackageManager,
   serializeConfig,
 } from '../core/config.js';
@@ -10,6 +11,9 @@ import type { DetectedProject } from './detect.js';
 
 export const COPILOT_INSTRUCTIONS_PATH = '.github/copilot-instructions.md';
 export const VERIFY_SCRIPT_PATH = 'scripts/verify.sh';
+export const VSCODE_HOOKS_CONFIG_PATH = '.github/hooks/hooks.json';
+export const VSCODE_SETTINGS_PATH = '.vscode/settings.json';
+export const VSCODE_RECOMMENDED_SETTINGS_PATH = '.vscode/settings.copilot-deliver.recommended.json';
 
 export const COPILOT_INSTRUCTIONS_START = '<!-- copilot-deliver:start -->';
 export const COPILOT_INSTRUCTIONS_END = '<!-- copilot-deliver:end -->';
@@ -57,7 +61,11 @@ function buildConfigContent(detection: DetectedProject): string {
     protectedPaths: [...DEFAULT_PROTECTED_PATHS],
     commands: { ...detection.commands },
     contract: { ...detection.contract },
-    runner: { ...DEFAULT_RUNNER_CONFIG },
+    runner: {
+      ...DEFAULT_RUNNER_CONFIG,
+      driver: 'vscode-agent',
+      vscode: { ...DEFAULT_VSCODE_RUNNER_CONFIG },
+    },
     evidence: {
       outputDir: DEFAULT_EVIDENCE_CONFIG.outputDir,
       viewports: [...DEFAULT_EVIDENCE_CONFIG.viewports],
@@ -104,24 +112,27 @@ function buildCopilotInstructionsFencedBlock(detection: DetectedProject): string
     '## Commands',
     ...commandLines,
     '',
+    '## Delivery Modes',
+    '- **VS Code Agent UI (`/deliver`)**: Invoke `.github/prompts/deliver.prompt.md` (`deliver.agent.md`) and hand off to `deliver-verifier`.',
+    '- **Local Auto-Runner (`vscode-agent`)**: `copilot-deliver run <spec-or-issue>` dispatches `code chat` with `.github/hooks/hooks.json` and `checkpoint` receipts.',
+    '',
     '## Architecture & Workspace',
     `- Package manager: \`${detection.packageManager}\` (${detection.monorepo ? 'monorepo workspace' : 'single package'})`,
     `- Contract mode: \`${detection.contract.type}\``,
     '- Keep changes strictly scoped to the assigned spec and acceptance criteria.',
-    '- Do not modify frozen specs, schemas, generated API files, or CI gates unless approved.',
     '',
     '## Non-Negotiable Redlines',
     '- Never weaken tests, lint rules, TypeScript strictness, or retry settings to pass checks.',
     '- Never introduce `.skip`, `.only`, `.todo`, or empty assertions in acceptance tests.',
     '- Never read, log, commit, or paste `.env*` secrets or credentials.',
-    '- Never add self-approved waivers inside a pull request branch.',
-    '- Stop after 3 failed repair rounds and write `BLOCKED.md` with facts and options.',
+    '- Never edit `.github/hooks/`, `.github/workflows/`, `schemas/`, `scripts/verify.sh`, `.copilot-deliver.json`, or `docs/specs/`.',
+    '- Record stage completion via `copilot-deliver checkpoint`; stop on exit `3` (`BLOCKED.md`).',
     '',
     '## Copilot Assets',
-    '- Spec & seam review: `.github/skills/deliver-spec-seams/SKILL.md`',
-    '- Guarded implementation: `.github/skills/deliver-implement-guard/SKILL.md`',
-    '- Read-only PR verification: `.github/skills/deliver-pr-verifier/SKILL.md`',
-    '- Verifier agent profile: `.github/agents/deliver-verifier.agent.md`',
+    '- Orchestrator: `.github/agents/deliver.agent.md` + `.github/prompts/deliver.prompt.md`',
+    '- Verifier: `.github/agents/deliver-verifier.agent.md` (read-only, distinct model)',
+    '- Hooks: `.github/hooks/hooks.json` (`preToolUse` guard + silent `stop` signal)',
+    '- Skills: `.github/skills/deliver-{spec-seams,implement-guard,pr-verifier}/SKILL.md`',
     COPILOT_INSTRUCTIONS_END,
   ];
 
@@ -136,11 +147,11 @@ function buildProtectedInstructions(): string {
     '',
     '# Protected Paths Guardrail',
     '',
-    'Files matching this rule define frozen contracts, acceptance specifications, verification gates, and repository governance.',
+    'Files matching this rule define frozen contracts, acceptance specifications, verification gates, hook guards, and repository governance.',
     '',
     '## Rules',
     '1. Treat frozen specs (`docs/specs/**`) and contracts (`schemas/**`) as read-only during implementation.',
-    '2. Do not edit `.copilot-deliver.json`, `scripts/verify.sh`, or `.github/**` to bypass, weaken, or silence checks.',
+    '2. Do not edit `.copilot-deliver.json`, `scripts/verify.sh`, or `.github/**` (including `.github/hooks/`) to bypass, weaken, or silence checks.',
     '3. Never add or extend waivers in `.copilot-deliver.json` on the same branch being verified; waivers are only honored from the trusted base branch.',
     '4. If a task cannot be completed without modifying a protected file, stop and escalate with a written rationale and proposed diff.',
     '',
@@ -163,7 +174,7 @@ function buildSpecSeamsSkill(): string {
     '2. **Architectural seam mapping**: Identify the minimal public interfaces, data boundaries, and state transitions affected. Confirm no unapproved contract edits are required.',
     '3. **Multi-round decision tree**: When behavior is underspecified, group questions into crisp, mutually exclusive choices and mark one option as `recommended: true`. Prefer a single focused round over open-ended prose.',
     '4. **Blindspot pass**: Check authorization (`401`/`403`), validation errors, empty collections, slow/failed network responses, concurrency/double-submit, keyboard accessibility, and rollback safety.',
-    '5. **Emit Stage 0 verdict**: Return strict JSON matching this contract:',
+    '5. **Record Stage 0 checkpoint**: Run `copilot-deliver checkpoint --run <runId> --stage 0 --status clear --summary "<summary>"` (or `--status needs_clarification --questions-json "<json>"`, or `--status contract_conflict --reason "<reason>"`), and include the JSON verdict in your response:',
     '',
     '```json',
     '{',
@@ -215,9 +226,14 @@ function buildImplementGuardSkill(): string {
     'Use this skill after Stage 0 reports `clear` and the contract is frozen.',
     '',
     '## Outer & Inner Loop',
-    '1. **Outer acceptance tests (`AC-1..N`)**: Write failing acceptance tests covering every `AC-N` requirement before changing production code. Confirm each test fails for the right behavioral reason.',
+    '1. **Outer acceptance tests (`AC-1..N`)**: Write failing acceptance tests covering every `AC-N` requirement before changing production code. Confirm each test fails for the right behavioral reason, then record:',
+    '   `copilot-deliver checkpoint --run <runId> --stage 1 --status done --summary "<tests added>"`',
     '2. **Inner vertical-slice TDD**: Implement one slice at a time (one failing test, minimal production code to pass, keep changes narrow). Do not batch speculative abstractions.',
-    '3. **Verification gate**: Run the configured checks (`typecheck`, `lint`, `test`, `build`, `e2e`) and `./scripts/verify.sh` after completing the slices.',
+    '3. **Verification gate**: Run `copilot-deliver verify`, `copilot-deliver audit`, and `./scripts/verify.sh` after completing the slices.',
+    '4. **Checkpoint completion or failure**:',
+    '   - On green checks: `copilot-deliver checkpoint --run <runId> --stage 2 --status done --summary "<summary>"`',
+    '   - On failure: `copilot-deliver checkpoint --run <runId> --stage 2 --status failed --error "<output>" --spec <specPath>`',
+    '   - On frozen contract conflict: `copilot-deliver checkpoint --run <runId> --stage 2 --status contract_conflict --reason "<reason>" --spec <specPath>`',
     '',
     '## Forbidden Mutations',
     '- Never modify frozen specs (`docs/specs/**`), API schemas (`schemas/**`), or generated contract artifacts by hand.',
@@ -226,12 +242,9 @@ function buildImplementGuardSkill(): string {
     '- Never read, log, or commit `.env*` files or secrets.',
     '',
     '## 3-Round Circuit Breaker',
-    '- You have at most **3 repair rounds** to resolve verification failures.',
-    '- After each failed round, summarize the exact failing command, error evidence, and attempted fix.',
-    '- If round 3 still fails or you hit a frozen-contract conflict, **stop immediately** and write `BLOCKED.md` at the repo root containing:',
-    '  - Summary of completed slices and remaining failures.',
-    '  - Exact commands run and relevant error excerpts (no secrets).',
-    '  - Root-cause hypothesis and 2–3 actionable options for a human reviewer.',
+    '- The `checkpoint` CLI tracks normalized SHA-256 error fingerprints across failed rounds.',
+    '- When the same normalized error repeats `maxRepairRounds` times (default **3**) or a `contract_conflict` occurs, `checkpoint` writes `BLOCKED.md` at the repo root and exits with code **`3`**.',
+    '- Stop immediately when exit code `3` is returned and surface `BLOCKED.md` for human review.',
     '',
   ].join('\n');
 }
@@ -256,11 +269,80 @@ function buildPrVerifierSkill(): string {
     '4. **Merge danger & reversibility**:',
     '   - Classify merge risk as `LOW`, `MEDIUM`, or `HIGH` with concrete reasons.',
     '   - Call out data migrations, auth/permission changes, contract updates, feature flags, and exact rollback steps.',
+    '5. **Completion signal**: Emit your final structured verdict in chat. When invoked by the `vscode-agent` runner, `.github/hooks/hooks.json` (`stop` hook) notifies the runner automatically (no shell tool is available in read-only mode).',
     '',
     '## Output Format',
     '- Verdict: `APPROVE` or `CHANGES_REQUESTED` (must be `CHANGES_REQUESTED` if any AC is `UNVERIFIED` or failed).',
     '- Evidence table: `| AC | Test | Screenshot | Status | Notes |`.',
     '- Findings ranked by severity (`blocker`, `major`, `minor`) with file paths and line references.',
+    '',
+  ].join('\n');
+}
+
+function buildDeliverAgent(): string {
+  return [
+    '---',
+    'name: deliver',
+    'description: Orchestrate the copilot-deliver Stage 0 to Stage 3 workflow inside VS Code Agent UI and hand off cleanly to the read-only deliver-verifier.',
+    'handoffs:',
+    '  - label: Hand off to read-only deliver-verifier',
+    '    agent: deliver-verifier',
+    '    prompt: Review the diff, evidence manifest, and every acceptance criterion in strictly read-only mode using deliver-pr-verifier.',
+    '    send: false',
+    '---',
+    '',
+    '# Copilot Deliver Orchestrator',
+    '',
+    'Run the full delivery workflow directly inside VS Code Agent UI with zero external runner required.',
+    'Default posture: **escalate only on blocker**.',
+    '',
+    '## Stage 0: Spec Disambiguation',
+    '1. Follow `.github/skills/deliver-spec-seams/SKILL.md`.',
+    '2. Generate a short run ID (for example `feat-YYYYMMDD`) and record Stage 0 status:',
+    '   `copilot-deliver checkpoint --run <runId> --stage 0 --status clear --summary "<summary>" --spec <specPath>`',
+    '3. Ask the user ONLY if there is a genuine blocking ambiguity or frozen-contract conflict.',
+    '',
+    '## Stage 1: Failing Acceptance Tests',
+    '1. Follow `.github/skills/deliver-implement-guard/SKILL.md` to write failing tests annotated with every `AC-N` ID.',
+    '2. Record completion:',
+    '   `copilot-deliver checkpoint --run <runId> --stage 1 --status done --summary "<tests added>" --spec <specPath>`',
+    '',
+    '## Stage 2: Guarded Implementation & Repair Loop',
+    '1. Implement minimal production code to satisfy every acceptance criterion without weakening tests or touching protected paths.',
+    '2. Run the standalone gates in the integrated terminal:',
+    '   - `copilot-deliver verify`',
+    '   - `copilot-deliver audit`',
+    '3. On failure, record the failure through the hard 3-round circuit breaker:',
+    '   `copilot-deliver checkpoint --run <runId> --stage 2 --status failed --error "<error output>" --spec <specPath>`',
+    '   - Exit code `3` means the breaker tripped (`3` consecutive identical normalized error fingerprints) or a `contract_conflict` was recorded. **`BLOCKED.md` has been generated — stop immediately and ask the user how to proceed.**',
+    '4. When `verify` and `audit` both pass, record completion:',
+    '   `copilot-deliver checkpoint --run <runId> --stage 2 --status done --summary "<summary>" --spec <specPath>`',
+    '',
+    '## Stage 3: Evidence & Independent Verifier Handoff',
+    '1. Run `copilot-deliver evidence --spec <specPath> --json` in the integrated terminal and confirm every `AC-N` is verified.',
+    '2. Prompt the user to click the **Hand off to read-only deliver-verifier** button below so verification runs in a fresh, strictly read-only, distinct-model context.',
+    '',
+    '## Redlines',
+    '- Never weaken tests, lint rules, TypeScript config, or retry settings.',
+    '- Never edit `.github/hooks/`, `.github/workflows/`, `schemas/`, `scripts/verify.sh`, `.copilot-deliver.json`, or `docs/specs/`.',
+    '- Never read, print, or commit `.env*` secrets.',
+    '',
+  ].join('\n');
+}
+
+function buildDeliverPrompt(): string {
+  return [
+    '---',
+    'agent: deliver',
+    'mode: agent',
+    'description: Start the copilot-deliver Stage 0 to Stage 3 workflow for a spec file or feature request.',
+    '---',
+    '',
+    'Execute the `copilot-deliver` pipeline using the `deliver` agent for the requested specification path or task.',
+    '',
+    '- Start at Stage 0 (`deliver-spec-seams`) and escalate only on genuine blockers.',
+    '- Use `copilot-deliver verify`, `copilot-deliver audit`, `copilot-deliver checkpoint` (stopping immediately on exit code `3` and surfacing `BLOCKED.md`), and `copilot-deliver evidence` in the integrated terminal.',
+    '- After deterministic checks and evidence pass, ask the user to click the handoff button to `deliver-verifier` for independent read-only review.',
     '',
   ].join('\n');
 }
@@ -280,6 +362,7 @@ function buildVerifierAgent(): string {
     '# Independent Delivery Verifier',
     '',
     'You are the single end-of-run verifier for `copilot-deliver`. You operate in a fresh context with a distinct model from the implementer.',
+    'This agent can be triggered either from the `deliver` UI handoff button or headless via `code chat -m deliver-verifier -a <spec> -a <evidence.json> -`.',
     '',
     '## Hard Constraints',
     '- Strictly read-only: you have only `read` and `search` tools.',
@@ -291,9 +374,64 @@ function buildVerifierAgent(): string {
     '1. Compare changed files and implementation against the frozen specification and acceptance criteria.',
     '2. Follow `.github/skills/deliver-pr-verifier/SKILL.md` to verify `AC <-> Test <-> Screenshot <-> Status` evidence.',
     '3. Flag any missing, stale, skipped, or mismatched evidence explicitly as `UNVERIFIED` and reject approval.',
-    '4. Report concrete file/line findings, merge danger rating, and rollback guidance.',
+    '4. Report concrete file/line findings, merge danger rating, and rollback guidance. When dispatched by `vscode-agent`, the configured `stop` hook notifies the runner automatically.',
     '',
   ].join('\n');
+}
+
+function buildHooksConfig(): string {
+  const payload = {
+    version: 1,
+    hooks: {
+      preToolUse: [
+        {
+          type: 'command',
+          command: 'copilot-deliver hook-pre-tool',
+          timeoutSec: 15,
+        },
+      ],
+      stop: [
+        {
+          type: 'command',
+          command: 'copilot-deliver hook-stop',
+          timeoutSec: 15,
+        },
+      ],
+    },
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+function buildSafeVsCodeSettings(detection: DetectedProject): string {
+  const autoApprove: Record<string, boolean> = {
+    './scripts/verify.sh': true,
+    'copilot-deliver checkpoint': true,
+    'copilot-deliver verify': true,
+    'copilot-deliver audit': true,
+    'copilot-deliver evidence': true,
+  };
+
+  if (detection.commands.typecheck) {
+    autoApprove[detection.commands.typecheck] = true;
+  }
+  if (detection.commands.lint) {
+    autoApprove[detection.commands.lint] = true;
+  }
+  if (detection.commands.test) {
+    autoApprove[detection.commands.test] = true;
+  }
+  if (detection.commands.build) {
+    autoApprove[detection.commands.build] = true;
+  }
+
+  autoApprove['git push'] = false;
+  autoApprove['rm -rf'] = false;
+  autoApprove['.env'] = false;
+
+  const settings = {
+    'chat.tools.terminal.autoApprove': autoApprove,
+  };
+  return `${JSON.stringify(settings, null, 2)}\n`;
 }
 
 function buildSpecTemplate(): string {
@@ -441,7 +579,7 @@ function buildWorkflow(detection: DetectedProject): string {
     '        run: npx --yes copilot-deliver@0.1.0 verify',
     '      # Optional: generate and post deterministic AC evidence when a spec path is provided.',
     '      # - name: Assemble evidence table',
-    '      #   if: github.event_name == \'pull_request\'',
+    "      #   if: github.event_name == 'pull_request'",
     '      #   run: npx --yes copilot-deliver@0.1.0 evidence --spec docs/specs/<feature>.md --json',
     '',
   ].join('\n');
@@ -495,8 +633,24 @@ export function buildManagedFiles(detection: DetectedProject): {
       content: buildPrVerifierSkill(),
     },
     {
+      path: '.github/agents/deliver.agent.md',
+      content: buildDeliverAgent(),
+    },
+    {
       path: '.github/agents/deliver-verifier.agent.md',
       content: buildVerifierAgent(),
+    },
+    {
+      path: '.github/prompts/deliver.prompt.md',
+      content: buildDeliverPrompt(),
+    },
+    {
+      path: VSCODE_HOOKS_CONFIG_PATH,
+      content: buildHooksConfig(),
+    },
+    {
+      path: VSCODE_SETTINGS_PATH,
+      content: buildSafeVsCodeSettings(detection),
     },
     {
       path: 'docs/specs/_template.md',

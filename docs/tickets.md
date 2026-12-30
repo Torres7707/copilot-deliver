@@ -1,6 +1,6 @@
 # copilot-deliver Ticket DAG
 
-> Derived from [`docs/spec.md`](./spec.md). All Wave 2 tickets (`T1`–`T4`) execute in parallel on isolated worktrees with strictly disjoint file ownership.
+> Derived from [`docs/spec.md`](./spec.md). All Wave 2 branches (`T1`–`T4`) are merged on `Torres7707/w5-mvp-integration` along with the Wave 3 `vscode-ui` + `vscode-agent` integration.
 
 ## Dependency Graph
 
@@ -12,70 +12,30 @@ T0 (Foundation)
  └── T4 (run + watch 4-stage state machine)
           │
           ▼
-T5 (Integration + bilingual README + independent review + open PR)
+T5 (Merge + vscode-ui & vscode-agent pivot + hooks + standalone breaker + bilingual docs)
+          │
+          ▼
+Wave 4 (Independent cross-model code review -> PR)
 ```
 
-## Frozen Shared-Seam Rules
+## Delivered Ownership Summary
 
-After `T0` completes, the following paths are **frozen** for all Wave 2 workers (`T1`–`T4`):
-- `src/core/*`
-- `src/cli/index.ts`
-- `src/bin/copilot-deliver.ts`
-- `src/index.ts`
-- `package.json`, `pnpm-lock.yaml`, `tsconfig.json`, `tsconfig.build.json`, `eslint.config.mjs`, `vitest.config.ts`
-- `docs/spec.md`, `docs/tickets.md`
+| Ticket | Status | Scope |
+| --- | --- | --- |
+| **T0** | Done | Tooling scaffold, core seams (`config`, `exec`, `git`, `github-client`, `runtime-adapter`, `spec-parser`, `errors`), CLI stubs, core tests. |
+| **T1** | Merged | `src/doctor/`, `src/init/`, `tests/doctor/`, `tests/init/`. |
+| **T2** | Merged | `src/audit/`, `tests/audit/`, `tests/fixtures/audit/cheat-pr-*`. |
+| **T3** | Merged | `src/verify/`, `src/evidence/`, `tests/verify/`, `tests/evidence/`. |
+| **T4** | Merged | `src/runner/`, `tests/runner/`. |
+| **T5** | Integrated | Shared core modules (`agent-driver`, `checkpoint-schema`, `fingerprint`, `run-state`, `blocked`), `src/hooks/` (`checkpoint`, `stop`, `pre-tool`), 10 CLI commands, `init` UI assets (`/deliver`, `deliver.agent.md`, `hooks.json`, non-destructive `.vscode/settings*.json`), tiered 3-mode `doctor`, `docs/spec.md`, `docs/tickets.md`, `README.md`, `README.zh-CN.md`, and integration tests. |
 
-If a Wave 2 worker needs a change to a frozen file, it must escalate to the coordinator instead of modifying it directly.
+## T5 Acceptance Criteria
 
-## Disjoint Ownership Matrix
-
-| Ticket | Depends On | Owned Paths (exclusive write scope) | Summary |
-| --- | --- | --- | --- |
-| **T0** | — | `package.json`, `pnpm-lock.yaml`, `tsconfig*.json`, `eslint.config.mjs`, `vitest.config.ts`, `.gitignore`, `docs/spec.md`, `docs/tickets.md`, `src/core/*`, `src/cli/*`, `src/bin/*`, `src/index.ts`, stub signatures in `src/{doctor,init,audit,verify,evidence,runner}/*`, `tests/core/*` | Tooling scaffold, spec & DAG, core seams (`CommandRunner`, `Config`, `GitClient`, `SpecParser`, `CopilotDriver`, `RuntimeAdapter`, `GitHubClient`), frozen command stubs, CLI wiring, core tests. |
-| **T1** | T0 | `src/doctor/*`, `src/init/*`, `tests/doctor/*`, `tests/init/*` | Environment health checks (`doctor`), deterministic repo scaffolding (`init` with `planInit`/`runInit`), original MIT `.github/` templates, scoped instructions, read-only Verifier agent profile, and `agentskills.io` skills. |
-| **T2** | T0 | `src/audit/*`, `tests/audit/*`, `tests/fixtures/cheat-pr/*` | L0 zero-config anti-cheat diff auditor (`audit`) with base-ref config/waiver loading, rename-aware protected path checks, test/assertion regression checks, config relaxation checks, `observe`/`enforce` modes, and 4 realistic cheat-PR fixtures. |
-| **T3** | T0 | `src/verify/*`, `src/evidence/*`, `tests/verify/*`, `tests/evidence/*` | Frozen command runner (`verify`) with anti-skip guards and negative `--canary` verification, deterministic `evidence` manifest/PR table generator with `sha256` and `commitSha` binding, and zero-dep `CopilotDeliverPlaywrightReporter`. |
-| **T4** | T0 | `src/runner/*`, `tests/runner/*` | 4-stage delivery state machine (`runDelivery`) with Stage 0 disambiguation/resume, Stage 1 contract & failing tests, Stage 2 guarded repair loop (`maxRepairRounds`), Stage 3 cross-model read-only Verifier + clean-tree enforcement, and `runWatch` polling loop. |
-| **T5** | T1, T2, T3, T4 | `README.md`, `README.zh-CN.md`, integration tests if needed under `tests/integration/*` | Merge Wave 2 branches, run full offline verification and cheat-PR smoke tests, author bilingual README (`README.md`, `README.zh-CN.md`), run independent cross-model code review, and open a PR (kept open, never auto-merged). |
-
-## Ticket Details & Acceptance Criteria
-
-### T0: Foundation
-- **Deliverables**: Tooling config, lockfile, `docs/spec.md`, `docs/tickets.md`, all `src/core/*` modules, frozen command stubs matching exact public exports, `src/cli/index.ts`, `src/bin/copilot-deliver.ts`, `src/index.ts`, `tests/core/*`.
-- **Verification**: `pnpm install && pnpm typecheck && pnpm lint && pnpm test && pnpm build` all exit `0`; `node dist/bin/copilot-deliver.js --help` lists all 7 commands.
-
-### T1: `doctor` + `init` + Original MIT Templates/Skills/Agents
-- **Deliverables**:
-  - `runDoctor(options?: DoctorOptions)` reporting Node version, git repo state, `gh` auth, `copilot` CLI availability, config validity, and branch protection status without crashing when optional CLIs are absent.
-  - `planInit(options)` & `runInit(options)` detecting lockfile/package manager/workspace scripts, refusing to mutate empty directories without `package.json` or auto-install dependencies, supporting `--dry-run`, `--yes`, `--force`, and `--contract`.
-  - Original MIT templates generated by `init`: `.github/copilot-instructions.md` (`<= 100` lines), `.github/instructions/*.instructions.md` (`applyTo`), `.github/agents/verifier.agent.md` (`strict-tools-list: true`, `model-policy: required`, read-only tools, handoffs), `.github/skills/<name>/SKILL.md`, `.github/CODEOWNERS`, `scripts/verify.sh`, `.copilot-deliver.json`.
-- **Verification**: Offline tests under `tests/doctor/` and `tests/init/` pass with injected fakes; no third-party skill content vendored.
-
-### T2: `audit` + 4 Cheat-PR Fixtures
-- **Deliverables**:
-  - `runAudit(options?: AuditOptions)` comparing `base...head` using `git.getDiffNameStatus` (`-M`) and loading config/waivers strictly from base ref (`getFileAtRef`) when available.
-  - Rules catching: (1) protected path edits, (2) skipped/focused/removed tests & reduced assertions, (3) relaxed lint/tsconfig/retry configs and `package.json` script edits, (4) hand-edited generated contract artifacts.
-  - 4 deterministic cheat-PR fixtures under `tests/fixtures/cheat-pr/` plus `observe` vs `enforce` and active vs expired waiver tests.
-- **Verification**: All 4 fixtures are caught reliably in `enforce` mode; PR-added self-waivers are ignored/rejected; `tests/audit/` passes offline.
-
-### T3: `verify` / `--canary` + `evidence` / Playwright Reporter
-- **Deliverables**:
-  - `runVerify(options?: VerifyOptions)` executing frozen commands from trusted config, rejecting silent skip flags, asserting non-zero executed tests, and implementing `--canary` negative mutation testing with guaranteed cleanup.
-  - `runEvidence(options)` parsing spec `AC-*` IDs via `parseSpecMarkdown`, ingesting Playwright/axe reports, hashing screenshots (`sha256`), binding `commitSha`, rendering a markdown PR table, and marking uncovered ACs as `UNVERIFIED` (failing exit status).
-  - `verifyEvidenceIntegrity(manifestPath, expectedCommitSha)` checking commit match and file hashes.
-  - `CopilotDeliverPlaywrightReporter` (named + default export) with zero runtime dependency on `@playwright/test`.
-- **Verification**: Unit and integration tests under `tests/verify/` and `tests/evidence/` pass offline.
-
-### T4: `run` / `watch` 4-Stage State Machine
-- **Deliverables**:
-  - `runDelivery(options)` managing persistent state under `runner.stateDir`, preparing isolated worktrees via `RuntimeAdapter`, executing Stages 0–3 using `CopilotDriver`, validating Stage 0 verdicts with `Stage0VerdictSchema`, supporting `--resume` and `--answer`, enforcing `maxRepairRounds`, escalating blockers cleanly, and verifying clean tree after the read-only cross-model Verifier.
-  - `runWatch(options)` polling labeled GitHub Issues via `GitHubClient` or a local specs directory with `--once`, `--interval`, and `--maxIterations`.
-- **Verification**: Offline end-to-end tests under `tests/runner/` using `MockCopilotDriver`, `MockGitHubClient`, and injected verify/audit/evidence callbacks covering happy path, Stage 0 pause/resume, repair-loop exhaustion blocker, and dirty-tree Verifier trust-boundary rejection.
-
-### T5: Integration, Bilingual Docs & Independent Review
-- **Deliverables**:
-  - Merged Wave 2 branches on an integration branch.
-  - Comprehensive `README.md` (English) and `README.zh-CN.md` (Simplified Chinese) documenting positioning, Copilot alignment, trust boundaries, non-goals, CLI usage, and quickstart.
-  - Independent cross-model code review covering standards and spec compliance.
-  - Open pull request targeting `main` (stay open, do not merge).
-- **Verification**: `pnpm verify` exits `0` cleanly on the integrated branch.
+- All 4 Wave 2 branches merge with zero conflicts.
+- Primary driver defaults to `vscode-agent` (`code chat` + dual-channel `checkpoint` / `stop` handshake); `copilot-cli` is optional (`skip` in `doctor`); `mock` supports offline testing.
+- First-class `vscode-ui` mode works with Node `>= 22`, `git`, and `.github/` assets even when both `code` and `copilot` are absent from `PATH` (`doctor` returns `vscode-ui.ready === true` and `ok === true`).
+- Standalone `checkpoint` enforces the normalized SHA-256 3-round circuit breaker and `contract_conflict` escalation, writing `BLOCKED.md` and exiting `3`.
+- `hook-pre-tool` returns official VS Code `PreToolUse` JSON and exits `2` on protected paths, `.env*` (allowing `.env.example`), `git push`, `rm -rf`, and mutating shell commands; `hook-stop` always exits `0` and stays silent when no runner is active.
+- `init` never overwrites an existing custom `.vscode/settings.json` (writes `.vscode/settings.copilot-deliver.recommended.json` and emits a warning).
+- Bilingual `README.md` and `README.zh-CN.md` show the dual-mode comparison, trust boundaries, non-goals, zero-conflict explanation with Pocock/`pstack`, full 10-command reference, and manual VS Code GUI verification checklist.
+- `pnpm install --frozen-lockfile && pnpm typecheck && pnpm lint && pnpm test && pnpm build`, `node dist/bin/copilot-deliver.js --help`, and `node dist/bin/copilot-deliver.js doctor --json` all pass.

@@ -9,7 +9,7 @@ import {
 } from '../../src/core/config.js';
 import { MockCopilotDriver } from '../../src/core/copilot-driver.js';
 import { TrustBoundaryError } from '../../src/core/errors.js';
-import { NodeCommandRunner } from '../../src/core/exec.js';
+import { type CommandResult, type CommandRunner, NodeCommandRunner } from '../../src/core/exec.js';
 import { ExecGitClient } from '../../src/core/git.js';
 import {
   type CreatePrOptions,
@@ -18,6 +18,7 @@ import {
 } from '../../src/core/github-client.js';
 import { LocalWorktreeRuntime } from '../../src/core/runtime-adapter.js';
 import type { EvidenceResult } from '../../src/evidence/index.js';
+import { runCheckpoint, runHookStop } from '../../src/hooks/index.js';
 import {
   QUESTION_COMMENT_MARKER,
   findActiveStateByInput,
@@ -718,5 +719,137 @@ describe('runDelivery pipeline', () => {
 
     const foundIssue = await findActiveStateByInput(repoRoot, stateDir, 'https://github.com/org/repo/issues/99');
     expect(foundIssue).toBeNull();
+  });
+
+  it('defaults to vscode-agent driver, resumes Stage 0 without resumeSessionId, and completes via real checkpoint + stop files', async () => {
+    const { repoRoot, specFile, initialSha } = await createTempRepo({
+      version: 1,
+      runner: {
+        driver: 'vscode-agent',
+        vscode: {
+          executable: 'fake-code',
+          pollIntervalMs: 10,
+          heartbeatIntervalMs: 200,
+          stageTimeoutSeconds: 5,
+        },
+      },
+    });
+    const github = new RecordingGitHubClient();
+    const runtime = new LocalWorktreeRuntime(git);
+    const chatInvocations: Array<{ args: string[]; input?: string; cwd?: string }> = [];
+
+    const fakeCodeRunner: CommandRunner = {
+      async run(cmd, args, opts): Promise<CommandResult> {
+        if (cmd === 'fake-code') {
+          if (args[0] === 'chat') {
+            chatInvocations.push({ args: [...args], input: opts?.input, cwd: opts?.cwd });
+            const runId = opts?.env?.COPILOT_DELIVER_RUN_ID ?? '';
+            const stageNum = Number.parseInt(opts?.env?.COPILOT_DELIVER_STAGE ?? '0', 10) as
+              | 0
+              | 1
+              | 2
+              | 3;
+            const callNo = chatInvocations.length;
+            const wtCwd = opts?.cwd ?? repoRoot;
+
+            setTimeout(() => {
+              if (callNo === 1) {
+                void runCheckpoint({
+                  cwd: wtCwd,
+                  runId,
+                  stage: 0,
+                  status: 'needs_clarification',
+                  summary: 'Need confirmation on upload feedback',
+                  questions: [
+                    {
+                      id: 'q1',
+                      question: 'How should oversized files display?',
+                      options: [
+                        { label: 'Inline banner', value: 'inline', recommended: true },
+                        { label: 'Toast', value: 'toast' },
+                      ],
+                    },
+                  ],
+                });
+              } else if (stageNum === 0) {
+                void runCheckpoint({
+                  cwd: wtCwd,
+                  runId,
+                  stage: 0,
+                  status: 'clear',
+                  summary: 'Clarified inline banner',
+                });
+              } else if (stageNum === 1 || stageNum === 2) {
+                void runCheckpoint({
+                  cwd: wtCwd,
+                  runId,
+                  stage: stageNum,
+                  status: 'done',
+                  summary: `Stage ${stageNum} completed`,
+                });
+              } else {
+                void runHookStop({
+                  cwd: wtCwd,
+                  runId,
+                  stage: 3,
+                  reason: 'Read-only verifier approved all ACs',
+                });
+              }
+            }, 15);
+          }
+          return { command: cmd, args, stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
+        }
+        return commandRunner.run(cmd, args, opts);
+      },
+      runShell: (command, opts) => commandRunner.runShell(command, opts),
+    };
+
+    // First run pauses at Stage 0 via checkpoint file written by fake VS Code agent
+    const paused = await runDelivery({
+      cwd: repoRoot,
+      input: specFile,
+      git,
+      github,
+      runtime,
+      commandRunner: fakeCodeRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+    });
+
+    expect(paused.ok).toBe(true);
+    expect(paused.status).toBe('awaiting_clarification');
+
+    // Resume passes addFiles + prior questions + confirmed human answer (never --resume)
+    const resumed = await runDelivery({
+      cwd: repoRoot,
+      input: specFile,
+      resumeRunId: paused.state.runId,
+      answer: 'Use inline banner',
+      git,
+      github,
+      runtime,
+      commandRunner: fakeCodeRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+    });
+
+    expect(resumed.ok).toBe(true);
+    expect(resumed.status).toBe('succeeded');
+    expect(resumed.state.resolvedAnswers?.[0]?.answer).toBe('Use inline banner');
+    expect(resumed.verifierSummary).toContain('Read-only verifier approved');
+
+    // Verify resumed Stage 0 prompt carried prior question + answer + -a specPath
+    const resumedStage0 = chatInvocations[1];
+    expect(resumedStage0?.input).toContain('How should oversized files display?');
+    expect(resumedStage0?.input).toContain('Use inline banner');
+    expect(resumedStage0?.args).toContain('-a');
+
+    // Verify Stage 3 ran with mode deliver-verifier and ignored IPC files in clean-tree check
+    const stage3Call = chatInvocations[chatInvocations.length - 1];
+    expect(stage3Call?.args).toContain('deliver-verifier');
+    expect(github.createdPrRequests).toHaveLength(1);
+    expect(github.createdPrRequests[0]?.draft).toBe(false);
   });
 });

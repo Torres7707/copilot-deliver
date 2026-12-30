@@ -1,64 +1,29 @@
 import type { AuditOptions, AuditReport } from '../audit/index.js';
-import type { ClarificationQuestion, CopilotDriver } from '../core/copilot-driver.js';
+import type { AgentDriver } from '../core/agent-driver.js';
+import type { DriverType } from '../core/config.js';
 import type { CommandRunner } from '../core/exec.js';
 import type { GitClient } from '../core/git.js';
 import type { GitHubClient } from '../core/github-client.js';
+import type {
+  AttemptedRepair,
+  ResolvedAnswer,
+  RunStage,
+  RunState,
+  RunStatus,
+} from '../core/run-state.js';
 import type { RuntimeAdapter } from '../core/runtime-adapter.js';
 import type { EvidenceOptions, EvidenceResult } from '../evidence/index.js';
 import type { VerifyOptions, VerifyReport } from '../verify/index.js';
 
-export type RunStatus =
-  | 'pending'
-  | 'running'
-  | 'awaiting_clarification'
-  | 'blocked'
-  | 'succeeded'
-  | 'failed';
-
-export type RunStage =
-  | 'stage-0-disambiguate'
-  | 'stage-1-contract-tests'
-  | 'stage-2-implement'
-  | 'stage-3-verify';
-
-export interface AttemptedRepair {
-  round: number;
-  fingerprint: string;
-  summary: string;
-}
-
-export interface RunState {
-  runId: string;
-  slug: string;
-  input: string;
-  status: RunStatus;
-  stage: RunStage;
-  branch?: string;
-  worktreePath?: string;
-  sessionId?: string;
-  repairRound: number;
-  maxRepairRounds: number;
-  questions?: ClarificationQuestion[];
-  blockerReason?: string;
-  issueNumber?: number;
-  lastErrorFingerprint?: string;
-  sameErrorCount?: number;
-  attemptedRepairs?: AttemptedRepair[];
-  questionCommentId?: string;
-  prUrl?: string;
-  blockedFilePath?: string;
-  specPath?: string;
-  createdAt: string;
-  updatedAt: string;
-}
+export type { AttemptedRepair, ResolvedAnswer, RunStage, RunState, RunStatus };
 
 export interface RunOptions {
   cwd?: string;
   input: string;
   resumeRunId?: string;
   answer?: string;
-  driver?: 'cli' | 'mock';
-  copilotDriver?: CopilotDriver;
+  driver?: DriverType | 'cli';
+  copilotDriver?: AgentDriver;
   git?: GitClient;
   github?: GitHubClient;
   runtime?: RuntimeAdapter;
@@ -86,8 +51,8 @@ export interface WatchOptions {
   label?: string;
   specsDir?: string;
   maxIterations?: number;
-  driver?: 'cli' | 'mock';
-  copilotDriver?: CopilotDriver;
+  driver?: DriverType | 'cli';
+  copilotDriver?: AgentDriver;
   git?: GitClient;
   github?: GitHubClient;
   runtime?: RuntimeAdapter;
@@ -108,6 +73,7 @@ export { runDelivery, parseIssueNumber } from './pipeline.js';
 export { runWatch } from './watch.js';
 export {
   AttemptedRepairSchema,
+  ResolvedAnswerSchema,
   RunStageSchema,
   RunStateSchema,
   RunStatusSchema,

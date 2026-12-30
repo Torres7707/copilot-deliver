@@ -79,23 +79,58 @@ describe('MockGitHubClient', () => {
 });
 
 describe('CLI wiring', () => {
-  it('registers all 7 commands on createProgram', () => {
+  it('registers all 10 commands on createProgram', () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
-    expect(names).toEqual(['doctor', 'init', 'audit', 'verify', 'evidence', 'run', 'watch']);
+    expect(names).toEqual([
+      'doctor',
+      'init',
+      'audit',
+      'verify',
+      'evidence',
+      'run',
+      'watch',
+      'hook-stop',
+      'hook-pre-tool',
+      'checkpoint',
+    ]);
   });
 
-  it('returns exit code 1 with structured JSON error for stubbed commands', async () => {
+  it('returns structured JSON report for doctor --json and structured CONFIG_ERROR for invalid options', async () => {
+    let stdout = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+
+    const doctorCode = await runCli(['node', 'copilot-deliver', 'doctor', '--json']);
+    expect(doctorCode).toBe(0);
+    const doctorReport = JSON.parse(stdout) as { ok: boolean; modes: Array<{ id: string }> };
+    expect(doctorReport.ok).toBe(true);
+    expect(doctorReport.modes.map((m) => m.id)).toEqual([
+      'vscode-ui',
+      'vscode-agent',
+      'copilot-cli',
+    ]);
+
     let stderr = '';
     vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
       stderr += String(chunk);
       return true;
     });
 
-    const code = await runCli(['node', 'copilot-deliver', 'doctor', '--json']);
-    expect(code).toBe(1);
+    const badCode = await runCli([
+      'node',
+      'copilot-deliver',
+      'run',
+      'docs/specs/x.md',
+      '--driver',
+      'unknown',
+      '--json',
+    ]);
+    expect(badCode).toBe(1);
     const parsed = JSON.parse(stderr) as { ok: boolean; error: { code: string; message: string } };
     expect(parsed.ok).toBe(false);
-    expect(parsed.error.code).toBe('NOT_IMPLEMENTED');
+    expect(parsed.error.code).toBe('CONFIG_ERROR');
   });
 });

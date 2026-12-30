@@ -318,7 +318,7 @@ describe('init', () => {
     expect(dryRes.ok).toBe(true);
     expect(dryRes.dryRun).toBe(true);
     expect(dryRes.writtenFiles).toEqual([]);
-    expect(dryRes.plan.actions).toHaveLength(12);
+    expect(dryRes.plan.actions).toHaveLength(16);
     expect(await readdir(dryDir)).toEqual(['package.json']);
 
     const cancelDir = await makeTempDir();
@@ -336,7 +336,7 @@ describe('init', () => {
       confirmFn: async () => true,
     });
     expect(approveRes.ok).toBe(true);
-    expect(approveRes.writtenFiles).toHaveLength(12);
+    expect(approveRes.writtenFiles).toHaveLength(16);
 
     const nonInteractiveDir = await makeTempDir();
     await writeFile(
@@ -370,28 +370,29 @@ describe('init', () => {
 
     const first = await runInit({ cwd, yes: true });
     expect(first.ok).toBe(true);
-    expect(first.writtenFiles).toHaveLength(12);
+    expect(first.writtenFiles).toHaveLength(16);
 
     const merged = await readFile(instructionsPath, 'utf8');
     expect(merged.startsWith(existingText)).toBe(true);
     expect(merged).toContain(COPILOT_INSTRUCTIONS_START);
     expect(merged).toContain(COPILOT_INSTRUCTIONS_END);
 
-    // Second run skips all 12 files and does not duplicate fenced markers
+    // Second run skips all 16 files and does not duplicate fenced markers
     const second = await runInit({ cwd, yes: true });
     expect(second.ok).toBe(true);
     expect(second.writtenFiles).toEqual([]);
-    expect(second.skippedFiles).toHaveLength(12);
+    expect(second.skippedFiles).toHaveLength(16);
     const afterSecond = await readFile(instructionsPath, 'utf8');
     expect(afterSecond).toBe(merged);
     expect(afterSecond.split(COPILOT_INSTRUCTIONS_START)).toHaveLength(2);
 
-    // Force refresh updates the fenced block while preserving user text before it
+    // Force refresh updates the fenced block and 14 other files while never overwriting .vscode/settings.json
     const trailingNote = '\nFooter note preserved.\n';
     await writeFile(instructionsPath, `${merged}${trailingNote}`, 'utf8');
     const forced = await runInit({ cwd, yes: true, force: true });
     expect(forced.ok).toBe(true);
-    expect(forced.writtenFiles).toHaveLength(12);
+    expect(forced.writtenFiles).toHaveLength(15);
+    expect(forced.skippedFiles).toEqual(['.vscode/settings.json']);
     const afterForce = await readFile(instructionsPath, 'utf8');
     expect(afterForce.startsWith(existingText)).toBe(true);
     expect(afterForce.endsWith(trailingNote)).toBe(true);
@@ -412,11 +413,49 @@ describe('init', () => {
 
     const result = await runInit({ cwd, yes: true });
     expect(result.ok).toBe(true);
-    expect(result.writtenFiles).toHaveLength(12);
+    expect(result.writtenFiles).toHaveLength(16);
 
-    // Fresh copilot-instructions.md <= 100 lines
+    // Fresh copilot-instructions.md <= 100 lines and references /deliver + deliver.agent.md
     const instructions = await readFile(path.join(cwd, '.github', 'copilot-instructions.md'), 'utf8');
     expect(instructions.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(100);
+    expect(instructions).toContain('/deliver');
+    expect(instructions).toContain('deliver.agent.md');
+
+    // deliver.agent.md configures native handoffs -> deliver-verifier
+    const deliverAgent = await readFile(
+      path.join(cwd, '.github', 'agents', 'deliver.agent.md'),
+      'utf8',
+    );
+    expect(deliverAgent).toContain('name: deliver');
+    expect(deliverAgent).toContain('handoffs:');
+    expect(deliverAgent).toContain('agent: deliver-verifier');
+    expect(deliverAgent).toContain('copilot-deliver checkpoint');
+
+    // deliver.prompt.md slash prompt
+    const deliverPrompt = await readFile(
+      path.join(cwd, '.github', 'prompts', 'deliver.prompt.md'),
+      'utf8',
+    );
+    expect(deliverPrompt).toContain('agent: deliver');
+    expect(deliverPrompt).toContain('mode: agent');
+
+    // .github/hooks/hooks.json configures preToolUse and stop
+    const hooksConfig = JSON.parse(
+      await readFile(path.join(cwd, '.github', 'hooks', 'hooks.json'), 'utf8'),
+    ) as { version: number; hooks: { preToolUse: Array<{ command: string }>; stop: Array<{ command: string }> } };
+    expect(hooksConfig.version).toBe(1);
+    expect(hooksConfig.hooks.preToolUse[0]?.command).toContain('hook-pre-tool');
+    expect(hooksConfig.hooks.stop[0]?.command).toContain('hook-stop');
+
+    // Safe .vscode/settings.json created with reversible autoApprove and explicit deny
+    const settings = JSON.parse(
+      await readFile(path.join(cwd, '.vscode', 'settings.json'), 'utf8'),
+    ) as { 'chat.tools.terminal.autoApprove': Record<string, boolean> };
+    expect(settings['chat.tools.terminal.autoApprove']['./scripts/verify.sh']).toBe(true);
+    expect(settings['chat.tools.terminal.autoApprove']['copilot-deliver checkpoint']).toBe(true);
+    expect(settings['chat.tools.terminal.autoApprove']['git push']).toBe(false);
+    expect(settings['chat.tools.terminal.autoApprove']['rm -rf']).toBe(false);
+    expect(settings['chat.tools.terminal.autoApprove']['.env']).toBe(false);
 
     // scripts/verify.sh is executable
     const verifyStat = await stat(path.join(cwd, 'scripts', 'verify.sh'));
@@ -476,14 +515,25 @@ describe('init', () => {
     expect(specRaw).toContain('1440x900');
     expect(specRaw).toContain('390x844');
 
-    // Generated .copilot-deliver.json parses via loadConfig
+    // Generated .copilot-deliver.json parses via loadConfig and defaults driver to vscode-agent
     const config = await loadConfig(cwd);
     expect(config.version).toBe(1);
     expect(config.commands.typecheck).toBe('pnpm run typecheck');
+    expect(config.runner.driver).toBe('vscode-agent');
 
-    // Generated .github/CODEOWNERS passes doctor check
+    // Generated .github/CODEOWNERS, hooks, and UI assets pass doctor checks
     const fakeRunner: CommandRunner = {
       async run(cmd, args): Promise<CommandResult> {
+        if (cmd === 'code' && args[0] === 'chat' && args[1] === '--help') {
+          return {
+            command: cmd,
+            args: [...args],
+            stdout: '  -m --mode <mode>  Mode\n',
+            stderr: '',
+            exitCode: 0,
+            durationMs: 1,
+          };
+        }
         return { command: cmd, args: [...args], stdout: `${cmd} 1.0.0\n`, stderr: '', exitCode: 0, durationMs: 1 };
       },
       async runShell(command): Promise<CommandResult> {
@@ -526,6 +576,27 @@ describe('init', () => {
     });
     expect(doctorReport.checks.find((c) => c.id === 'codeowners')?.status).toBe('pass');
     expect(doctorReport.checks.find((c) => c.id === 'config')?.status).toBe('pass');
+    expect(doctorReport.modes.every((m) => m.ready)).toBe(true);
     expect(doctorReport.ok).toBe(true);
+  });
+
+  it('never overwrites an existing custom .vscode/settings.json and writes recommended settings side-by-side', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(path.join(cwd, 'package.json'), JSON.stringify({ name: 'custom-vscode' }), 'utf8');
+    await mkdir(path.join(cwd, '.vscode'), { recursive: true });
+    const originalSettings = JSON.stringify({ 'editor.tabSize': 4 }, null, 2) + '\n';
+    await writeFile(path.join(cwd, '.vscode', 'settings.json'), originalSettings, 'utf8');
+
+    const res = await runInit({ cwd, yes: true, force: true });
+    expect(res.ok).toBe(true);
+    expect(await readFile(path.join(cwd, '.vscode', 'settings.json'), 'utf8')).toBe(
+      originalSettings,
+    );
+    const recommended = await readFile(
+      path.join(cwd, '.vscode', 'settings.copilot-deliver.recommended.json'),
+      'utf8',
+    );
+    expect(recommended).toContain('chat.tools.terminal.autoApprove');
+    expect(res.plan.warnings.join('\n')).toContain('.vscode/settings.copilot-deliver.recommended.json');
   });
 });

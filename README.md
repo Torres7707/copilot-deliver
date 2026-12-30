@@ -1,2 +1,162 @@
 # copilot-deliver
-Copilot-native automated frontend delivery pipeline: issue/spec in -> isolated worktree -> contract &amp; failing tests -> guarded repair loop -> cross-model read-only verifier -> evidence-backed PR out
+
+English | [简体中文](./README.zh-CN.md)
+
+**GitHub Copilot-native, frontend-stack-agnostic automated delivery pipeline** built on one rule: **do not let the athlete grade their own exam**.
+
+Turn a frozen Markdown spec or GitHub Issue into a verified, evidence-backed pull request across React, Vue, Svelte, Next.js, Nuxt, Vite, or monorepo apps (`pnpm`, `npm`, `yarn`, `bun`).
+
+```text
+spec / issue
+  -> Stage 0: disambiguation (escalate only on blocker)
+  -> Stage 1: contract check & failing AC-annotated tests
+  -> Stage 2: guarded implementation & repair loop (3-round identical-error breaker -> BLOCKED.md, exit 3)
+  -> Stage 3: deterministic evidence manifest + single fresh cross-model read-only Verifier
+  -> PR traceability table (AC <-> Test <-> Screenshot sha256 <-> Status)
+```
+
+## Two First-Class Modes
+
+| | Mode 1: VS Code Agent UI Only (`vscode-ui`) | Mode 2: Local Auto-Runner (`vscode-agent` / `copilot-cli`) |
+| --- | --- | --- |
+| **Entry point** | Type `/deliver <spec>` in VS Code Agent Chat (`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`) | `copilot-deliver run <spec-or-issue>` or `copilot-deliver watch` |
+| **Prerequisites** | Node `>= 22`, `git`, `.github/` assets (**works even if both `code` and `copilot` are absent from `PATH`**) | Node `>= 22`, `git`, `gh`, `.github/hooks/hooks.json`, plus `code` (`vscode-agent`) or optional `copilot` (`copilot-cli`) |
+| **Workspace** | Current checkout/branch | Isolated git worktree under `.copilot-deliver/worktrees/` |
+| **Gates & breaker** | Standalone `audit`, `verify`, `checkpoint` (exit `3` + `BLOCKED.md`), `evidence` in integrated terminal | Automated Stage 0–3 loop with same gates, dual-channel `checkpoint` + `stop` handshake, and `BLOCKED.md` draft PR |
+| **Independent Verifier** | Click the native **Hand off to read-only deliver-verifier** button | Fresh `code chat -m deliver-verifier` (no session resume) + hash/status clean-tree check |
+| **Honest UX boundary** | **Requires manually typing `/deliver` once and clicking the Handoff button.** | **Zero-click stage dispatch via `code chat`** (or optional `copilot` CLI). |
+
+> Pure UI mode avoids external CLI runners completely; zero-click auto-ignition requires the `code chat` Local Auto-Runner (or a future optional lightweight VS Code companion extension).
+
+## Driver Table
+
+| Driver | Default? | How it runs | Requirements |
+| --- | --- | --- | --- |
+| `vscode-agent` | **Yes** (`runner.driver`) | Opens worktree via `code -r/-n`, sends prompt via `code chat -m <mode> -a <file> -` stdin, awaits `.copilot-deliver/stages/` checkpoint or `.copilot-deliver/signals/` stop hook | VS Code CLI (`code chat --mode`) + `.github/hooks/hooks.json` |
+| `copilot-cli` | Optional (`--driver copilot-cli`, alias `cli`) | Headless `copilot -p <prompt> -s --agent --model --allow-tool --deny-tool --resume=<id>` | Optional `copilot` binary (`doctor` reports `skip` if absent, never fails) |
+| `mock` | Offline tests (`--driver mock`) | `MockCopilotDriver` / `MockAgentDriver` | None |
+
+## Trust Boundaries
+
+- **Base-ref governance**: `audit` and `verify` load `.copilot-deliver.json` and time-bounded `waivers` from the trusted base ref (`origin/main` or merge-base), ignoring PR-branch self-weakening or self-waivers.
+- **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` (exit `2` on deny) to block edits to protected paths (`.github/hooks/`, `.github/workflows/`, `schemas/`, `scripts/verify.sh`, `.copilot-deliver.json`, `docs/specs/`), any access (including reads) to `.env*` except `.env.example`, `git push`, destructive `rm -rf`, and mutating shell commands on protected paths.
+- **Single-repo limits vs GitHub Rulesets**: Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
+- **Clean-tree Verifier check**: Stage 3 runs in a fresh context with `verifierModel !== implementerModel`, read-only tools (`[read, search]`), and verifies recursive file hashes + `git status --porcelain` (ignoring only `.copilot-deliver/stages/` and `.copilot-deliver/signals/` IPC files). Any mutation throws `TrustBoundaryError`.
+
+## Explicit Non-Goals (v0.1)
+
+- Live IdP / SSO / MFA E2E tests (mocked auth boundaries only).
+- Cross-machine pixel-diff visual gates (screenshots are `sha256`-stamped evidence, not brittle pixel diffs).
+- Unfrozen backend contracts or invented API fields.
+- Auto-merging or direct pushes to `main`.
+- Vendoring third-party skill packs.
+- Remote GitHub Actions runner execution (`GitHubActionsRuntimeAdapter` is reserved as a v0.2 seam) or multi-agent parallel worktrees.
+
+## Zero Conflict with Matt Pocock Skills / `pstack`
+
+All bundled instructions, agents, prompts, hooks, and skills (`deliver-spec-seams`, `deliver-implement-guard`, `deliver-pr-verifier`) are **100% original MIT-licensed assets** authored for `copilot-deliver`. Zero third-party Pocock or `pstack` source files are vendored. You can use them side by side: personal planning/coding skills shape how you think and author changes, while `copilot-deliver` enforces the mechanical delivery contract, anti-cheat diff audit, circuit breaker, and independent read-only PR evidence.
+
+---
+
+## Quickstart
+
+### Prerequisites & Build (from source)
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node dist/bin/copilot-deliver.js doctor
+```
+
+`doctor` reports tiered readiness for all three modes: `vscode-ui`, `vscode-agent`, and `copilot-cli`. Missing `code` emits a warning (keeping `vscode-ui` ready and `ok: true`); missing `copilot` is reported as `skip` and never fails `doctor`.
+
+### Initialize a Target Repository
+
+```sh
+copilot-deliver init --cwd /path/to/your-app --dry-run
+copilot-deliver init --cwd /path/to/your-app --yes
+```
+
+`init` refuses to mutate empty directories without `package.json` and never installs dependencies or overwrites an existing custom `.vscode/settings.json` (instead it writes `.vscode/settings.copilot-deliver.recommended.json` and prints a merge warning).
+
+### Run Mode 1: VS Code Agent UI Only (`/deliver`)
+
+1. Open the initialized repository in VS Code.
+2. Open Copilot Chat in Agent mode and type `/deliver docs/specs/my-feature.md`.
+3. `deliver` runs Stage 0 -> Stage 1 -> Stage 2 using `copilot-deliver verify`, `audit`, `checkpoint` (hard 3-round breaker exiting `3` with `BLOCKED.md`), and `evidence`.
+4. When deterministic checks pass, click **Hand off to read-only deliver-verifier** to complete independent review.
+
+### Run Mode 2: Local Auto-Runner (`vscode-agent` / `copilot-cli` / `mock`)
+
+```sh
+# Default primary driver: VS Code Agent via `code chat`
+copilot-deliver run docs/specs/my-feature.md
+
+# Resume after Stage 0 clarification
+copilot-deliver run docs/specs/my-feature.md --resume <run-id> --answer "Use inline banner"
+
+# Optional secondary CLI driver
+copilot-deliver run #42 --driver copilot-cli
+
+# Watch labeled GitHub Issues or local docs/specs/
+copilot-deliver watch --once --label ready-for-ai
+```
+
+## CLI Command Reference (10 Commands)
+
+| Command | Description | Key Options / Exit Codes |
+| --- | --- | --- |
+| `doctor` | Tiered readiness report for `vscode-ui`, `vscode-agent`, and `copilot-cli` | `--cwd`, `--json` (`0` ok / `1` required check failed) |
+| `init` | Plan and scaffold config, `.github/` assets, hooks, and safe `.vscode/settings*.json` | `--cwd`, `--yes`, `--dry-run`, `--force`, `--contract`, `--json` |
+| `audit` | Zero-config L0 anti-cheat diff audit against base ref | `--cwd`, `--base`, `--head`, `--mode`, `--config`, `--json` |
+| `verify` | Run frozen checks with anti-skip guards and optional negative canary | `--cwd`, `--canary`, `--canary-file`, `--config`, `--json` |
+| `evidence` | Build `evidence.json` and PR traceability table binding `AC-*` to tests/screenshots/axe | `--cwd`, `--spec`, `--playwright-report`, `--axe-report`, `--output`, `--commit-sha`, `--json` |
+| `run <spec-or-issue>` | Execute the 4-stage pipeline in an isolated git worktree | `--cwd`, `--resume`, `--answer`, `--driver`, `--config`, `--dry-run`, `--json` |
+| `watch` | Poll labeled GitHub Issues and local specs directory | `--cwd`, `--once`, `--interval`, `--label`, `--specs-dir`, `--driver`, `--config`, `--json` |
+| `hook-stop` | Write `.copilot-deliver/signals/<runId>.stop.json` if a runner is active; silent skip otherwise | `--cwd`, `--run`, `--json` (**always exits `0`**) |
+| `hook-pre-tool` | Enforce VS Code `PreToolUse` policy for protected paths, `.env*`, and shell mutations | `--cwd`, `--tool`, `--path`, `--command`, `--json` (`0` allow / `2` deny) |
+| `checkpoint` | Record stage receipt and enforce standalone 3-round identical-error circuit breaker | `--run`, `--stage`, `--status`, `--summary`, `--error`, `--error-file`, `--reason`, `--spec`, `--branch`, `--max-rounds`, `--cwd`, `--json` (`0` ok / `3` breaker tripped) |
+
+## Scaffolded Layout (16 Managed Files)
+
+```text
+.copilot-deliver.json                              # Frozen commands, protectedPaths, runner.driver: "vscode-agent"
+.github/
+  CODEOWNERS                                       # Governance ownership template
+  copilot-instructions.md                          # <= 100 lines, fenced update block
+  agents/
+    deliver.agent.md                               # UI orchestrator with native handoffs -> deliver-verifier
+    deliver-verifier.agent.md                      # Read-only verifier (tools: [read, search], distinct model)
+  hooks/
+    hooks.json                                     # preToolUse guard + silent stop signal
+  instructions/
+    deliver-protected.instructions.md              # applyTo guardrail for frozen paths
+  prompts/
+    deliver.prompt.md                              # /deliver slash prompt for VS Code Agent UI
+  skills/
+    deliver-spec-seams/SKILL.md                    # Original MIT Stage 0 disambiguation skill
+    deliver-implement-guard/SKILL.md               # Original MIT outer/inner TDD + breaker skill
+    deliver-pr-verifier/SKILL.md                   # Original MIT read-only PR verifier skill
+  workflows/
+    copilot-deliver-ci.yml                         # Pinned CI workflow template with Rulesets notice
+.vscode/
+  settings.json                                    # Safe autoApprove defaults (or .recommended.json if existing)
+docs/
+  feature-map.md
+  specs/_template.md
+scripts/
+  verify.sh                                        # Executable verification gate wrapper
+```
+
+## Manual VS Code GUI Verification Checklist
+
+Automated tests cover CLI logic, hooks, driver handshakes, and live `code --version` / `code chat --help` probing, but the following GUI behaviors require a quick manual check inside VS Code:
+
+- [ ] **Workspace Trust prompt**: When `vscode-agent` opens a new isolated worktree window, confirm Workspace Trust is granted so hooks and tasks run.
+- [ ] **First-time terminal approval**: Confirm safe commands (`./scripts/verify.sh`, `copilot-deliver checkpoint`, `verify`, `audit`, `evidence`) match `.vscode/settings.json` (or your merged `.vscode/settings.copilot-deliver.recommended.json`) and dangerous commands (`git push`, `rm -rf`, `.env`) stay blocked.
+- [ ] **Hook execution in Agent UI**: Verify editing a protected file (for example `scripts/verify.sh` or `.github/hooks/hooks.json`) triggers `preToolUse` denial, and ending a normal chat session triggers `hook-stop` silently with zero errors.
+- [ ] **Live `/deliver` & `deliver-verifier` handoff**: Invoke `/deliver docs/specs/_template.md`, click **Hand off to read-only deliver-verifier**, and confirm VS Code switches to `deliver-verifier` with read-only tools and its distinct configured model.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

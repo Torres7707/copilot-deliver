@@ -1,17 +1,29 @@
+import { readFile } from 'node:fs/promises';
 import { Command, CommanderError } from 'commander';
 import { runAudit } from '../audit/index.js';
+import {
+  type ClarificationQuestion,
+  ClarificationQuestionSchema,
+  type StageCheckpointStatus,
+  StageCheckpointStatusSchema,
+  type StageNumber,
+} from '../core/checkpoint-schema.js';
 import {
   type ContractType,
   ContractTypeSchema,
   type DeliverMode,
   DeliverModeSchema,
+  type DriverType,
+  DriverTypeSchema,
 } from '../core/config.js';
 import { ConfigError, CopilotDeliverError } from '../core/errors.js';
 import { runDoctor } from '../doctor/index.js';
 import { runEvidence } from '../evidence/index.js';
+import { runCheckpoint, runHookPreTool, runHookStop } from '../hooks/index.js';
 import { runInit } from '../init/index.js';
 import { runDelivery, runWatch } from '../runner/index.js';
 import { runVerify } from '../verify/index.js';
+import { z } from 'zod';
 
 const PACKAGE_VERSION = '0.1.0';
 
@@ -35,11 +47,53 @@ function parseMode(value: string): DeliverMode {
   return parsed.data;
 }
 
-function parseDriver(value: string): 'cli' | 'mock' {
-  if (value === 'cli' || value === 'mock') {
-    return value;
+function parseDriver(value: string): DriverType {
+  if (value === 'cli') {
+    return 'copilot-cli';
   }
-  throw new ConfigError(`Invalid --driver value "${value}". Expected "cli" or "mock".`);
+  const parsed = DriverTypeSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ConfigError(
+      `Invalid --driver value "${value}". Expected one of: vscode-agent, copilot-cli, mock (alias: cli).`,
+    );
+  }
+  return parsed.data;
+}
+
+function parseStageNumber(value: string): StageNumber {
+  const num = Number.parseInt(value, 10);
+  if (String(num) !== value.trim() || (num !== 0 && num !== 1 && num !== 2 && num !== 3)) {
+    throw new ConfigError(`Invalid --stage value "${value}". Expected 0, 1, 2, or 3.`);
+  }
+  return num;
+}
+
+function parseCheckpointStatus(value: string): StageCheckpointStatus {
+  const parsed = StageCheckpointStatusSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ConfigError(
+      `Invalid --status value "${value}". Expected one of: ${StageCheckpointStatusSchema.options.join(', ')}.`,
+    );
+  }
+  return parsed.data;
+}
+
+function parseQuestionsJson(raw: string): ClarificationQuestion[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(`Invalid --questions-json payload: ${message}`, undefined, { cause: err });
+  }
+  const validated = z.array(ClarificationQuestionSchema).safeParse(parsed);
+  if (!validated.success) {
+    const summary = validated.error.issues
+      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    throw new ConfigError(`Invalid clarification questions: ${summary}`);
+  }
+  return validated.data;
 }
 
 function parsePositiveInt(value: string, flagName: string): number {
@@ -102,6 +156,12 @@ export function createProgram(): Command {
       } else {
         for (const item of report.checks) {
           process.stdout.write(`[${item.status.toUpperCase()}] ${item.name}: ${item.summary}\n`);
+        }
+        process.stdout.write('\nMode readiness:\n');
+        for (const mode of report.modes) {
+          process.stdout.write(
+            `- ${mode.id} (${mode.ready ? 'READY' : 'NOT READY'}): ${mode.summary}\n`,
+          );
         }
       }
       setExitCode(report.ok ? 0 : 1);
@@ -256,7 +316,7 @@ export function createProgram(): Command {
     .option('--cwd <dir>', 'Repository directory')
     .option('--resume <runId>', 'Resume a paused run by run ID')
     .option('--answer <text>', 'Answer to pending clarification questions')
-    .option('--driver <name>', 'Copilot driver (cli|mock)')
+    .option('--driver <name>', 'Agent driver (vscode-agent|copilot-cli|mock, alias: cli)')
     .option('--config <path>', 'Path to configuration file')
     .option('--dry-run', 'Preview stages without invoking mutating actions')
     .option('--json', 'Output JSON report')
@@ -301,7 +361,7 @@ export function createProgram(): Command {
     .option('--interval <seconds>', 'Poll interval in seconds')
     .option('--label <name>', 'GitHub Issue label to poll')
     .option('--specs-dir <dir>', 'Local specs directory to poll')
-    .option('--driver <name>', 'Copilot driver (cli|mock)')
+    .option('--driver <name>', 'Agent driver (vscode-agent|copilot-cli|mock, alias: cli)')
     .option('--config <path>', 'Path to configuration file')
     .option('--json', 'Output JSON report')
     .action(
@@ -334,6 +394,126 @@ export function createProgram(): Command {
           );
         }
         setExitCode(result.ok ? 0 : 1);
+      },
+    );
+
+  program
+    .command('hook-stop')
+    .description('Record a VS Code Agent stop-hook completion signal (always exits 0)')
+    .option('--cwd <dir>', 'Working directory')
+    .option('--run <id>', 'Run ID override')
+    .option('--json', 'Output JSON report')
+    .action(async (opts: { cwd?: string; run?: string; json?: boolean }) => {
+      try {
+        const result = await runHookStop({
+          cwd: opts.cwd,
+          runId: opts.run,
+        });
+        if (opts.json) {
+          writeJson(result);
+        } else if (!result.skipped && result.path) {
+          process.stdout.write(`Recorded stop signal: ${result.path}\n`);
+        }
+      } catch (err) {
+        if (opts.json) {
+          const message = err instanceof Error ? err.message : String(err);
+          writeJson({ ok: true, skipped: true, reason: message });
+        }
+      }
+      setExitCode(0);
+    });
+
+  program
+    .command('hook-pre-tool')
+    .description('Evaluate VS Code preToolUse safety rules for protected paths and secrets')
+    .option('--cwd <dir>', 'Working directory')
+    .option('--tool <name>', 'Tool name')
+    .option('--path <path>', 'Target file path')
+    .option('--command <cmd>', 'Shell command string')
+    .option('--json', 'Output JSON decision (default)')
+    .action(
+      async (opts: { cwd?: string; tool?: string; path?: string; command?: string }) => {
+        const result = await runHookPreTool({
+          cwd: opts.cwd,
+          tool: opts.tool,
+          path: opts.path,
+          command: opts.command,
+        });
+        writeJson(result.output);
+        setExitCode(result.exitCode);
+      },
+    );
+
+  program
+    .command('checkpoint')
+    .description('Record a stage checkpoint receipt and enforce the standalone 3-round circuit breaker')
+    .requiredOption('--run <id>', 'Run ID')
+    .requiredOption('--stage <n>', 'Stage number (0|1|2|3)')
+    .requiredOption(
+      '--status <status>',
+      'Checkpoint status (clear|needs_clarification|done|blocked|contract_conflict|failed)',
+    )
+    .option('--summary <text>', 'Concise stage summary')
+    .option('--questions-json <json>', 'JSON array of clarification questions')
+    .option('--questions-file <path>', 'Path to JSON file containing clarification questions')
+    .option('--reason <text>', 'Reason for block or contract conflict')
+    .option('--verifier-summary <text>', 'Independent Stage 3 verifier summary')
+    .option('--error <text>', 'Failure error output text')
+    .option('--error-file <path>', 'Path to file containing failure error output')
+    .option('--spec <path>', 'Path to feature specification markdown file')
+    .option('--branch <name>', 'Git branch name for BLOCKED.md context')
+    .option('--max-rounds <n>', 'Consecutive identical error limit before tripping breaker (default: 3)')
+    .option('--cwd <dir>', 'Working directory')
+    .option('--json', 'Output JSON report')
+    .action(
+      async (opts: {
+        run: string;
+        stage: string;
+        status: string;
+        summary?: string;
+        questionsJson?: string;
+        questionsFile?: string;
+        reason?: string;
+        verifierSummary?: string;
+        error?: string;
+        errorFile?: string;
+        spec?: string;
+        branch?: string;
+        maxRounds?: string;
+        cwd?: string;
+        json?: boolean;
+      }) => {
+        let questions: ClarificationQuestion[] | undefined;
+        if (opts.questionsJson) {
+          questions = parseQuestionsJson(opts.questionsJson);
+        } else if (opts.questionsFile) {
+          const raw = await readFile(opts.questionsFile, 'utf8');
+          questions = parseQuestionsJson(raw);
+        }
+
+        const result = await runCheckpoint({
+          cwd: opts.cwd,
+          runId: opts.run,
+          stage: parseStageNumber(opts.stage),
+          status: parseCheckpointStatus(opts.status),
+          summary: opts.summary,
+          questions,
+          reason: opts.reason,
+          verifierSummary: opts.verifierSummary,
+          error: opts.error,
+          errorFile: opts.errorFile,
+          specPath: opts.spec,
+          branch: opts.branch,
+          maxRounds: opts.maxRounds ? parsePositiveInt(opts.maxRounds, '--max-rounds') : undefined,
+        });
+        if (opts.json) {
+          writeJson(result);
+        } else {
+          process.stdout.write(
+            `Checkpoint recorded at ${result.path} (status=${result.checkpoint.status}${result.circuitBreakerTripped ? ', circuit-breaker=TRIPPED' : ''}).\n`,
+          );
+        }
+        setExitCode(result.exitCode);
       },
     );
 

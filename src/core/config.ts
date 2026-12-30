@@ -8,6 +8,7 @@ export const DEFAULT_CONFIG_FILENAME = '.copilot-deliver.json';
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = [
   '.copilot-deliver.json',
   'scripts/verify.sh',
+  '.github/hooks/',
   '.github/',
   'schemas/',
   'tests/e2e/',
@@ -87,6 +88,39 @@ export type CommandsConfig = z.infer<typeof CommandsConfigSchema>;
 export const RunnerRuntimeSchema = z.enum(['local', 'github-actions']);
 export type RunnerRuntime = z.infer<typeof RunnerRuntimeSchema>;
 
+export const DriverTypeSchema = z.enum(['vscode-agent', 'copilot-cli', 'mock']);
+export type DriverType = z.infer<typeof DriverTypeSchema>;
+
+export const DEFAULT_VSCODE_RUNNER_CONFIG = {
+  executable: 'code',
+  reuseWindow: true,
+  stageTimeoutSeconds: 600,
+  pollIntervalMs: 250,
+  heartbeatIntervalMs: 5000,
+};
+
+export const VsCodeRunnerConfigSchema = z.object({
+  executable: z.string().min(1).default(DEFAULT_VSCODE_RUNNER_CONFIG.executable),
+  profile: z.string().min(1).optional(),
+  reuseWindow: z.boolean().default(DEFAULT_VSCODE_RUNNER_CONFIG.reuseWindow),
+  stageTimeoutSeconds: z
+    .number()
+    .int()
+    .min(1)
+    .default(DEFAULT_VSCODE_RUNNER_CONFIG.stageTimeoutSeconds),
+  pollIntervalMs: z
+    .number()
+    .int()
+    .min(10)
+    .default(DEFAULT_VSCODE_RUNNER_CONFIG.pollIntervalMs),
+  heartbeatIntervalMs: z
+    .number()
+    .int()
+    .min(100)
+    .default(DEFAULT_VSCODE_RUNNER_CONFIG.heartbeatIntervalMs),
+});
+export type VsCodeRunnerConfig = z.infer<typeof VsCodeRunnerConfigSchema>;
+
 export const DEFAULT_RUNNER_CONFIG = {
   worktreeDir: '.copilot-deliver/worktrees',
   stateDir: '.copilot-deliver/state',
@@ -97,6 +131,8 @@ export const DEFAULT_RUNNER_CONFIG = {
   issueLabel: 'ready-for-ai',
   pollIntervalSeconds: 60,
   runtime: 'local' as const,
+  driver: 'vscode-agent' as const,
+  vscode: { ...DEFAULT_VSCODE_RUNNER_CONFIG },
 };
 
 export const RunnerConfigSchema = z.object({
@@ -113,6 +149,8 @@ export const RunnerConfigSchema = z.object({
     .min(1)
     .default(DEFAULT_RUNNER_CONFIG.pollIntervalSeconds),
   runtime: RunnerRuntimeSchema.default(DEFAULT_RUNNER_CONFIG.runtime),
+  driver: DriverTypeSchema.default(DEFAULT_RUNNER_CONFIG.driver),
+  vscode: VsCodeRunnerConfigSchema.default(() => ({ ...DEFAULT_VSCODE_RUNNER_CONFIG })),
 });
 export type RunnerConfig = z.infer<typeof RunnerConfigSchema>;
 
@@ -152,7 +190,10 @@ export const DeliverConfigSchema = z.object({
     .default(() => [...DEFAULT_PROTECTED_PATHS]),
   commands: CommandsConfigSchema.default(() => ({})),
   contract: ContractConfigSchema.default(() => ({ type: 'none' as const })),
-  runner: RunnerConfigSchema.default(() => ({ ...DEFAULT_RUNNER_CONFIG })),
+  runner: RunnerConfigSchema.default(() => ({
+    ...DEFAULT_RUNNER_CONFIG,
+    vscode: { ...DEFAULT_VSCODE_RUNNER_CONFIG },
+  })),
   evidence: EvidenceConfigSchema.default(() => ({
     outputDir: DEFAULT_EVIDENCE_CONFIG.outputDir,
     viewports: [...DEFAULT_EVIDENCE_CONFIG.viewports],

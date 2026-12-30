@@ -45,6 +45,15 @@ describe('config', () => {
     expect(config.runner.issueLabel).toBe('ready-for-ai');
     expect(config.runner.pollIntervalSeconds).toBe(60);
     expect(config.runner.runtime).toBe('local');
+    expect(config.runner.driver).toBe('vscode-agent');
+    expect(config.runner.vscode).toEqual({
+      executable: 'code',
+      reuseWindow: true,
+      stageTimeoutSeconds: 600,
+      pollIntervalMs: 250,
+      heartbeatIntervalMs: 5000,
+    });
+    expect(config.protectedPaths).toContain('.github/hooks/');
     expect(config.evidence.viewports).toEqual(['1440x900', '390x844']);
     expect(config.evidence.requireAxe).toBe(true);
     expect(config.waivers).toEqual([]);

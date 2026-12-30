@@ -22,12 +22,36 @@ function makeFakeRunner(
   const defaults: Record<string, { exitCode: number; stdout?: string; stderr?: string }> = {
     git: { exitCode: 0, stdout: 'git version 2.47.0\n' },
     gh: { exitCode: 0, stdout: 'gh version 2.65.0\n' },
+    code: { exitCode: 0, stdout: '1.151.1\n' },
     copilot: { exitCode: 0, stdout: 'copilot 1.0.0\n' },
     ...overrides,
   };
 
   return {
     async run(cmd, args): Promise<CommandResult> {
+      if (cmd === 'code' && args[0] === 'chat' && args[1] === '--help') {
+        const entry = overrides['code:chat'] ?? defaults.code;
+        if (!entry || entry.exitCode !== 0) {
+          return {
+            command: cmd,
+            args: [...args],
+            stdout: '',
+            stderr: entry?.stderr ?? 'code: not found',
+            exitCode: entry?.exitCode ?? 127,
+            durationMs: 1,
+          };
+        }
+        return {
+          command: cmd,
+          args: [...args],
+          stdout:
+            overrides['code:chat']?.stdout ??
+            'Usage: code chat [options] [prompt]\n  -m --mode <mode>  Chat mode\n',
+          stderr: '',
+          exitCode: 0,
+          durationMs: 1,
+        };
+      }
       const entry = defaults[cmd] ?? { exitCode: 127, stdout: '', stderr: `${cmd}: not found` };
       return {
         command: cmd,
@@ -149,9 +173,33 @@ describe('runDoctor', () => {
     expect(missing.ok).toBe(false);
   });
 
-  it('warns on missing copilot CLI by default with install commands and --driver mock, and fails in strict mode', async () => {
+  it('keeps vscode-ui ready and ok: true even when BOTH code and copilot CLIs are missing (strict or normal)', async () => {
     const cwd = await makeTempDir();
-    await mkdir(path.join(cwd, '.github'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'agents'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'prompts'), { recursive: true });
+    await mkdir(path.join(cwd, '.github', 'hooks'), { recursive: true });
+    await writeFile(path.join(cwd, '.github', 'agents', 'deliver.agent.md'), '---\nname: deliver\n---\n', 'utf8');
+    await writeFile(
+      path.join(cwd, '.github', 'agents', 'deliver-verifier.agent.md'),
+      '---\nname: deliver-verifier\n---\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(cwd, '.github', 'prompts', 'deliver.prompt.md'),
+      '---\nagent: deliver\n---\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(cwd, '.github', 'hooks', 'hooks.json'),
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          preToolUse: [{ type: 'command', command: 'copilot-deliver hook-pre-tool' }],
+          stop: [{ type: 'command', command: 'copilot-deliver hook-stop' }],
+        },
+      }),
+      'utf8',
+    );
     await writeFile(
       path.join(cwd, '.github', 'CODEOWNERS'),
       '.github/ @org/maintainers\nscripts/verify.sh @org/maintainers\n.copilot-deliver.json @org/maintainers\n',
@@ -166,7 +214,10 @@ describe('runDoctor', () => {
     const baseOpts = {
       cwd,
       nodeVersion: 'v22.14.0',
-      commandRunner: makeFakeRunner({ copilot: { exitCode: 127, stderr: 'not found' } }),
+      commandRunner: makeFakeRunner({
+        code: { exitCode: 127, stderr: 'not found' },
+        copilot: { exitCode: 127, stderr: 'not found' },
+      }),
       git: makeFakeGit(true),
       github: new MockGitHubClient({
         authenticated: true,
@@ -180,25 +231,46 @@ describe('runDoctor', () => {
       }),
     };
 
-    const warnReport = await runDoctor(baseOpts);
-    const warnCheck = findCheck(warnReport, 'copilot-cli');
-    expect(warnCheck.status).toBe('warn');
-    expect(warnCheck.remediation).toContain('npm install -g @github/copilot');
-    expect(warnCheck.remediation).toContain('brew install --cask copilot-cli');
-    expect(warnCheck.remediation).toContain('--driver mock');
-    expect(warnReport.ok).toBe(true);
+    const report = await runDoctor(baseOpts);
+    expect(report.ok).toBe(true);
+    expect(findCheck(report, 'vscode-cli').status).toBe('warn');
+    expect(findCheck(report, 'copilot-cli').status).toBe('skip');
+    expect(findCheck(report, 'vscode-hooks').status).toBe('pass');
+    expect(findCheck(report, 'vscode-ui-assets').status).toBe('pass');
+    expect(report.modes.find((m) => m.id === 'vscode-ui')?.ready).toBe(true);
+    expect(report.modes.find((m) => m.id === 'vscode-agent')?.ready).toBe(false);
+    expect(report.modes.find((m) => m.id === 'copilot-cli')?.ready).toBe(false);
 
+    // Even in strict mode, missing copilot stays skip and never fails doctor
     const strictReport = await runDoctor({ ...baseOpts, strict: true });
-    expect(findCheck(strictReport, 'copilot-cli').status).toBe('fail');
-    expect(strictReport.ok).toBe(false);
+    expect(findCheck(strictReport, 'copilot-cli').status).toBe('skip');
+    expect(strictReport.ok).toBe(true);
 
-    const presentReport = await runDoctor({
+    // Present code + copilot marks all 3 modes ready
+    const fullReport = await runDoctor({
       ...baseOpts,
-      strict: true,
       commandRunner: makeFakeRunner(),
     });
-    expect(findCheck(presentReport, 'copilot-cli').status).toBe('pass');
-    expect(presentReport.ok).toBe(true);
+    expect(fullReport.modes.every((m) => m.ready)).toBe(true);
+    expect(findCheck(fullReport, 'copilot-cli').status).toBe('pass');
+    expect(fullReport.ok).toBe(true);
+  });
+
+  it('fails vscode-hooks when hooks.json is malformed JSON or missing required fields', async () => {
+    const cwd = await makeTempDir();
+    await mkdir(path.join(cwd, '.github', 'hooks'), { recursive: true });
+    await writeFile(path.join(cwd, '.github', 'hooks', 'hooks.json'), '{ bad', 'utf8');
+
+    const badReport = await runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      commandRunner: makeFakeRunner(),
+      git: makeFakeGit(true),
+      github: new MockGitHubClient({ authenticated: true }),
+    });
+    expect(findCheck(badReport, 'vscode-hooks').status).toBe('fail');
+    expect(badReport.modes.find((m) => m.id === 'vscode-ui')?.ready).toBe(false);
+    expect(badReport.ok).toBe(false);
   });
 
   it('checks gh missing (fail), unauthenticated (warn), and authenticated (pass)', async () => {
@@ -459,13 +531,16 @@ describe('runDoctor', () => {
     for (const check of validReport.checks) {
       expected[check.status] += 1;
     }
-    expect(validReport.checks).toHaveLength(8);
+    expect(validReport.checks).toHaveLength(11);
     expect(validReport.checks.map((c) => c.id)).toEqual([
       'node-version',
       'git',
+      'vscode-cli',
       'gh',
       'copilot-cli',
       'git-repo',
+      'vscode-hooks',
+      'vscode-ui-assets',
       'branch-protection',
       'codeowners',
       'config',

@@ -3,12 +3,24 @@ import { access, lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/prom
 import path from 'node:path';
 import { type AuditReport, runAudit } from '../audit/index.js';
 import {
+  type AgentDriver,
+  type AgentInvocationResult,
+  CliCopilotDriver,
+  MockCopilotDriver,
+  VsCodeAgentDriver,
+} from '../core/agent-driver.js';
+import {
+  type Stage0Verdict,
+  Stage0VerdictSchema,
+  StopSignalSchema,
+} from '../core/checkpoint-schema.js';
+import {
   DEFAULT_CONFIG_FILENAME,
   type DeliverConfig,
+  type DriverType,
   createDefaultConfig,
   loadConfig,
 } from '../core/config.js';
-import { CliCopilotDriver, MockCopilotDriver } from '../core/copilot-driver.js';
 import { ConfigError, ExternalToolError, TrustBoundaryError } from '../core/errors.js';
 import { NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient, type GitClient } from '../core/git.js';
@@ -292,20 +304,121 @@ async function hashPathRecursive(
   }
 }
 
+function isHandshakeIpcPath(relPath: string): boolean {
+  const normalized = relPath.replaceAll('\\', '/').replace(/^\.?\//, '');
+  return (
+    normalized === '.copilot-deliver/stages' ||
+    normalized.startsWith('.copilot-deliver/stages/') ||
+    normalized === '.copilot-deliver/signals' ||
+    normalized.startsWith('.copilot-deliver/signals/')
+  );
+}
+
 async function snapshotWorktreeState(
   git: GitClient,
   worktreePath: string,
 ): Promise<{ status: string[]; hashes: Map<string, string> }> {
-  const status = await git.getStatusPorcelain(worktreePath);
+  const rawStatus = await git.getStatusPorcelain(worktreePath);
+  const status: string[] = [];
   const hashes = new Map<string, string>();
-  for (const entry of status) {
+  for (const entry of rawStatus) {
     const relPath = extractPorcelainPath(entry);
-    if (!relPath) {
+    if (!relPath || isHandshakeIpcPath(relPath)) {
       continue;
     }
+    status.push(entry);
     await hashPathRecursive(worktreePath, relPath, hashes);
   }
   return { status, hashes };
+}
+
+function resolveDefaultDriver(
+  requested: DriverType | 'cli' | undefined,
+  config: DeliverConfig,
+  commandRunner: NodeCommandRunner | RunOptions['commandRunner'],
+): AgentDriver {
+  const normalized: DriverType =
+    requested === 'cli' ? 'copilot-cli' : (requested ?? config.runner.driver);
+  switch (normalized) {
+    case 'mock':
+      return new MockCopilotDriver();
+    case 'copilot-cli':
+      return new CliCopilotDriver(commandRunner);
+    case 'vscode-agent':
+    default:
+      return new VsCodeAgentDriver(commandRunner, config.runner.vscode);
+  }
+}
+
+function parseStage0FromResult(result: AgentInvocationResult): Stage0Verdict {
+  if (result.checkpoint) {
+    if (result.checkpoint.status === 'clear') {
+      return Stage0VerdictSchema.parse({
+        status: 'clear',
+        summary: result.checkpoint.summary,
+        ...(result.checkpoint.blindspots ? { blindspots: result.checkpoint.blindspots } : {}),
+        ...(result.checkpoint.risks ? { risks: result.checkpoint.risks } : {}),
+      });
+    }
+    if (result.checkpoint.status === 'needs_clarification') {
+      return Stage0VerdictSchema.parse({
+        status: 'needs_clarification',
+        summary: result.checkpoint.summary,
+        questions: result.checkpoint.questions,
+        ...(result.checkpoint.blindspots ? { blindspots: result.checkpoint.blindspots } : {}),
+        ...(result.checkpoint.risks ? { risks: result.checkpoint.risks } : {}),
+      });
+    }
+    if (result.checkpoint.status === 'done') {
+      return Stage0VerdictSchema.parse({
+        status: 'clear',
+        summary: result.checkpoint.summary,
+      });
+    }
+  }
+  return parseStage0Verdict(result.stdout);
+}
+
+function detectConflictFromResult(
+  result: AgentInvocationResult,
+): ReturnType<typeof detectContractConflict> {
+  if (result.checkpoint?.status === 'contract_conflict') {
+    const reason = result.checkpoint.reason ?? result.checkpoint.summary;
+    return {
+      reason,
+      rawMatch: JSON.stringify(result.checkpoint),
+    };
+  }
+  return detectContractConflict(`${result.stdout}\n${result.stderr}`);
+}
+
+function extractVerifierSummaryFromOutput(result: AgentInvocationResult): string {
+  if (result.checkpoint?.verifierSummary) {
+    return result.checkpoint.verifierSummary.trim();
+  }
+  if (result.checkpoint?.summary) {
+    return result.checkpoint.summary.trim();
+  }
+  const trimmed = result.stdout.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const stopParsed = StopSignalSchema.safeParse(parsed);
+    if (stopParsed.success) {
+      if (stopParsed.data.reason) {
+        return stopParsed.data.reason.trim();
+      }
+      if (typeof stopParsed.data.hookPayload === 'string') {
+        return stopParsed.data.hookPayload.trim();
+      }
+      return `Verifier completed (stop signal received for run ${stopParsed.data.runId}).`;
+    }
+  } catch {
+    // Plain-text verifier output.
+  }
+  return trimmed;
 }
 
 function snapshotsMatch(
@@ -350,11 +463,6 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   const git = options.git ?? new ExecGitClient(commandRunner);
   const github = options.github ?? new GhCliGitHubClient(commandRunner);
   const runtime = options.runtime ?? new LocalWorktreeRuntime(git);
-  const copilotDriver =
-    options.copilotDriver ??
-    (options.driver === 'mock'
-      ? new MockCopilotDriver()
-      : new CliCopilotDriver(commandRunner));
   const runVerifyFn = options.runVerifyFn ?? runVerify;
   const runAuditFn = options.runAuditFn ?? runAudit;
   const runEvidenceFn = options.runEvidenceFn ?? runEvidence;
@@ -364,6 +472,8 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   }
   const repoRoot = await git.getRepoRoot(cwd);
   const config = await loadEffectiveConfig(repoRoot, options.configPath);
+  const copilotDriver =
+    options.copilotDriver ?? resolveDefaultDriver(options.driver, config, commandRunner);
   const resolved = await resolveSpecInput(cwd, repoRoot, options.input, github);
   const stateDir = config.runner.stateDir;
 
@@ -378,6 +488,20 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     state = {
       ...existing,
       status: 'running',
+      ...(options.answer
+        ? {
+            resolvedAnswers: [
+              ...(existing.resolvedAnswers ?? []),
+              {
+                answer: options.answer,
+                answeredAt: nowIso(),
+                ...(existing.questions && existing.questions.length > 0
+                  ? { questions: existing.questions }
+                  : {}),
+              },
+            ],
+          }
+        : {}),
       updatedAt: nowIso(),
     };
   } else {
@@ -404,17 +528,25 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
 
   // Dry run skips worktree creation, commits, pushes, comments, and PRs.
   if (options.dryRun) {
+    const resumeSessionId =
+      copilotDriver.kind === 'vscode-agent' ? undefined : state.sessionId;
     const stage0Prompt = buildStage0Prompt({
       spec: resolved.spec,
+      runId: state.runId,
+      specPath: resolved.localSpecPath,
       priorQuestions: state.questions,
       answer: options.answer,
     });
     const stage0Result = await copilotDriver.invoke({
       prompt: stage0Prompt,
       cwd: repoRoot,
+      mode: 'agent',
+      ...(resolved.localSpecPath ? { addFiles: [resolved.localSpecPath] } : {}),
       model: config.runner.implementerModel,
+      runId: state.runId,
+      stage: 0,
       silent: true,
-      resumeSessionId: state.sessionId,
+      resumeSessionId,
     });
     state.sessionId = stage0Result.sessionId ?? state.sessionId;
     if (stage0Result.exitCode !== 0) {
@@ -423,14 +555,14 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
         { command: stage0Result.command, exitCode: stage0Result.exitCode, stderr: stage0Result.stderr },
       );
     }
-    const conflict = detectContractConflict(`${stage0Result.stdout}\n${stage0Result.stderr}`);
+    const conflict = detectConflictFromResult(stage0Result);
     if (conflict) {
       state.status = 'blocked';
       state.blockerReason = conflict.reason;
       state.lastErrorFingerprint = fingerprintError(conflict.reason);
       return { ok: false, status: 'blocked', state };
     }
-    const verdict = parseStage0Verdict(stage0Result.stdout);
+    const verdict = parseStage0FromResult(stage0Result);
     if (verdict.status === 'needs_clarification') {
       state.status = 'awaiting_clarification';
       state.questions = verdict.questions ?? [];
@@ -534,21 +666,29 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   state.stage = 'stage-0-disambiguate';
   await persistState();
 
+  const stage0ResumeSessionId =
+    copilotDriver.kind === 'vscode-agent' ? undefined : state.sessionId;
   const stage0Prompt = buildStage0Prompt({
     spec: resolved.spec,
+    runId: state.runId,
+    specPath,
     priorQuestions: state.questions,
     answer: options.answer,
   });
   const stage0Result = await copilotDriver.invoke({
     prompt: stage0Prompt,
     cwd: worktree.path,
+    mode: 'agent',
+    addFiles: [specPath],
     model: config.runner.implementerModel,
+    runId: state.runId,
+    stage: 0,
     silent: true,
-    resumeSessionId: state.sessionId,
+    resumeSessionId: stage0ResumeSessionId,
   });
   state.sessionId = stage0Result.sessionId ?? state.sessionId;
 
-  const stage0Conflict = detectContractConflict(`${stage0Result.stdout}\n${stage0Result.stderr}`);
+  const stage0Conflict = detectConflictFromResult(stage0Result);
   if (stage0Conflict) {
     return escalateBlocker({
       stage: 'stage-0-disambiguate',
@@ -566,7 +706,7 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     );
   }
 
-  const verdict = parseStage0Verdict(stage0Result.stdout);
+  const verdict = parseStage0FromResult(stage0Result);
   if (verdict.status === 'needs_clarification') {
     const questions = verdict.questions ?? [];
     state.questions = questions;
@@ -626,14 +766,18 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     }
   }
 
-  const stage1Prompt = buildStage1Prompt({ spec: resolved.spec, specPath });
+  const stage1Prompt = buildStage1Prompt({ spec: resolved.spec, specPath, runId: state.runId });
   const stage1Result = await copilotDriver.invoke({
     prompt: stage1Prompt,
     cwd: worktree.path,
+    mode: 'agent',
+    addFiles: [specPath],
     model: config.runner.implementerModel,
+    runId: state.runId,
+    stage: 1,
     silent: true,
   });
-  const stage1Conflict = detectContractConflict(`${stage1Result.stdout}\n${stage1Result.stderr}`);
+  const stage1Conflict = detectConflictFromResult(stage1Result);
   if (stage1Conflict) {
     return escalateBlocker({
       stage: 'stage-1-contract-tests',
@@ -664,6 +808,7 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     const stage2Prompt = buildStage2Prompt({
       spec: resolved.spec,
       specPath,
+      runId: state.runId,
       round: state.repairRound,
       failureFeedback: lastFailureText,
       errorFingerprint: state.lastErrorFingerprint,
@@ -673,13 +818,15 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     const stage2Result = await copilotDriver.invoke({
       prompt: stage2Prompt,
       cwd: worktree.path,
+      mode: 'agent',
+      addFiles: [specPath],
       model: config.runner.implementerModel,
+      runId: state.runId,
+      stage: 2,
       silent: true,
     });
 
-    const stage2Conflict = detectContractConflict(
-      `${stage2Result.stdout}\n${stage2Result.stderr}`,
-    );
+    const stage2Conflict = detectConflictFromResult(stage2Result);
     if (stage2Conflict) {
       return escalateBlocker({
         stage: 'stage-2-implement',
@@ -688,6 +835,12 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
         errorOutput: stage2Conflict.rawMatch,
         fingerprint: fingerprintError(stage2Conflict.reason),
       });
+    }
+    if (stage2Result.exitCode !== 0) {
+      throw new ExternalToolError(
+        `Stage 2 Copilot invocation failed: ${stage2Result.stderr.trim() || stage2Result.stdout.trim() || `exit ${stage2Result.exitCode}`}`,
+        { command: stage2Result.command, exitCode: stage2Result.exitCode, stderr: stage2Result.stderr },
+      );
     }
 
     lastVerifyReport = await runVerifyFn({
@@ -781,12 +934,17 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
   });
 
   // Fresh context invocation: never pass resumeSessionId to the independent Verifier.
+  const verifierAddFiles = [specPath, evidenceResult.manifestPath];
   const verifierResult = await copilotDriver.invoke({
     prompt: verifierPrompt,
     cwd: worktree.path,
+    mode: 'deliver-verifier',
     agent: 'deliver-verifier',
+    addFiles: verifierAddFiles,
     model: config.runner.verifierModel,
     denyTools: [...READ_ONLY_DENY_TOOLS],
+    runId: state.runId,
+    stage: 3,
     silent: true,
   });
 
@@ -815,7 +973,7 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     });
   }
 
-  const verifierSummary = verifierResult.stdout.trim();
+  const verifierSummary = extractVerifierSummaryFromOutput(verifierResult);
   const prBody = buildPrBody({
     spec: resolved.spec,
     runId: state.runId,

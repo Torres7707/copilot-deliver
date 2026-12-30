@@ -8,6 +8,8 @@ import { detectProject } from './detect.js';
 import {
   COPILOT_INSTRUCTIONS_PATH,
   VERIFY_SCRIPT_PATH,
+  VSCODE_RECOMMENDED_SETTINGS_PATH,
+  VSCODE_SETTINGS_PATH,
   buildManagedFiles,
   hasManagedInstructionsMarkers,
   mergeCopilotInstructions,
@@ -97,10 +99,51 @@ export async function planInit(options: InitOptions): Promise<InitPlan> {
   const force = options.force === true;
   const { files, copilotInstructionsFencedBlock } = buildManagedFiles(detection);
   const actions: InitFileAction[] = [];
+  const warnings: string[] = [...detection.warnings];
 
   for (const file of files) {
     const targetPath = path.join(cwd, file.path);
     const existing = await readExistingText(targetPath);
+
+    if (file.path === VSCODE_SETTINGS_PATH && existing !== null) {
+      if (existing === file.content) {
+        actions.push({
+          path: file.path,
+          action: 'skip',
+          reason: 'Existing .vscode/settings.json already matches recommended copilot-deliver settings',
+        });
+        continue;
+      }
+
+      const recommendedPath = path.join(cwd, VSCODE_RECOMMENDED_SETTINGS_PATH);
+      const existingRecommended = await readExistingText(recommendedPath);
+      if (existingRecommended === null) {
+        actions.push({
+          path: VSCODE_RECOMMENDED_SETTINGS_PATH,
+          action: 'create',
+          reason:
+            'Preserve existing .vscode/settings.json and write recommended safe terminal auto-approve settings separately',
+          content: file.content,
+        });
+      } else if (force) {
+        actions.push({
+          path: VSCODE_RECOMMENDED_SETTINGS_PATH,
+          action: 'update',
+          reason: `Overwrite ${VSCODE_RECOMMENDED_SETTINGS_PATH} (--force) while preserving ${VSCODE_SETTINGS_PATH}`,
+          content: file.content,
+        });
+      } else {
+        actions.push({
+          path: VSCODE_RECOMMENDED_SETTINGS_PATH,
+          action: 'skip',
+          reason: `${VSCODE_RECOMMENDED_SETTINGS_PATH} already exists (use --force to refresh)`,
+        });
+      }
+      warnings.push(
+        `Existing ${VSCODE_SETTINGS_PATH} was preserved. Review and merge safe terminal auto-approve keys from ${VSCODE_RECOMMENDED_SETTINGS_PATH}.`,
+      );
+      continue;
+    }
 
     if (file.path === COPILOT_INSTRUCTIONS_PATH) {
       if (existing === null) {
@@ -163,7 +206,7 @@ export async function planInit(options: InitOptions): Promise<InitPlan> {
     packageManager: detection.packageManager,
     contractType: detection.contract.type,
     actions,
-    warnings: detection.warnings,
+    warnings,
   };
 }
 

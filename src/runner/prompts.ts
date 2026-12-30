@@ -19,6 +19,8 @@ export interface ContractConflictInfo {
 
 export interface Stage0PromptInput {
   spec: ParsedSpec;
+  runId?: string;
+  specPath?: string;
   priorQuestions?: ClarificationQuestion[];
   answer?: string;
 }
@@ -26,11 +28,13 @@ export interface Stage0PromptInput {
 export interface Stage1PromptInput {
   spec: ParsedSpec;
   specPath: string;
+  runId?: string;
 }
 
 export interface Stage2PromptInput {
   spec: ParsedSpec;
   specPath: string;
+  runId?: string;
   round: number;
   failureFeedback?: string;
   errorFingerprint?: string;
@@ -39,6 +43,7 @@ export interface Stage2PromptInput {
 
 export interface Stage3VerifierPromptInput {
   spec: ParsedSpec;
+  runId?: string;
   evidence: EvidenceResult;
   verifyReport: VerifyReport;
   auditReport: AuditReport;
@@ -120,11 +125,22 @@ export function buildStage0Prompt(input: Stage0PromptInput): string {
     'If a frozen backend/schema contract directly conflicts with the spec, output `CONTRACT_CONFLICT: <reason>`.',
   );
 
+  if (input.runId) {
+    sections.push(
+      '',
+      '## Checkpoint Completion Command',
+      `When finished, record your Stage 0 verdict with:`,
+      `- Clear: \`copilot-deliver checkpoint --run ${input.runId} --stage 0 --status clear --summary "<summary>"${input.specPath ? ` --spec ${input.specPath}` : ''}\``,
+      `- Clarification needed: \`copilot-deliver checkpoint --run ${input.runId} --stage 0 --status needs_clarification --summary "<summary>" --questions-json '<json>'\``,
+      `- Contract conflict: \`copilot-deliver checkpoint --run ${input.runId} --stage 0 --status contract_conflict --reason "<reason>"${input.specPath ? ` --spec ${input.specPath}` : ''}\``,
+    );
+  }
+
   return sections.join('\n');
 }
 
 export function buildStage1Prompt(input: Stage1PromptInput): string {
-  return [
+  const lines = [
     'Use the `deliver-implement-guard` skill for Stage 1 (failing acceptance tests).',
     `Write failing acceptance tests annotated with every acceptance criterion ID for spec \`${input.spec.slug}\` (source: \`${input.specPath}\`).`,
     '',
@@ -141,7 +157,18 @@ export function buildStage1Prompt(input: Stage1PromptInput): string {
     '',
     '### Specification',
     input.spec.raw.trim(),
-  ].join('\n');
+  ];
+
+  if (input.runId) {
+    lines.push(
+      '',
+      '## Checkpoint Completion Command',
+      `When finished, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 1 --status done --summary "<tests added>" --spec ${input.specPath}\``,
+      `If blocked by a contract conflict, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 1 --status contract_conflict --reason "<reason>" --spec ${input.specPath}\``,
+    );
+  }
+
+  return lines.join('\n');
 }
 
 export function buildStage2Prompt(input: Stage2PromptInput): string {
@@ -177,6 +204,15 @@ export function buildStage2Prompt(input: Stage2PromptInput): string {
     for (const repair of input.attemptedRepairs) {
       sections.push(`- Round ${repair.round} (\`${repair.fingerprint}\`): ${repair.summary}`);
     }
+  }
+
+  if (input.runId) {
+    sections.push(
+      '',
+      '## Checkpoint Completion Command',
+      `When finished, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 2 --status done --summary "<summary>" --spec ${input.specPath}\``,
+      `If blocked by a contract conflict, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 2 --status contract_conflict --reason "<reason>" --spec ${input.specPath}\``,
+    );
   }
 
   return sections.join('\n');

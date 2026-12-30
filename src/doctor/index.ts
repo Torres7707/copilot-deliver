@@ -6,6 +6,15 @@ import { ExecGitClient, type GitClient } from '../core/git.js';
 import { GhCliGitHubClient, type GitHubClient } from '../core/github-client.js';
 
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'skip';
+export type DoctorModeId = 'vscode-ui' | 'vscode-agent' | 'copilot-cli';
+
+export interface DoctorModeReadiness {
+  id: DoctorModeId;
+  label: string;
+  ready: boolean;
+  summary: string;
+  missingChecks: string[];
+}
 
 export interface DoctorOptions {
   cwd?: string;
@@ -29,6 +38,7 @@ export interface DoctorReport {
   ok: boolean;
   cwd: string;
   checks: DoctorCheckItem[];
+  modes: DoctorModeReadiness[];
   summary: {
     pass: number;
     warn: number;
@@ -44,6 +54,13 @@ const CRITICAL_CODEOWNERS_PATHS: ReadonlyArray<{ label: string; probePath: strin
   { label: 'scripts/verify.sh', probePath: 'scripts/verify.sh' },
   { label: '.copilot-deliver.json', probePath: '.copilot-deliver.json' },
 ];
+const VSCODE_HOOKS_PATH = '.github/hooks/hooks.json';
+const VSCODE_UI_ASSETS = [
+  '.github/agents/deliver.agent.md',
+  '.github/agents/deliver-verifier.agent.md',
+  '.github/prompts/deliver.prompt.md',
+  VSCODE_HOOKS_PATH,
+] as const;
 
 interface CodeownersRule {
   pattern: string;
@@ -240,6 +257,53 @@ async function checkGitCli(runner: CommandRunner, cwd: string): Promise<DoctorCh
   };
 }
 
+async function checkVsCodeCli(runner: CommandRunner, cwd: string): Promise<DoctorCheckItem> {
+  const versionResult = await runner.run('code', ['--version'], { cwd });
+  if (versionResult.exitCode !== 0) {
+    return {
+      id: 'vscode-cli',
+      name: 'VS Code CLI (code)',
+      status: 'warn',
+      summary:
+        'VS Code CLI (code) is not available on PATH (required for vscode-agent auto-runner; vscode-ui mode still works)',
+      remediation:
+        'Open VS Code and run "Shell Command: Install \'code\' command in PATH" from the Command Palette to enable vscode-agent auto-runner.',
+      details: {
+        exitCode: versionResult.exitCode,
+        stderr: versionResult.stderr.trim() || undefined,
+      },
+    };
+  }
+
+  const versionLine = firstLine(versionResult.stdout);
+  const helpResult = await runner.run('code', ['chat', '--help'], { cwd });
+  const supportsMode = helpResult.exitCode === 0 && helpResult.stdout.includes('--mode');
+
+  if (supportsMode) {
+    return {
+      id: 'vscode-cli',
+      name: 'VS Code CLI (code)',
+      status: 'pass',
+      summary: `${versionLine || 'VS Code'} supports \`code chat --mode\``,
+      details: { version: versionLine || undefined, supportsChatMode: true },
+    };
+  }
+
+  return {
+    id: 'vscode-cli',
+    name: 'VS Code CLI (code)',
+    status: 'warn',
+    summary: `${versionLine || 'VS Code'} does not advertise \`code chat --mode\` (vscode-ui mode still works)`,
+    remediation:
+      'Upgrade Visual Studio Code to a version whose `code chat --help` supports `--mode`, or use pure VS Code Agent UI mode (`/deliver`).',
+    details: {
+      version: versionLine || undefined,
+      supportsChatMode: false,
+      chatHelpExitCode: helpResult.exitCode,
+    },
+  };
+}
+
 async function checkGhCli(
   runner: CommandRunner,
   github: GitHubClient,
@@ -295,36 +359,29 @@ async function checkGhCli(
   };
 }
 
-async function checkCopilotCli(
-  runner: CommandRunner,
-  cwd: string,
-  strict: boolean,
-): Promise<DoctorCheckItem> {
+async function checkCopilotCli(runner: CommandRunner, cwd: string): Promise<DoctorCheckItem> {
   const result = await runner.run('copilot', ['--version'], { cwd });
   const versionLine = firstLine(result.stdout);
 
   if (result.exitCode === 0) {
     return {
       id: 'copilot-cli',
-      name: 'GitHub Copilot CLI',
+      name: 'GitHub Copilot CLI (optional)',
       status: 'pass',
-      summary: versionLine || 'copilot CLI is available',
-      details: { version: versionLine || undefined, exitCode: result.exitCode },
+      summary: `${versionLine || 'copilot CLI'} available (optional secondary driver)`,
+      details: { version: versionLine || undefined, optional: true, exitCode: result.exitCode },
     };
   }
 
   return {
     id: 'copilot-cli',
-    name: 'GitHub Copilot CLI',
-    status: strict ? 'fail' : 'warn',
-    summary: strict
-      ? 'GitHub Copilot CLI (copilot) is not available on PATH (strict mode)'
-      : 'GitHub Copilot CLI (copilot) is not available on PATH',
-    remediation:
-      'Install via `npm install -g @github/copilot` or `brew install --cask copilot-cli`. For offline testing without Copilot CLI, run with `--driver mock`.',
+    name: 'GitHub Copilot CLI (optional)',
+    status: 'skip',
+    summary:
+      'Optional GitHub Copilot CLI (copilot) is not installed; primary workflows use vscode-ui or vscode-agent',
     details: {
+      optional: true,
       exitCode: result.exitCode,
-      strict,
       stderr: result.stderr.trim() || undefined,
     },
   };
@@ -367,6 +424,133 @@ async function checkGitRepo(
   };
 }
 
+async function checkVsCodeHooks(cwd: string): Promise<DoctorCheckItem> {
+  const fullPath = path.join(cwd, VSCODE_HOOKS_PATH);
+  let raw: string;
+  try {
+    raw = await readFile(fullPath, 'utf8');
+  } catch (err) {
+    if (isEnoentError(err)) {
+      return {
+        id: 'vscode-hooks',
+        name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
+        status: 'warn',
+        summary: `${VSCODE_HOOKS_PATH} not found (project not yet initialized)`,
+        remediation:
+          'Run `copilot-deliver init` to scaffold `.github/hooks/hooks.json` with preToolUse and stop hooks.',
+        details: { path: VSCODE_HOOKS_PATH, exists: false },
+      };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      id: 'vscode-hooks',
+      name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
+      status: 'fail',
+      summary: `Unable to read ${VSCODE_HOOKS_PATH}: ${message}`,
+      remediation: `Ensure ${VSCODE_HOOKS_PATH} is readable valid JSON.`,
+      details: { path: VSCODE_HOOKS_PATH, error: message },
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      id: 'vscode-hooks',
+      name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
+      status: 'fail',
+      summary: `${VSCODE_HOOKS_PATH} contains invalid JSON: ${message}`,
+      remediation: `Fix JSON syntax in ${VSCODE_HOOKS_PATH} or regenerate with \`copilot-deliver init --force\`.`,
+      details: { path: VSCODE_HOOKS_PATH, error: message },
+    };
+  }
+
+  const record =
+    typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const hooks =
+    record && typeof record.hooks === 'object' && record.hooks !== null && !Array.isArray(record.hooks)
+      ? (record.hooks as Record<string, unknown>)
+      : null;
+  const hasVersion = record?.version === 1;
+  const hasPreToolUse = Array.isArray(hooks?.preToolUse) && hooks.preToolUse.length > 0;
+  const hasStop = Array.isArray(hooks?.stop) && hooks.stop.length > 0;
+
+  if (hasVersion && hasPreToolUse && hasStop) {
+    return {
+      id: 'vscode-hooks',
+      name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
+      status: 'pass',
+      summary: `${VSCODE_HOOKS_PATH} configures version 1 preToolUse and stop hooks`,
+      details: { path: VSCODE_HOOKS_PATH, version: 1, preToolUse: true, stop: true },
+    };
+  }
+
+  const missing: string[] = [];
+  if (!hasVersion) {
+    missing.push('version: 1');
+  }
+  if (!hasPreToolUse) {
+    missing.push('hooks.preToolUse');
+  }
+  if (!hasStop) {
+    missing.push('hooks.stop');
+  }
+  return {
+    id: 'vscode-hooks',
+    name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
+    status: 'fail',
+    summary: `${VSCODE_HOOKS_PATH} is missing required field(s): ${missing.join(', ')}`,
+    remediation: `Update ${VSCODE_HOOKS_PATH} to declare version 1 with non-empty hooks.preToolUse and hooks.stop arrays.`,
+    details: { path: VSCODE_HOOKS_PATH, missing },
+  };
+}
+
+async function checkVsCodeUiAssets(
+  cwd: string,
+  hooksCheck: DoctorCheckItem,
+): Promise<DoctorCheckItem> {
+  const missing: string[] = [];
+  for (const relPath of VSCODE_UI_ASSETS) {
+    if (!(await checkFileExists(path.join(cwd, relPath)))) {
+      missing.push(relPath);
+    }
+  }
+
+  if (missing.length === 0 && hooksCheck.status !== 'fail') {
+    return {
+      id: 'vscode-ui-assets',
+      name: 'VS Code Agent UI assets',
+      status: 'pass',
+      summary: 'All /deliver UI assets (agents, prompt, hooks.json) are present',
+      details: { assets: [...VSCODE_UI_ASSETS], missing: [] },
+    };
+  }
+
+  if (missing.length > 0) {
+    return {
+      id: 'vscode-ui-assets',
+      name: 'VS Code Agent UI assets',
+      status: 'warn',
+      summary: `Missing VS Code Agent UI asset(s): ${missing.join(', ')}`,
+      remediation: 'Run `copilot-deliver init` to scaffold `.github/` agents, prompt, and hooks.',
+      details: { assets: [...VSCODE_UI_ASSETS], missing },
+    };
+  }
+
+  return {
+    id: 'vscode-ui-assets',
+    name: 'VS Code Agent UI assets',
+    status: 'warn',
+    summary: 'VS Code Agent UI files exist, but `.github/hooks/hooks.json` failed validation',
+    remediation: `Fix ${VSCODE_HOOKS_PATH} or run \`copilot-deliver init --force\`.`,
+    details: { assets: [...VSCODE_UI_ASSETS], missing: [] },
+  };
+}
+
 async function checkBranchProtection(
   github: GitHubClient,
   cwd: string,
@@ -374,9 +558,7 @@ async function checkBranchProtection(
   ghAuthenticated: boolean,
 ): Promise<DoctorCheckItem> {
   if (!inGitRepo || !ghAuthenticated) {
-    const reason = !inGitRepo
-      ? 'not inside a git repository'
-      : 'gh CLI is not authenticated';
+    const reason = !inGitRepo ? 'not inside a git repository' : 'gh CLI is not authenticated';
     return {
       id: 'branch-protection',
       name: 'Branch protection (main)',
@@ -475,7 +657,10 @@ async function checkCodeowners(cwd: string): Promise<DoctorCheckItem> {
       summary: 'No CODEOWNERS file found (.github/CODEOWNERS, CODEOWNERS, or docs/CODEOWNERS)',
       remediation:
         'Run `copilot-deliver init` to scaffold `.github/CODEOWNERS` protecting critical paths.',
-      details: { checkedPaths: [...CODEOWNERS_CANDIDATES], uncoveredPaths: CRITICAL_CODEOWNERS_PATHS.map((entry) => entry.label) },
+      details: {
+        checkedPaths: [...CODEOWNERS_CANDIDATES],
+        uncoveredPaths: CRITICAL_CODEOWNERS_PATHS.map((entry) => entry.label),
+      },
     };
   }
 
@@ -516,11 +701,12 @@ async function checkConfig(cwd: string): Promise<DoctorCheckItem> {
       id: 'config',
       name: `Configuration (${DEFAULT_CONFIG_FILENAME})`,
       status: 'pass',
-      summary: `Valid configuration loaded (mode=${config.mode}, contract=${config.contract.type})`,
+      summary: `Valid configuration loaded (mode=${config.mode}, contract=${config.contract.type}, driver=${config.runner.driver})`,
       details: {
         path: DEFAULT_CONFIG_FILENAME,
         mode: config.mode,
         contractType: config.contract.type,
+        driver: config.runner.driver,
       },
     };
   } catch (err) {
@@ -548,19 +734,78 @@ async function checkConfig(cwd: string): Promise<DoctorCheckItem> {
   }
 }
 
+function buildModeReadiness(checks: readonly DoctorCheckItem[]): DoctorModeReadiness[] {
+  const byId = new Map(checks.map((item) => [item.id, item]));
+  const statusOf = (id: string): DoctorCheckStatus => byId.get(id)?.status ?? 'fail';
+
+  const uiMissing: string[] = [];
+  if (statusOf('node-version') !== 'pass') uiMissing.push('node-version');
+  if (statusOf('git') !== 'pass') uiMissing.push('git');
+  if (statusOf('vscode-hooks') === 'fail') uiMissing.push('vscode-hooks');
+  if (statusOf('vscode-ui-assets') !== 'pass') uiMissing.push('vscode-ui-assets');
+
+  const agentMissing: string[] = [];
+  if (statusOf('node-version') !== 'pass') agentMissing.push('node-version');
+  if (statusOf('git') !== 'pass') agentMissing.push('git');
+  if (statusOf('vscode-cli') !== 'pass') agentMissing.push('vscode-cli');
+  if (statusOf('gh') !== 'pass') agentMissing.push('gh');
+  if (statusOf('vscode-hooks') !== 'pass') agentMissing.push('vscode-hooks');
+
+  const cliMissing: string[] = [];
+  if (statusOf('node-version') !== 'pass') cliMissing.push('node-version');
+  if (statusOf('git') !== 'pass') cliMissing.push('git');
+  if (statusOf('copilot-cli') !== 'pass') cliMissing.push('copilot-cli');
+  if (statusOf('gh') !== 'pass') cliMissing.push('gh');
+
+  return [
+    {
+      id: 'vscode-ui',
+      label: 'VS Code Agent UI Only (/deliver + handoffs)',
+      ready: uiMissing.length === 0,
+      summary:
+        uiMissing.length === 0
+          ? 'Ready for /deliver inside VS Code Agent UI without external CLI runners'
+          : `Missing: ${uiMissing.join(', ')}`,
+      missingChecks: uiMissing,
+    },
+    {
+      id: 'vscode-agent',
+      label: 'Local Auto-Runner (code chat)',
+      ready: agentMissing.length === 0,
+      summary:
+        agentMissing.length === 0
+          ? 'Ready for automated `copilot-deliver run` / `watch` via VS Code `code chat`'
+          : `Missing: ${agentMissing.join(', ')}`,
+      missingChecks: agentMissing,
+    },
+    {
+      id: 'copilot-cli',
+      label: 'Optional Headless Copilot CLI',
+      ready: cliMissing.length === 0,
+      summary:
+        cliMissing.length === 0
+          ? 'Ready for optional `--driver copilot-cli` headless execution'
+          : `Not ready (optional): ${cliMissing.join(', ')}`,
+      missingChecks: cliMissing,
+    },
+  ];
+}
+
 export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> {
   const cwd = path.resolve(options?.cwd ?? process.cwd());
   const runner = options?.commandRunner ?? new NodeCommandRunner();
   const git = options?.git ?? new ExecGitClient(runner);
   const github = options?.github ?? new GhCliGitHubClient(runner);
   const nodeVersion = options?.nodeVersion ?? process.version;
-  const strict = options?.strict === true;
 
   const nodeCheck = checkNodeVersion(nodeVersion);
   const gitCheck = await checkGitCli(runner, cwd);
+  const vscodeCliCheck = await checkVsCodeCli(runner, cwd);
   const ghResult = await checkGhCli(runner, github, cwd);
-  const copilotCheck = await checkCopilotCli(runner, cwd, strict);
+  const copilotCheck = await checkCopilotCli(runner, cwd);
   const gitRepoResult = await checkGitRepo(git, cwd);
+  const vscodeHooksCheck = await checkVsCodeHooks(cwd);
+  const vscodeUiAssetsCheck = await checkVsCodeUiAssets(cwd, vscodeHooksCheck);
   const branchProtectionCheck = await checkBranchProtection(
     github,
     cwd,
@@ -573,14 +818,18 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const checks: DoctorCheckItem[] = [
     nodeCheck,
     gitCheck,
+    vscodeCliCheck,
     ghResult.item,
     copilotCheck,
     gitRepoResult.item,
+    vscodeHooksCheck,
+    vscodeUiAssetsCheck,
     branchProtectionCheck,
     codeownersCheck,
     configCheck,
   ];
 
+  const modes = buildModeReadiness(checks);
   const summary = { pass: 0, warn: 0, fail: 0, skip: 0 };
   for (const check of checks) {
     summary[check.status] += 1;
@@ -590,6 +839,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     ok: summary.fail === 0,
     cwd,
     checks,
+    modes,
     summary,
   };
 }
