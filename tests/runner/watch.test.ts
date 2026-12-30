@@ -42,6 +42,19 @@ async function createTempRepo(): Promise<{ repoRoot: string; initialSha: string 
   );
   await writeFile(path.join(repoRoot, 'docs/specs/notes.txt'), 'not a spec\n', 'utf8');
 
+  // A headless run needs two explicit, distinct models: copilot-deliver ships no model id.
+  await writeFile(
+    path.join(repoRoot, '.copilot-deliver.json'),
+    JSON.stringify({
+      version: 1,
+      runner: {
+        implementerModel: 'test-implementer-model',
+        verifierModel: 'test-verifier-model',
+      },
+    }),
+    'utf8',
+  );
+
   const initialSha = await git.addAllAndCommit(repoRoot, 'init');
   return { repoRoot, initialSha };
 }
@@ -326,7 +339,11 @@ describe('runWatch', () => {
       path.join(repoRoot, '.copilot-deliver.json'),
       JSON.stringify({
         version: 1,
-        runner: { allowedAnswerAuthors: ['lead-reviewer'] },
+        runner: {
+          implementerModel: 'test-implementer-model',
+          verifierModel: 'test-verifier-model',
+          allowedAnswerAuthors: ['lead-reviewer'],
+        },
       }),
       'utf8',
     );
@@ -425,5 +442,75 @@ describe('runWatch', () => {
     expect(result.ok).toBe(true);
     expect(result.processed).toHaveLength(1);
     expect(result.processed[0]?.status).toBe('succeeded');
+  });
+});
+
+describe('headless runner model validation (watch and edge cases)', () => {
+  it('rejects a whitespace-only verifier model', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({
+        version: 1,
+        runner: { implementerModel: 'test-implementer-model', verifierModel: '  ' },
+      }),
+      'utf8',
+    );
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: path.join(repoRoot, 'docs/specs/feature.md'),
+        copilotDriver: new MockCopilotDriver({ responses: [] }),
+        git,
+        github: new MockGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/runner\.verifierModel/);
+  });
+
+  it('rejects a configuration that sets only one of the two models', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({
+        version: 1,
+        runner: { implementerModel: 'test-implementer-model' },
+      }),
+      'utf8',
+    );
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: path.join(repoRoot, 'docs/specs/feature.md'),
+        copilotDriver: new MockCopilotDriver({ responses: [] }),
+        git,
+        github: new MockGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/runner\.verifierModel/);
+  });
+
+  it('fails a watch cycle without models even when the queue is empty', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({ version: 1, runner: { implementerModel: '', verifierModel: '' } }),
+      'utf8',
+    );
+
+    await expect(
+      runWatch({
+        cwd: repoRoot,
+        once: true,
+        driver: 'mock',
+        git,
+        github: new MockGitHubClient(),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/Headless delivery requires explicit models/);
   });
 });

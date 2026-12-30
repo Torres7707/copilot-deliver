@@ -11,6 +11,8 @@ Use this skill during Stage 3 independent verification. Stay strictly read-only:
 1. **Cleanliness & scope**: Confirm the diff stays within the spec scope, touches no forbidden or protected paths, and leaves the working tree clean.
 2. **Minimal visual summary**: Summarize what changed in at most 5 short bullets plus one concise ASCII flow or file impact map when helpful.
 3. **Evidence traceability (`AC <-> Test <-> Screenshot <-> Status`)**: Verify every acceptance criterion from the spec against its test reference, screenshot hash (when applicable), accessibility result, and commit SHA.
+   - **Open the bound test source.** A passing test whose title merely contains the `AC-n` number is not evidence: the assertions must really verify the criterion wording (the requirement keywords must appear in the assertions).
+   - A criterion whose only evidence is an unrelated, pre-existing test that happens to carry the same number is `UNVERIFIED`.
    - Mark any criterion lacking concrete passing test or artifact evidence as **`UNVERIFIED`**.
    - Never infer verification from code inspection alone.
 4. **Merge danger & reversibility**:

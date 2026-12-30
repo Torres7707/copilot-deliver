@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **copilot-deliver no longer ships any model id**: `runner.implementerModel` and `runner.verifierModel` are empty by default, because the available model catalog differs per user, provider and subscription. Mode 1 (the pure VS Code Agent UI) needs no model configuration at all; a headless `copilot-deliver run` / `watch` (any driver, including `mock`) refuses to start until both models are configured in `.copilot-deliver.json`, and raises a `TrustBoundaryError` when the two models are identical (compared ignoring case and padding). A new `doctor` check (`runner-models`) reports the state without failing a Mode 1 project.
+
 - `copilot-deliver evidence` accepts `--test-report` (alias `--vitest-report`) and `--coverage-report`; precedence is CLI flag > config > auto-discovered default paths.
 - The PR traceability table shows the unit-test and coverage cells for logic acceptance criteria; `ui` criteria produce identical markdown and identical statuses as before.
 - README and README.zh-CN document the spec syntax, the `evidence.unit` configuration (Vitest and Jest/JUnit examples) and `evidence --check`.

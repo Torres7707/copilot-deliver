@@ -537,3 +537,28 @@ async function createTempRepo(): Promise<string> {
   await gitOrThrow(dir, ['config', 'commit.gpgsign', 'false']);
   return dir;
 }
+
+describe('verify with unconfigured runner models (Mode 1 compatibility)', () => {
+  it('passes when runner.implementerModel and runner.verifierModel are empty', async () => {
+    const dir = await createTempDir();
+    await writeFile(
+      path.join(dir, DEFAULT_CONFIG_FILENAME),
+      serializeConfig({
+        version: 1,
+        commands: { test: 'echo ok' },
+        runner: { implementerModel: '', verifierModel: '' },
+      }),
+      'utf8',
+    );
+
+    const report = await runVerify({
+      cwd: dir,
+      commandRunner: new FakeCommandRunner(() => shellOk('echo ok', 'ok')),
+      git: realGit,
+      env: {},
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.stages.map((stage) => stage.name)).toContain('test');
+  });
+});

@@ -578,7 +578,7 @@ describe('runDoctor', () => {
     for (const check of validReport.checks) {
       expected[check.status] += 1;
     }
-    expect(validReport.checks).toHaveLength(12);
+    expect(validReport.checks).toHaveLength(13);
     expect(validReport.checks.map((c) => c.id)).toEqual([
       'node-version',
       'git',
@@ -592,6 +592,7 @@ describe('runDoctor', () => {
       'codeowners',
       'config',
       'unit-evidence',
+      'runner-models',
     ]);
     expect(validReport.summary).toEqual(expected);
     expect(validReport.ok).toBe(expected.fail === 0);
@@ -707,5 +708,68 @@ describe('unit-evidence doctor check', () => {
     const check = findCheck(report, 'unit-evidence');
     expect(check.status).toBe('skip');
     expect(check.summary).toContain(DEFAULT_CONFIG_FILENAME);
+  });
+});
+
+describe('runner-models doctor check', () => {
+  async function runWithRunnerConfig(runner: Record<string, unknown>): Promise<DoctorReport> {
+    const cwd = await makeTempDir();
+    await writeFile(
+      path.join(cwd, DEFAULT_CONFIG_FILENAME),
+      JSON.stringify({ version: 1, mode: 'enforce', runner }),
+      'utf8',
+    );
+    return runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      commandRunner: makeFakeRunner(),
+      git: makeFakeGit(true),
+      github: new MockGitHubClient({ authenticated: true }),
+    });
+  }
+
+  it('warns (never fails) when the headless models are not configured', async () => {
+    const report = await runWithRunnerConfig({});
+    const check = findCheck(report, 'runner-models');
+
+    expect(check.status).toBe('warn');
+    expect(check.summary).toContain('runner.implementerModel');
+    expect(check.summary).toContain('runner.verifierModel');
+    expect(check.remediation).toContain('runner.implementerModel');
+    // Mode 1 (VS Code Agent UI) needs no model, so doctor stays green.
+    expect(report.ok).toBe(true);
+  });
+
+  it('passes when two distinct models are configured and warns when they are identical', async () => {
+    const configured = await runWithRunnerConfig({
+      implementerModel: 'local-implementer-model',
+      verifierModel: 'local-verifier-model',
+    });
+    const configuredCheck = findCheck(configured, 'runner-models');
+    expect(configuredCheck.status).toBe('pass');
+    expect(configured.ok).toBe(true);
+
+    const identical = await runWithRunnerConfig({
+      implementerModel: 'same-model',
+      verifierModel: ' SAME-Model ',
+    });
+    const identicalCheck = findCheck(identical, 'runner-models');
+    expect(identicalCheck.status).toBe('warn');
+    expect(identicalCheck.summary).toContain('must differ');
+    expect(identical.ok).toBe(true);
+  });
+
+  it('skips when the project has no configuration file', async () => {
+    const cwd = await makeTempDir();
+    const report = await runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      commandRunner: makeFakeRunner(),
+      git: makeFakeGit(true),
+      github: new MockGitHubClient({ authenticated: true }),
+    });
+
+    expect(findCheck(report, 'runner-models').status).toBe('skip');
+    expect(report.ok).toBe(true);
   });
 });

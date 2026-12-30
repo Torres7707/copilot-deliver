@@ -2,6 +2,7 @@ import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_CONFIG_FILENAME,
+  type DeliverConfig,
   loadConfig,
   parseConfigJson,
   type UnitEvidenceConfig,
@@ -953,6 +954,84 @@ function buildModeReadiness(checks: readonly DoctorCheckItem[]): DoctorModeReadi
   ];
 }
 
+/**
+ * The headless runner needs two explicit, distinct models. copilot-deliver ships none, because the
+ * available model catalog differs per user, provider and subscription. Mode 1 (the pure VS Code
+ * Agent UI) picks the models in the UI and needs no configuration, so this is a warning, never a
+ * failure.
+ */
+async function checkRunnerModels(cwd: string): Promise<DoctorCheckItem> {
+  const configPath = path.join(cwd, DEFAULT_CONFIG_FILENAME);
+  if (!(await checkFileExists(configPath))) {
+    return {
+      id: 'runner-models',
+      name: 'Headless runner models (runner.implementerModel / runner.verifierModel)',
+      status: 'skip',
+      summary: `Skipped: no ${DEFAULT_CONFIG_FILENAME} in the project`,
+      remediation:
+        'Mode 1 (VS Code Agent UI) needs no model configuration. Before a headless `copilot-deliver run`, set runner.implementerModel and runner.verifierModel to two distinct models from your local model catalog.',
+      details: { path: DEFAULT_CONFIG_FILENAME, exists: false },
+    };
+  }
+
+  let config: DeliverConfig;
+  try {
+    config = await loadConfig(cwd);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      id: 'runner-models',
+      name: 'Headless runner models (runner.implementerModel / runner.verifierModel)',
+      status: 'warn',
+      summary: `Unable to read the runner models: ${message}`,
+      remediation: `Fix ${DEFAULT_CONFIG_FILENAME}, then set runner.implementerModel and runner.verifierModel.`,
+      details: { path: DEFAULT_CONFIG_FILENAME, error: message },
+    };
+  }
+
+  const implementer = config.runner.implementerModel.trim();
+  const verifier = config.runner.verifierModel.trim();
+  const details: Record<string, unknown> = {
+    path: DEFAULT_CONFIG_FILENAME,
+    implementerModel: implementer,
+    verifierModel: verifier,
+  };
+
+  if (implementer.length === 0 || verifier.length === 0) {
+    const missing = [
+      ...(implementer.length === 0 ? ['runner.implementerModel'] : []),
+      ...(verifier.length === 0 ? ['runner.verifierModel'] : []),
+    ];
+    return {
+      id: 'runner-models',
+      name: 'Headless runner models (runner.implementerModel / runner.verifierModel)',
+      status: 'warn',
+      summary: `Headless runs need two explicit models; ${missing.join(' and ')} ${missing.length === 1 ? 'is' : 'are'} not configured`,
+      remediation:
+        `Set ${missing.join(' and ')} in ${DEFAULT_CONFIG_FILENAME} to two models that exist in your local model catalog and differ from each other. Mode 1 (VS Code Agent UI) picks the models in the UI and needs no configuration.`,
+      details: { ...details, missing },
+    };
+  }
+
+  if (implementer.toLowerCase() === verifier.toLowerCase()) {
+    return {
+      id: 'runner-models',
+      name: 'Headless runner models (runner.implementerModel / runner.verifierModel)',
+      status: 'warn',
+      summary: 'runner.verifierModel must differ from runner.implementerModel for an independent Stage 3 verification',
+      remediation: `Choose a different verifier model in ${DEFAULT_CONFIG_FILENAME}; the verifier must not be the implementer model.`,
+      details: { ...details, distinct: false },
+    };
+  }
+
+  return {
+    id: 'runner-models',
+    name: 'Headless runner models (runner.implementerModel / runner.verifierModel)',
+    status: 'pass',
+    summary: 'Two distinct models are configured for the headless runner',
+    details: { ...details, distinct: true },
+  };
+}
 export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> {
   const cwd = path.resolve(options?.cwd ?? process.cwd());
   const runner = options?.commandRunner ?? new NodeCommandRunner();
@@ -977,6 +1056,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
   const codeownersCheck = await checkCodeowners(cwd);
   const configCheck = await checkConfig(cwd);
   const unitEvidenceCheck = await checkUnitEvidence(cwd);
+  const runnerModelsCheck = await checkRunnerModels(cwd);
 
   const checks: DoctorCheckItem[] = [
     nodeCheck,
@@ -991,6 +1071,7 @@ export async function runDoctor(options?: DoctorOptions): Promise<DoctorReport> 
     codeownersCheck,
     configCheck,
     unitEvidenceCheck,
+    runnerModelsCheck,
   ];
 
   const modes = buildModeReadiness(checks);
