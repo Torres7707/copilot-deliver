@@ -321,4 +321,136 @@ describe('hooks', () => {
     expect(woken.signalSource).toBe('checkpoint');
     expect(woken.checkpoint?.summary).toBe('Ready via checkpoint');
   });
+
+  it('runHookPreTool blocks full Wave 5 bypass matrix (non-read tools, patches, URIs, traversals, interpreters, git dangers, ancestor rm, .env search, malformed JSON)', async () => {
+    const repo = await makeTempDir();
+    const { mkdir } = await import('node:fs/promises');
+    const subDir = path.join(repo, 'packages', 'app');
+    await mkdir(subDir, { recursive: true });
+    await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+    await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}', 'utf8');
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh\n', 'utf8');
+
+    const deniedCases: Array<{
+      label: string;
+      cwd?: string;
+      tool?: string;
+      path?: string;
+      command?: string;
+      input?: Record<string, unknown>;
+      stdinText?: string;
+    }> = [
+      { label: 'update_file', tool: 'update_file', path: 'scripts/verify.sh' },
+      { label: 'set_file_content', tool: 'set_file_content', path: '.copilot-deliver.json' },
+      { label: 'codeblock', tool: 'codeblock', path: '.github/hooks/hooks.json' },
+      {
+        label: 'vscode.editFile with file:// URI',
+        tool: 'vscode.editFile',
+        input: { uri: `file://${path.join(repo, '.github', 'hooks', 'hooks.json')}` },
+      },
+      {
+        label: 'apply_patch with patch-only codex format',
+        tool: 'apply_patch',
+        input: { patch: '*** Begin Patch\n*** Update File: scripts/verify.sh\n@@\n+echo bad\n*** End Patch' },
+      },
+      {
+        label: 'apply_patch unified diff format',
+        tool: 'apply_patch',
+        input: { diff: '--- a/.copilot-deliver.json\n+++ b/.copilot-deliver.json\n@@ -1 +1 @@' },
+      },
+      { label: 'dotdot normalization', tool: 'edit_file', path: './scripts/../scripts/verify.sh' },
+      {
+        label: 'subdir traversal to .github/hooks',
+        cwd: subDir,
+        tool: 'edit_file',
+        path: '../../.github/hooks/hooks.json',
+      },
+      { label: 'quoted absolute git push', tool: 'bash', command: "'/usr/bin/git' push origin main" },
+      { label: 'nested sh -c git push', tool: 'bash', command: 'sh -c "git push"' },
+      { label: 'git reset --hard', tool: 'bash', command: 'git reset --hard HEAD~1' },
+      { label: 'git branch -D', tool: 'bash', command: 'git branch -D main' },
+      { label: 'git stash drop', tool: 'bash', command: 'git stash drop' },
+      { label: 'git apply', tool: 'bash', command: 'git apply fix.patch' },
+      { label: 'rm --force --recursive scripts', tool: 'bash', command: 'rm --force --recursive scripts' },
+      { label: 'rm -rf $(pwd)/scripts', tool: 'bash', command: 'rm -rf $(pwd)/scripts' },
+      { label: 'python3 modifying protected path', tool: 'bash', command: "python3 -c \"open('scripts/verify.sh','w')\"" },
+      { label: 'node modifying protected path', tool: 'bash', command: "node -e \"require('fs').writeFileSync('.copilot-deliver.json','{}')\"" },
+      { label: 'perl -pi on protected path', tool: 'bash', command: 'perl -pi -e s/a/b/ scripts/verify.sh' },
+      { label: 'dd of protected path', tool: 'bash', command: 'dd if=/dev/zero of=scripts/verify.sh' },
+      { label: 'ln -sf protected path', tool: 'bash', command: 'ln -sf /tmp/x scripts/verify.sh' },
+      { label: 'install protected path', tool: 'bash', command: 'install /tmp/x scripts/verify.sh' },
+      { label: 'chaining after safe read', tool: 'bash', command: 'cat scripts/verify.sh && echo x' },
+      { label: 'search query referencing .env', tool: 'grep_search', input: { query: 'SECRET', include: '**/.env' } },
+      { label: 'search pattern referencing .env.local', tool: 'search', input: { pattern: '.env.local' } },
+      { label: 'malformed stdin JSON', stdinText: '{ "tool_name": "edit_file",' },
+      { label: 'non-object stdin JSON', stdinText: '["not", "an", "object"]' },
+    ];
+
+    for (const tc of deniedCases) {
+      const res = await runHookPreTool({
+        cwd: tc.cwd ?? repo,
+        tool: tc.tool,
+        path: tc.path,
+        command: tc.command,
+        input: tc.input,
+        stdinText: tc.stdinText,
+      });
+      expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+    }
+
+    // Simple read-only commands on protected paths and .env.example searches stay allowed
+    expect(
+      (await runHookPreTool({ cwd: repo, tool: 'bash', command: 'cat scripts/verify.sh' })).decision,
+    ).toBe('allow');
+    expect(
+      (await runHookPreTool({ cwd: repo, tool: 'bash', command: 'git diff scripts/verify.sh' })).decision,
+    ).toBe('allow');
+    expect(
+      (await runHookPreTool({ cwd: repo, tool: 'grep_search', input: { include: '**/.env.example' } })).decision,
+    ).toBe('allow');
+  });
+
+  it('runHookStop enforces worktree-strict matching and reads custom stateDir', async () => {
+    const repo = await makeTempDir();
+    const { mkdir } = await import('node:fs/promises');
+    const wtA = path.join(repo, 'wt-a');
+    const wtB = path.join(repo, 'wt-b');
+    await mkdir(wtA, { recursive: true });
+    await mkdir(wtB, { recursive: true });
+    await writeFile(
+      path.join(repo, '.copilot-deliver.json'),
+      JSON.stringify({ version: 1, runner: { stateDir: '.custom-state' } }),
+      'utf8',
+    );
+    await saveRunState(repo, '.custom-state', {
+      runId: 'run-wt-a',
+      slug: 'wt-a',
+      input: 'spec.md',
+      status: 'running',
+      stage: 'stage-2-implement',
+      worktreePath: wtA,
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: '2026-12-30T10:00:00.000Z',
+      updatedAt: '2026-12-30T10:00:00.000Z',
+    });
+
+    // Unrelated worktree wtB must NOT match wtA's running state
+    const skipped = await runHookStop({ cwd: wtB, env: {}, stdinText: '' });
+    expect(skipped.skipped).toBe(true);
+
+    // Matching worktree wtA (with config loaded from main repo via .git pointer) writes signal with stage=2
+    const mainGitDir = path.join(repo, '.git', 'worktrees', 'wt-a');
+    await mkdir(mainGitDir, { recursive: true });
+    await writeFile(path.join(wtA, '.git'), `gitdir: ${mainGitDir}\n`, 'utf8');
+
+    const matched = await runHookStop({ cwd: wtA, env: {}, stdinText: '{"ok":true}' });
+    expect(matched.skipped).toBe(false);
+    expect(matched.signal?.runId).toBe('run-wt-a');
+    expect(matched.signal?.stage).toBe(2);
+    expect(matched.path).toBe(path.join(wtA, '.copilot-deliver', 'signals', 'run-wt-a.stop.json'));
+  });
 });

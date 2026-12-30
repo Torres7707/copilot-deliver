@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { DEFAULT_CONFIG_FILENAME, type DeliverConfig, loadConfig } from '../core/config.js';
 import { ConfigError } from '../core/errors.js';
 import { ExecGitClient, type GitClient } from '../core/git.js';
 import { extractAcIds, parseSpecMarkdown } from '../core/spec-parser.js';
@@ -57,6 +58,7 @@ export interface EvidenceOptions {
   axeReportPath?: string;
   outputDir?: string;
   commitSha?: string;
+  configPath?: string;
   git?: GitClient;
 }
 
@@ -120,12 +122,36 @@ interface ParsedAxeReport {
   }>;
 }
 
-const IMAGE_EXT_PATTERN = /\.(?:png|jpe?g|webp)$/i;
+const IMAGE_EXT_PATTERN = /\.(?:png|jpe?g|webp|gif)$/i;
 const DEFAULT_OUTPUT_SUBDIR = path.join('.copilot-deliver', 'evidence');
+const AUTO_PLAYWRIGHT_REPORT_CANDIDATES: readonly string[] = [
+  path.join('.copilot-deliver', 'evidence', 'playwright-raw.json'),
+  path.join('playwright-report', 'results.json'),
+  path.join('test-results', 'results.json'),
+];
 const PROJECT_ROOT_MARKERS: readonly string[] = ['.git', '.copilot-deliver.json', 'package.json'];
 
 function toPosixPath(value: string): string {
   return value.replaceAll('\\', '/');
+}
+
+function isContainedWithinRoot(realRoot: string, realTarget: string): boolean {
+  const rel = path.relative(realRoot, realTarget);
+  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+async function loadOptionalEvidenceConfig(
+  cwd: string,
+  configPath?: string,
+): Promise<DeliverConfig | null> {
+  if (configPath) {
+    return loadConfig(cwd, configPath);
+  }
+  const defaultPath = path.resolve(cwd, DEFAULT_CONFIG_FILENAME);
+  if (!(await isRegularFile(defaultPath))) {
+    return null;
+  }
+  return loadConfig(cwd);
 }
 
 function formatRelativeOrAbsolute(cwd: string, targetPath: string): string {
@@ -525,22 +551,45 @@ function parseAxeReportPayload(payload: unknown, sourcePath: string): ParsedAxeR
 async function resolveArtifactPath(
   rawPath: string,
   cwd: string,
+  realRoot: string,
   reportDir?: string,
-): Promise<string | null> {
+  requireImageExtension = false,
+): Promise<{ ok: true; realPath: string; relPath: string } | { ok: false; reason: string }> {
+  const candidates: string[] = [];
   if (path.isAbsolute(rawPath)) {
-    return (await isRegularFile(rawPath)) ? rawPath : null;
-  }
-  const cwdCandidate = path.resolve(cwd, rawPath);
-  if (await isRegularFile(cwdCandidate)) {
-    return cwdCandidate;
-  }
-  if (reportDir) {
-    const reportCandidate = path.resolve(reportDir, rawPath);
-    if (await isRegularFile(reportCandidate)) {
-      return reportCandidate;
+    candidates.push(rawPath);
+  } else {
+    candidates.push(path.resolve(cwd, rawPath));
+    if (reportDir) {
+      candidates.push(path.resolve(reportDir, rawPath));
     }
   }
-  return null;
+
+  for (const candidate of candidates) {
+    if (!(await isRegularFile(candidate))) {
+      continue;
+    }
+    const realTarget = await realpath(candidate).catch(() => candidate);
+    if (!isContainedWithinRoot(realRoot, realTarget)) {
+      return {
+        ok: false,
+        reason: `Artifact path escapes repository root: ${rawPath}`,
+      };
+    }
+    if (requireImageExtension && !IMAGE_EXT_PATTERN.test(realTarget)) {
+      return {
+        ok: false,
+        reason: `Screenshot path does not have an allowed image extension (.png, .jpg, .jpeg, .webp, .gif): ${rawPath}`,
+      };
+    }
+    return {
+      ok: true,
+      realPath: realTarget,
+      relPath: toPosixPath(path.relative(realRoot, realTarget)),
+    };
+  }
+
+  return { ok: false, reason: `Missing artifact: ${rawPath}` };
 }
 
 function escapeMarkdownCell(value: string): string {
@@ -607,6 +656,14 @@ async function resolveCommitSha(cwd: string, options: EvidenceOptions): Promise<
 
 export async function runEvidence(options: EvidenceOptions): Promise<EvidenceResult> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
+  const git = options.git ?? new ExecGitClient();
+  const realCwd = await realpath(cwd).catch(() => cwd);
+  const inGitRepo = await git.isGitRepo(cwd).catch(() => false);
+  const realRoot = inGitRepo
+    ? await realpath(await git.getRepoRoot(cwd).catch(() => realCwd)).catch(() => realCwd)
+    : realCwd;
+
+  const config = await loadOptionalEvidenceConfig(cwd, options.configPath);
   const absSpecPath = path.resolve(cwd, options.specPath);
 
   let specRaw: string;
@@ -622,22 +679,45 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRes
   }
 
   const parsedSpec = parseSpecMarkdown(specRaw, absSpecPath);
-  const commitSha = await resolveCommitSha(cwd, options);
+  const commitSha = await resolveCommitSha(cwd, { ...options, git });
+
+  let effectivePlaywrightPath: string | undefined;
+  if (options.playwrightReportPath) {
+    effectivePlaywrightPath = path.resolve(cwd, options.playwrightReportPath);
+  } else if (config?.evidence.playwrightReportPath) {
+    effectivePlaywrightPath = path.resolve(cwd, config.evidence.playwrightReportPath);
+  } else {
+    for (const candidate of AUTO_PLAYWRIGHT_REPORT_CANDIDATES) {
+      const full = path.resolve(cwd, candidate);
+      if (await isRegularFile(full)) {
+        effectivePlaywrightPath = full;
+        break;
+      }
+    }
+  }
 
   let playwrightReportDir: string | undefined;
   let normalizedTests: PlaywrightReporterTestEntry[] = [];
-  if (options.playwrightReportPath) {
-    const absReportPath = path.resolve(cwd, options.playwrightReportPath);
-    playwrightReportDir = path.dirname(absReportPath);
-    const payload = await readJsonFile(absReportPath, 'Playwright report');
-    normalizedTests = parsePlaywrightReportPayload(payload, absReportPath);
+  if (effectivePlaywrightPath) {
+    playwrightReportDir = path.dirname(effectivePlaywrightPath);
+    const payload = await readJsonFile(effectivePlaywrightPath, 'Playwright report');
+    normalizedTests = parsePlaywrightReportPayload(payload, effectivePlaywrightPath);
+  }
+
+  let effectiveAxePath: string | undefined;
+  if (options.axeReportPath) {
+    effectiveAxePath = path.resolve(cwd, options.axeReportPath);
+  } else if (config?.evidence.axeReportPath) {
+    const candidate = path.resolve(cwd, config.evidence.axeReportPath);
+    if (await isRegularFile(candidate)) {
+      effectiveAxePath = candidate;
+    }
   }
 
   let axeReport: ParsedAxeReport | undefined;
-  if (options.axeReportPath) {
-    const absAxePath = path.resolve(cwd, options.axeReportPath);
-    const payload = await readJsonFile(absAxePath, 'axe report');
-    axeReport = parseAxeReportPayload(payload, absAxePath);
+  if (effectiveAxePath) {
+    const payload = await readJsonFile(effectiveAxePath, 'axe report');
+    axeReport = parseAxeReportPayload(payload, effectiveAxePath);
   }
 
   const entries: EvidenceAcEntry[] = [];
@@ -664,15 +744,25 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRes
       }
 
       for (const image of test.images) {
-        const resolved = await resolveArtifactPath(image.path, cwd, playwrightReportDir);
-        if (!resolved) {
+        const resolved = await resolveArtifactPath(
+          image.path,
+          cwd,
+          realRoot,
+          playwrightReportDir,
+          true,
+        );
+        if (!resolved.ok) {
           hasMissingScreenshot = true;
-          notes.push(`Missing screenshot: ${image.path}`);
+          notes.push(
+            resolved.reason.startsWith('Missing artifact:')
+              ? `Missing screenshot: ${image.path}`
+              : resolved.reason,
+          );
           continue;
         }
-        const bytes = await readFile(resolved);
+        const bytes = await readFile(resolved.realPath);
         const shot: EvidenceAcEntry['screenshots'][number] = {
-          path: formatRelativeOrAbsolute(cwd, resolved),
+          path: resolved.relPath,
           sha256: computeSha256(bytes),
         };
         if (test.viewport) {
@@ -695,14 +785,20 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRes
           const resolvedAxe = await resolveArtifactPath(
             axeAttachment.path,
             cwd,
+            realRoot,
             playwrightReportDir,
+            false,
           );
-          if (!resolvedAxe) {
+          if (!resolvedAxe.ok) {
             hasAxeReadError = true;
-            notes.push(`Missing axe attachment: ${axeAttachment.path}`);
+            notes.push(
+              resolvedAxe.reason.startsWith('Missing artifact:')
+                ? `Missing axe attachment: ${axeAttachment.path}`
+                : resolvedAxe.reason,
+            );
             continue;
           }
-          const axePayload = await readJsonFile(resolvedAxe, 'axe attachment');
+          const axePayload = await readJsonFile(resolvedAxe.realPath, 'axe attachment');
           const parsedBody =
             typeof axePayload === 'object' && axePayload !== null
               ? parseAxeAttachmentBody(axePayload as Record<string, unknown>)
@@ -786,8 +882,9 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRes
   });
 
   const markdownTable = renderEvidenceMarkdownTable(manifest.entries);
-  const outputDir = options.outputDir
-    ? path.resolve(cwd, options.outputDir)
+  const configuredOutputDir = options.outputDir ?? config?.evidence.outputDir;
+  const outputDir = configuredOutputDir
+    ? path.resolve(cwd, configuredOutputDir)
     : path.resolve(cwd, DEFAULT_OUTPUT_SUBDIR);
   await mkdir(outputDir, { recursive: true });
 
@@ -839,10 +936,11 @@ async function resolveIntegrityScreenshotPath(
   shotPath: string,
   manifestDir: string,
   ancestorCandidates: readonly string[],
+  realRoot: string,
   baseDir?: string,
 ): Promise<string | null> {
   if (path.isAbsolute(shotPath)) {
-    return (await isRegularFile(shotPath)) ? shotPath : null;
+    return null;
   }
 
   const candidates = baseDir
@@ -850,13 +948,20 @@ async function resolveIntegrityScreenshotPath(
     : [
         path.resolve(manifestDir, shotPath),
         ...ancestorCandidates.map((dir) => path.resolve(dir, shotPath)),
-        path.resolve(process.cwd(), shotPath),
       ];
 
   for (const candidate of candidates) {
-    if (await isRegularFile(candidate)) {
-      return candidate;
+    if (!(await isRegularFile(candidate))) {
+      continue;
     }
+    const realTarget = await realpath(candidate).catch(() => candidate);
+    if (!isContainedWithinRoot(realRoot, realTarget)) {
+      return null;
+    }
+    if (!IMAGE_EXT_PATTERN.test(realTarget)) {
+      return null;
+    }
+    return realTarget;
   }
   return null;
 }
@@ -882,6 +987,10 @@ export async function verifyEvidenceIntegrity(
   const manifest = parsed.data;
   const manifestDir = path.dirname(absManifestPath);
   const ancestorCandidates = baseDir ? [] : await collectAncestorCandidates(manifestDir);
+  const inferredRoot = baseDir
+    ? baseDir
+    : (ancestorCandidates[0] ?? manifestDir);
+  const realRoot = await realpath(inferredRoot).catch(() => path.resolve(inferredRoot));
   const commitMatches = manifest.commitSha === expectedCommitSha;
   const missingFiles: string[] = [];
   const hashMismatches: EvidenceIntegrityResult['hashMismatches'] = [];
@@ -892,6 +1001,7 @@ export async function verifyEvidenceIntegrity(
         screenshot.path,
         manifestDir,
         ancestorCandidates,
+        realRoot,
         baseDir,
       );
       if (!resolved) {

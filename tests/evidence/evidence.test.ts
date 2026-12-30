@@ -497,6 +497,108 @@ describe('runEvidence and verifyEvidenceIntegrity', () => {
     expect(res.manifest.entries[0]?.notes).toContain('shots/does-not-exist.png');
   });
 
+  it('auto-discovers .copilot-deliver/evidence/playwright-raw.json and rejects path traversal and non-image screenshots', async () => {
+    const dir = await createTempDir();
+    await createSampleSpec(dir, '# Auto Discovery\n\n- AC-1: Discovers default report\n');
+    const shotPath = path.join(dir, 'artifacts', 'auto.png');
+    await copyFixturePng(shotPath);
+
+    const defaultReportPath = path.join(dir, '.copilot-deliver', 'evidence', 'playwright-raw.json');
+    await mkdir(path.dirname(defaultReportPath), { recursive: true });
+    await writeFile(
+      defaultReportPath,
+      JSON.stringify({
+        version: 1,
+        generatedAt: '2026-01-01T00:00:00.000Z',
+        tests: [
+          {
+            title: 'auto discovered test',
+            fullTitle: 'auto discovered test',
+            status: 'passed',
+            durationMs: 12,
+            acIds: ['AC-1'],
+            images: [{ path: 'artifacts/auto.png', name: 'auto', contentType: 'image/png' }],
+            axe: [],
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const autoRes = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      commitSha: 'auto-sha',
+    });
+    expect(autoRes.ok).toBe(true);
+    expect(autoRes.manifest.entries[0]?.screenshots[0]?.path).toBe('artifacts/auto.png');
+
+    // Rejects /etc/passwd, traversal ../../.env, and symlink escaping repo root
+    const outsideDir = await createTempDir();
+    const outsidePng = path.join(outsideDir, 'outside.png');
+    await copyFixturePng(outsidePng);
+    const { symlink } = await import('node:fs/promises');
+    const linkPath = path.join(dir, 'artifacts', 'escape.png');
+    await symlink(outsidePng, linkPath);
+
+    const escapeReport = path.join(dir, 'escape-pw.json');
+    await writeFile(
+      escapeReport,
+      JSON.stringify({
+        version: 1,
+        generatedAt: '2026-01-01T00:00:00.000Z',
+        tests: [
+          {
+            title: 'escape test',
+            fullTitle: 'escape test',
+            status: 'passed',
+            durationMs: 10,
+            acIds: ['AC-1'],
+            images: [
+              { path: '/etc/passwd', name: 'passwd', contentType: 'image/png' },
+              { path: '../../.env', name: 'env', contentType: 'image/png' },
+              { path: 'artifacts/escape.png', name: 'symlink', contentType: 'image/png' },
+            ],
+            axe: [],
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const escapeRes = await runEvidence({
+      cwd: dir,
+      specPath: 'docs/feature-spec.md',
+      playwrightReportPath: escapeReport,
+      commitSha: 'escape-sha',
+    });
+    expect(escapeRes.ok).toBe(false);
+    expect(escapeRes.manifest.entries[0]?.status).toBe('failed');
+    expect(escapeRes.manifest.entries[0]?.screenshots).toEqual([]);
+
+    // verifyEvidenceIntegrity also rejects absolute/traversal/symlink-escaping paths
+    const tamperedManifest = path.join(dir, '.copilot-deliver', 'evidence', 'tampered.json');
+    await writeFile(
+      tamperedManifest,
+      JSON.stringify({
+        ...autoRes.manifest,
+        entries: [
+          {
+            ...autoRes.manifest.entries[0],
+            screenshots: [
+              { path: '/etc/passwd', sha256: '0'.repeat(64) },
+              { path: 'artifacts/escape.png', sha256: '0'.repeat(64) },
+            ],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const integrity = await verifyEvidenceIntegrity(tamperedManifest, 'auto-sha', dir);
+    expect(integrity.ok).toBe(false);
+    expect(integrity.missingFiles).toEqual(['/etc/passwd', 'artifacts/escape.png']);
+  });
+
   it('throws ConfigError when outside a git repo and no commitSha is provided', async () => {
     const dir = await createTempDir();
     await createSampleSpec(dir, '# No Git\n\n- AC-1: Something\n');

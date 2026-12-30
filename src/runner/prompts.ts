@@ -12,6 +12,10 @@ import type { AttemptedRepair } from './index.js';
 
 export const QUESTION_COMMENT_MARKER = '<!-- copilot-deliver:question -->';
 
+function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export interface ContractConflictInfo {
   reason: string;
   rawMatch: string;
@@ -126,13 +130,15 @@ export function buildStage0Prompt(input: Stage0PromptInput): string {
   );
 
   if (input.runId) {
+    const qRunId = shellSingleQuote(input.runId);
+    const specFlag = input.specPath ? ` --spec ${shellSingleQuote(input.specPath)}` : '';
     sections.push(
       '',
       '## Checkpoint Completion Command',
-      `When finished, record your Stage 0 verdict with:`,
-      `- Clear: \`copilot-deliver checkpoint --run ${input.runId} --stage 0 --status clear --summary "<summary>"${input.specPath ? ` --spec ${input.specPath}` : ''}\``,
-      `- Clarification needed: \`copilot-deliver checkpoint --run ${input.runId} --stage 0 --status needs_clarification --summary "<summary>" --questions-json '<json>'\``,
-      `- Contract conflict: \`copilot-deliver checkpoint --run ${input.runId} --stage 0 --status contract_conflict --reason "<reason>"${input.specPath ? ` --spec ${input.specPath}` : ''}\``,
+      'When finished, record your Stage 0 verdict with:',
+      `- Clear: \`copilot-deliver checkpoint --run ${qRunId} --stage 0 --status clear --summary "<summary>"${specFlag}\``,
+      `- Clarification needed: \`copilot-deliver checkpoint --run ${qRunId} --stage 0 --status needs_clarification --summary "<summary>" --questions-json '<json>'\``,
+      `- Contract conflict: \`copilot-deliver checkpoint --run ${qRunId} --stage 0 --status contract_conflict --reason "<reason>"${specFlag}\``,
     );
   }
 
@@ -160,11 +166,13 @@ export function buildStage1Prompt(input: Stage1PromptInput): string {
   ];
 
   if (input.runId) {
+    const qRunId = shellSingleQuote(input.runId);
+    const qSpecPath = shellSingleQuote(input.specPath);
     lines.push(
       '',
       '## Checkpoint Completion Command',
-      `When finished, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 1 --status done --summary "<tests added>" --spec ${input.specPath}\``,
-      `If blocked by a contract conflict, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 1 --status contract_conflict --reason "<reason>" --spec ${input.specPath}\``,
+      `When finished, run: \`copilot-deliver checkpoint --run ${qRunId} --stage 1 --status done --summary "<tests added>" --spec ${qSpecPath}\``,
+      `If blocked by a contract conflict, run: \`copilot-deliver checkpoint --run ${qRunId} --stage 1 --status contract_conflict --reason "<reason>" --spec ${qSpecPath}\``,
     );
   }
 
@@ -207,11 +215,13 @@ export function buildStage2Prompt(input: Stage2PromptInput): string {
   }
 
   if (input.runId) {
+    const qRunId = shellSingleQuote(input.runId);
+    const qSpecPath = shellSingleQuote(input.specPath);
     sections.push(
       '',
       '## Checkpoint Completion Command',
-      `When finished, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 2 --status done --summary "<summary>" --spec ${input.specPath}\``,
-      `If blocked by a contract conflict, run: \`copilot-deliver checkpoint --run ${input.runId} --stage 2 --status contract_conflict --reason "<reason>" --spec ${input.specPath}\``,
+      `When finished, run: \`copilot-deliver checkpoint --run ${qRunId} --stage 2 --status done --summary "<summary>" --spec ${qSpecPath}\``,
+      `If blocked by a contract conflict, run: \`copilot-deliver checkpoint --run ${qRunId} --stage 2 --status contract_conflict --reason "<reason>" --spec ${qSpecPath}\``,
     );
   }
 
@@ -252,6 +262,7 @@ export function buildStage3VerifierPrompt(input: Stage3VerifierPromptInput): str
       : ['- (No pending uncommitted entries)']),
     '',
     'Provide a concise independent assessment covering: (1) AC completeness and edge cases, (2) out-of-scope discipline, (3) any remaining residual risks for the human reviewer.',
+    'End your response with an explicit verdict line: `Verdict: APPROVE` or `Verdict: CHANGES_REQUESTED` (or JSON `{ "verdict": "APPROVE" | "CHANGES_REQUESTED" }`).',
   ].join('\n');
 }
 

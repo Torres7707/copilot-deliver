@@ -464,6 +464,61 @@ describe('runVerify', () => {
     expect(reportOrigin.ok).toBe(true);
     expect(reportOrigin.configSource).toBe('base-ref');
     expect(runnerOrigin.shellCalls.map((c) => c.command)).toEqual(['echo trusted-origin-main']);
+
+    // Also loads base-ref config locally (outside CI=1)
+    const runnerLocal = new FakeCommandRunner((command) => shellOk(command, 'Tests  2 passed (2)\n'));
+    const reportLocal = await runVerify({
+      cwd: repo,
+      env: {},
+      commandRunner: runnerLocal,
+      git: realGit,
+    });
+    expect(reportLocal.ok).toBe(true);
+    expect(reportLocal.configSource).toBe('base-ref');
+    expect(runnerLocal.shellCalls.map((c) => c.command)).toEqual(['echo trusted-origin-main']);
+  });
+
+  it('canary preserves file permissions and reports restored: false when target is unreadable', async () => {
+    const dir = await createTempDir();
+    await mkdir(path.join(dir, 'src'), { recursive: true });
+    const targetPath = path.join(dir, 'src/exec.js');
+    const { chmod, stat } = await import('node:fs/promises');
+    const originalContent = 'export const ok = true;\n';
+    await writeFile(targetPath, originalContent, 'utf8');
+    await chmod(targetPath, 0o755);
+    const beforeMode = (await stat(targetPath)).mode;
+
+    await writeFile(
+      path.join(dir, DEFAULT_CONFIG_FILENAME),
+      serializeConfig({
+        commands: {
+          test: 'node --input-type=module -e "import { ok } from \'./src/exec.js\'; if (!ok) process.exit(1); console.log(\'Tests  1 passed (1)\');"',
+        },
+      }),
+      'utf8',
+    );
+
+    const report = await runVerify({
+      cwd: dir,
+      canary: true,
+      canaryFile: 'src/exec.js',
+      commandRunner: realRunner,
+      env: {},
+    });
+    expect(report.ok).toBe(true);
+    expect(report.canary?.restored).toBe(true);
+    expect((await stat(targetPath)).mode).toBe(beforeMode);
+    expect(await readFile(targetPath, 'utf8')).toBe(originalContent);
+
+    const missingReport = await runVerify({
+      cwd: dir,
+      canary: true,
+      canaryFile: 'src/does-not-exist.js',
+      commandRunner: realRunner,
+      env: {},
+    });
+    expect(missingReport.ok).toBe(false);
+    expect(missingReport.canary?.restored).toBe(false);
   });
 });
 

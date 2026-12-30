@@ -7,12 +7,15 @@ import type { GitClient } from '../core/git.js';
 import { detectProject } from './detect.js';
 import {
   COPILOT_INSTRUCTIONS_PATH,
+  GITIGNORE_PATH,
   VERIFY_SCRIPT_PATH,
   VSCODE_RECOMMENDED_SETTINGS_PATH,
   VSCODE_SETTINGS_PATH,
   buildManagedFiles,
+  hasCopilotDeliverGitignoreEntry,
   hasManagedInstructionsMarkers,
   mergeCopilotInstructions,
+  mergeGitignore,
 } from './templates.js';
 
 export type InitActionType = 'create' | 'update' | 'skip' | 'conflict';
@@ -104,6 +107,31 @@ export async function planInit(options: InitOptions): Promise<InitPlan> {
   for (const file of files) {
     const targetPath = path.join(cwd, file.path);
     const existing = await readExistingText(targetPath);
+
+    if (file.path === GITIGNORE_PATH) {
+      if (existing === null) {
+        actions.push({
+          path: file.path,
+          action: 'create',
+          reason: 'Create .gitignore ignoring .copilot-deliver/ artifacts',
+          content: file.content,
+        });
+      } else if (hasCopilotDeliverGitignoreEntry(existing)) {
+        actions.push({
+          path: file.path,
+          action: 'skip',
+          reason: '.gitignore already excludes .copilot-deliver/',
+        });
+      } else {
+        actions.push({
+          path: file.path,
+          action: 'update',
+          reason: 'Preserve existing .gitignore rules and append .copilot-deliver/',
+          content: mergeGitignore(existing),
+        });
+      }
+      continue;
+    }
 
     if (file.path === VSCODE_SETTINGS_PATH && existing !== null) {
       if (existing === file.content) {

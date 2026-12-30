@@ -8,6 +8,7 @@ export interface GitHubIssue {
   url: string;
   labels: string[];
   state: 'open' | 'closed';
+  author?: string;
 }
 
 export interface GitHubComment {
@@ -63,6 +64,7 @@ interface RawGhIssue {
   url: string;
   labels?: RawGhLabel[];
   state?: string;
+  author?: { login?: string } | null;
 }
 
 interface RawGhComment {
@@ -81,6 +83,7 @@ interface RawBranchProtection {
 
 function parseIssue(raw: RawGhIssue): GitHubIssue {
   const normalizedState = raw.state?.toLowerCase() === 'closed' ? 'closed' : 'open';
+  const author = raw.author?.login?.trim();
   return {
     number: raw.number,
     title: raw.title,
@@ -88,6 +91,7 @@ function parseIssue(raw: RawGhIssue): GitHubIssue {
     url: raw.url,
     labels: (raw.labels ?? []).map((label) => label.name ?? '').filter((name) => name.length > 0),
     state: normalizedState,
+    ...(author && author.length > 0 ? { author } : {}),
   };
 }
 
@@ -123,7 +127,7 @@ export class GhCliGitHubClient implements GitHubClient {
 
   async listIssuesByLabel(cwd: string, label: string): Promise<GitHubIssue[]> {
     const result = await this.execGh(
-      ['issue', 'list', '--label', label, '--state', 'open', '--json', 'number,title,body,url,labels,state'],
+      ['issue', 'list', '--label', label, '--state', 'open', '--json', 'number,title,body,url,labels,state,author'],
       cwd,
       `issue list --label ${label}`,
     );
@@ -133,7 +137,7 @@ export class GhCliGitHubClient implements GitHubClient {
 
   async getIssue(cwd: string, issueNumber: number): Promise<GitHubIssue> {
     const result = await this.execGh(
-      ['issue', 'view', String(issueNumber), '--json', 'number,title,body,url,labels,state'],
+      ['issue', 'view', String(issueNumber), '--json', 'number,title,body,url,labels,state,author'],
       cwd,
       `issue view ${issueNumber}`,
     );
@@ -142,13 +146,26 @@ export class GhCliGitHubClient implements GitHubClient {
   }
 
   async postIssueComment(cwd: string, issueNumber: number, body: string): Promise<GitHubComment> {
-    await this.execGh(
+    const result = await this.execGh(
       ['issue', 'comment', String(issueNumber), '--body', body],
       cwd,
       `issue comment ${issueNumber}`,
     );
+    const match = /#issuecomment-(\d+)/i.exec(result.stdout);
+    let commentId = match && match[1] ? match[1] : undefined;
+    if (!commentId) {
+      try {
+        const comments = await this.listIssueComments(cwd, issueNumber);
+        const latest = comments[comments.length - 1];
+        if (latest?.id) {
+          commentId = latest.id;
+        }
+      } catch {
+        // Fallback below if comment listing fails.
+      }
+    }
     return {
-      id: `comment-${Date.now()}`,
+      id: commentId ?? `comment-${Date.now()}`,
       author: 'gh-cli',
       body,
       createdAt: new Date().toISOString(),

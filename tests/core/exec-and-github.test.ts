@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createProgram, runCli } from '../../src/cli/index.js';
-import { NodeCommandRunner } from '../../src/core/exec.js';
-import { MockGitHubClient } from '../../src/core/github-client.js';
+import { type CommandResult, type CommandRunner, NodeCommandRunner } from '../../src/core/exec.js';
+import { GhCliGitHubClient, MockGitHubClient } from '../../src/core/github-client.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -75,6 +75,30 @@ describe('MockGitHubClient', () => {
     expect(pr.number).toBe(1);
     expect(pr.draft).toBe(true);
     expect((await client.getBranchProtection('/repo')).protected).toBe(false);
+  });
+
+  it('parses real numeric comment ID from gh issue comment URL in GhCliGitHubClient', async () => {
+    const fakeRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (args[0] === 'issue' && args[1] === 'comment') {
+          return {
+            command: cmd,
+            args,
+            stdout: 'https://github.com/example/repo/issues/42#issuecomment-987654321\n',
+            stderr: '',
+            exitCode: 0,
+            durationMs: 1,
+          };
+        }
+        return { command: cmd, args, stdout: '{}', stderr: '', exitCode: 0, durationMs: 1 };
+      },
+      async runShell(command): Promise<CommandResult> {
+        return { command, args: [], stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
+      },
+    };
+    const gh = new GhCliGitHubClient(fakeRunner);
+    const comment = await gh.postIssueComment('/repo', 42, 'Need clarification');
+    expect(comment.id).toBe('987654321');
   });
 });
 

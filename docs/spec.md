@@ -64,12 +64,12 @@ Honest UX boundary: pure UI mode requires invoking `/deliver` once in VS Code Ag
 | Command | Purpose | Notable Exit Codes |
 | --- | --- | --- |
 | `doctor` | Tiered 3-mode readiness (`vscode-ui`, `vscode-agent`, `copilot-cli`). Missing `code` is `warn`; missing `copilot` is `skip`. | `0` ok / `1` required check failed |
-| `init` | Scaffolds 16 managed files (`.github/` agents, prompt, hooks, skills, workflow, `CODEOWNERS`, `scripts/verify.sh`, `.copilot-deliver.json`, non-destructive `.vscode/settings*.json`). | `0` ok / `1` refused or failed |
-| `audit` | Zero-config L0 anti-cheat diff auditor (`<base>...<head>`) using base-ref config/waivers and rename-safe `-M` diffs. | `0` pass / `1` violation |
-| `verify` | Runs frozen commands, blocks silent skip flags, verifies non-zero tests ran, supports `--canary`. | `0` pass / `1` failure |
-| `evidence` | Binds spec `AC-*` IDs to Playwright/axe results, `sha256` screenshots, and `commitSha`; flags missing coverage as `UNVERIFIED`. | `0` all verified / `1` incomplete |
-| `run <spec-or-issue>` | Executes the 4-stage pipeline in an isolated worktree using `vscode-agent` (default), `copilot-cli`, or `mock`. | `0` ok or paused / `1` blocked or failed |
-| `watch` | Polls labeled GitHub Issues and local specs directory, auto-resuming clarified issue runs. | `0` ok / `1` failure |
+| `init` | Scaffolds 17 managed files (`.github/` agents, prompt, hooks, skills, workflow, `CODEOWNERS`, `scripts/verify.sh`, `.copilot-deliver.json`, non-destructive `.vscode/settings*.json`, and non-destructive `.gitignore` `.copilot-deliver/` entry). | `0` ok / `1` refused or failed |
+| `audit` | Zero-config L0 anti-cheat diff auditor (`<base>...<head>` or working tree when `head === 'HEAD'`) using base-ref config/waivers and rename-safe `-M` diffs. Rejects working-tree-only self-waivers under `enforce`. | `0` pass / `1` violation |
+| `verify` | Runs frozen commands (loading base-ref config locally and in CI when available), blocks silent skip flags, verifies non-zero tests ran, and supports signal- and mode-safe `--canary`. | `0` pass / `1` failure |
+| `evidence` | Auto-discovers Playwright reports (`.copilot-deliver/evidence/playwright-raw.json`, etc.), enforces repo-contained image paths, binds spec `AC-*` IDs and `commitSha`, and flags missing coverage as `UNVERIFIED`. | `0` all verified / `1` incomplete |
+| `run <spec-or-issue>` | Executes the 4-stage pipeline in an isolated worktree using `vscode-agent` (default), `copilot-cli`, or `mock`. Verifies `.github/agents/deliver-verifier.agent.md` before Stage 3 and opens Draft PR if verdict is not explicit `APPROVE`. | `0` ok or paused / `1` blocked or failed |
+| `watch` | Polls labeled GitHub Issues and local specs directory, auto-resuming clarified issue runs only from issue author or `runner.allowedAnswerAuthors`. | `0` ok / `1` failure |
 | `hook-stop` | Records `.copilot-deliver/signals/<runId>.stop.json` when a runner is active; skips silently otherwise. | Always `0` |
 | `hook-pre-tool` | Evaluates VS Code `PreToolUse` JSON policy against protected paths, `.env*`, and destructive/push shell commands. | `0` allow / `2` deny |
 | `checkpoint` | Writes stage receipt, tracks normalized error streak, writes `BLOCKED.md` on 3 identical failures or `contract_conflict`. | `0` ok / `3` breaker tripped |
@@ -79,8 +79,9 @@ Honest UX boundary: pure UI mode requires invoking `/deliver` once in VS Code Ag
 1. **Base-ref configuration and waiver loading**: `audit` and `verify` load `.copilot-deliver.json` and waivers from the trusted base ref (`origin/main` or merge-base) so PR branches cannot weaken rules or self-waive failures.
 2. **GitHub Rulesets + `CODEOWNERS` vs single-repo limits**: Local hooks and scripts guard accidental agent edits, but production enforcement requires GitHub Rulesets (PR required, status checks required, no direct pushes to `main`), `CODEOWNERS` covering `.github/`, `scripts/verify.sh`, `.copilot-deliver.json`, `schemas/`, `tests/e2e/`, and CI-pinned execution.
 3. **IDE `preToolUse` hook guard**: Blocks edits/writes to protected paths, blocks any access (including read) to `.env*` except `.env.example`, and blocks `git push`, destructive `rm -rf`, and mutating shell redirections/commands on protected paths.
-4. **Read-only Verifier clean-tree check**: Stage 3 enforces `verifierModel !== implementerModel`, omits `resumeSessionId`, denies write/edit/shell tools, and verifies recursive file hashes + `git status --porcelain` (ignoring only `.copilot-deliver/stages/` and `.copilot-deliver/signals/` IPC files). Any other mutation raises `TrustBoundaryError`.
-5. **Secret hygiene**: `.env*` (except `.env.example`) are never read, logged, passed into prompts, or committed.
+4. **Read-only Verifier clean-tree & profile check**: `runner.verifierModel !== runner.implementerModel` is enforced before Stage 0. Before Stage 3 under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against base ref and parsed to assert `strict-tools-list: true`, `model-policy: required`, read-only `tools` (`read`/`search` only), and a distinct `model`. Stage 3 requires explicit `Verdict: APPROVE` for a formal PR (`CHANGES_REQUESTED` opens a Draft PR blocker; missing verdict falls back to Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` (never following outside the worktree) and track non-IPC ignored files (ignoring only `.copilot-deliver/stages/`, `.copilot-deliver/signals/`, and `.copilot-deliver/state/`). Any mutation raises `TrustBoundaryError`.
+5. **Authorized issue replies**: `watch` only auto-resumes paused issue runs when the reply comes from `runner.allowedAnswerAuthors` (when configured) or the issue author.
+6. **Secret hygiene**: `.env*` (except `.env.example`) are never read, searched, logged, passed into prompts, or committed. `hook-pre-tool` fails closed (deny, exit `2`) on malformed stdin JSON.
 
 ## 5. Explicit Non-Goals (v0.1)
 

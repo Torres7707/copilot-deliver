@@ -124,16 +124,14 @@ describe('vscode-agent driver', () => {
       async run(cmd, args, opts): Promise<CommandResult> {
         calls.push({ args: [...args], input: opts?.input, env: opts?.env });
         if (args[0] === 'chat') {
-          setTimeout(() => {
-            void writeStageCheckpoint(cwd, {
-              version: 1,
-              runId,
-              stage: 0,
-              status: 'clear',
-              summary: 'Fresh Stage 0 clear',
-              createdAt: new Date().toISOString(),
-            });
-          }, 25);
+          await writeStageCheckpoint(cwd, {
+            version: 1,
+            runId,
+            stage: 0,
+            status: 'clear',
+            summary: 'Fresh Stage 0 clear',
+            createdAt: new Date().toISOString(),
+          });
         }
         return { command: cmd, args, stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
       },
@@ -171,22 +169,19 @@ describe('vscode-agent driver', () => {
   it('waits stopGraceMs to capture flushing checkpoint after stop hook (signalSource=both)', async () => {
     const cwd = await makeTempDir();
     const runId = 'run-both';
+    let flushPromise: Promise<unknown> | undefined;
     const fakeRunner: CommandRunner = {
       async run(cmd, args): Promise<CommandResult> {
         if (args[0] === 'chat') {
-          setTimeout(() => {
-            void runHookStop({ cwd, runId, stage: 2, stdinText: '{"done":true}' });
-          }, 15);
-          setTimeout(() => {
-            void writeStageCheckpoint(cwd, {
-              version: 1,
-              runId,
-              stage: 2,
-              status: 'done',
-              summary: 'Flushed during grace window',
-              createdAt: new Date().toISOString(),
-            });
-          }, 45);
+          await runHookStop({ cwd, runId, stage: 2, stdinText: '{"done":true}' });
+          flushPromise = writeStageCheckpoint(cwd, {
+            version: 1,
+            runId,
+            stage: 2,
+            status: 'done',
+            summary: 'Flushed during grace window',
+            createdAt: new Date().toISOString(),
+          });
         }
         return { command: cmd, args, stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
       },
@@ -206,6 +201,7 @@ describe('vscode-agent driver', () => {
       stage: 2,
       signalTimeoutMs: 1000,
     });
+    await flushPromise;
 
     expect(result.exitCode).toBe(0);
     expect(result.signalSource).toBe('both');
@@ -218,9 +214,7 @@ describe('vscode-agent driver', () => {
     const fakeRunner: CommandRunner = {
       async run(cmd, args): Promise<CommandResult> {
         if (args[0] === 'chat') {
-          setTimeout(() => {
-            void runHookStop({ cwd, runId, stage: 3, reason: 'Verifier done' });
-          }, 15);
+          await runHookStop({ cwd, runId, stage: 3, reason: 'Verifier done' });
         }
         return { command: cmd, args, stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
       },
@@ -293,6 +287,35 @@ describe('vscode-agent driver', () => {
     expect(result.stderr).toContain(checkpointPath);
     expect(result.stderr).toContain(stopPath);
     expect(result.stderr).toContain(`copilot-deliver checkpoint --run ${runId} --stage 1`);
+  });
+
+  it('ignores stop signals tagged for a different stage', async () => {
+    const cwd = await makeTempDir();
+    const runId = 'run-stage-scope';
+    const fakeRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        if (args[0] === 'chat') {
+          await runHookStop({ cwd, runId, stage: 1, reason: 'Wrong stage signal' });
+        }
+        return { command: cmd, args, stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
+      },
+      async runShell(command): Promise<CommandResult> {
+        return { command, args: [], stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
+      },
+    };
+
+    const driver = new VsCodeAgentDriver(fakeRunner, {
+      pollIntervalMs: 10,
+      stopGraceMs: 20,
+    });
+    const result = await driver.invoke({
+      prompt: 'Stage 2',
+      cwd,
+      runId,
+      stage: 2,
+      signalTimeoutMs: 80,
+    });
+    expect(result.exitCode).toBe(124);
   });
 
   it('passes live smoke check against local VS Code CLI when installed', async () => {

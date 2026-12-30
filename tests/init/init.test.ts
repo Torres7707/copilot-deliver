@@ -318,7 +318,7 @@ describe('init', () => {
     expect(dryRes.ok).toBe(true);
     expect(dryRes.dryRun).toBe(true);
     expect(dryRes.writtenFiles).toEqual([]);
-    expect(dryRes.plan.actions).toHaveLength(16);
+    expect(dryRes.plan.actions).toHaveLength(17);
     expect(await readdir(dryDir)).toEqual(['package.json']);
 
     const cancelDir = await makeTempDir();
@@ -336,7 +336,7 @@ describe('init', () => {
       confirmFn: async () => true,
     });
     expect(approveRes.ok).toBe(true);
-    expect(approveRes.writtenFiles).toHaveLength(16);
+    expect(approveRes.writtenFiles).toHaveLength(17);
 
     const nonInteractiveDir = await makeTempDir();
     await writeFile(
@@ -370,29 +370,29 @@ describe('init', () => {
 
     const first = await runInit({ cwd, yes: true });
     expect(first.ok).toBe(true);
-    expect(first.writtenFiles).toHaveLength(16);
+    expect(first.writtenFiles).toHaveLength(17);
 
     const merged = await readFile(instructionsPath, 'utf8');
     expect(merged.startsWith(existingText)).toBe(true);
     expect(merged).toContain(COPILOT_INSTRUCTIONS_START);
     expect(merged).toContain(COPILOT_INSTRUCTIONS_END);
 
-    // Second run skips all 16 files and does not duplicate fenced markers
+    // Second run skips all 17 files and does not duplicate fenced markers
     const second = await runInit({ cwd, yes: true });
     expect(second.ok).toBe(true);
     expect(second.writtenFiles).toEqual([]);
-    expect(second.skippedFiles).toHaveLength(16);
+    expect(second.skippedFiles).toHaveLength(17);
     const afterSecond = await readFile(instructionsPath, 'utf8');
     expect(afterSecond).toBe(merged);
     expect(afterSecond.split(COPILOT_INSTRUCTIONS_START)).toHaveLength(2);
 
-    // Force refresh updates the fenced block and 14 other files while never overwriting .vscode/settings.json
+    // Force refresh updates the fenced block and 14 other files while never overwriting .vscode/settings.json or .gitignore with .copilot-deliver/
     const trailingNote = '\nFooter note preserved.\n';
     await writeFile(instructionsPath, `${merged}${trailingNote}`, 'utf8');
     const forced = await runInit({ cwd, yes: true, force: true });
     expect(forced.ok).toBe(true);
     expect(forced.writtenFiles).toHaveLength(15);
-    expect(forced.skippedFiles).toEqual(['.vscode/settings.json']);
+    expect(forced.skippedFiles).toEqual(['.vscode/settings.json', '.gitignore']);
     const afterForce = await readFile(instructionsPath, 'utf8');
     expect(afterForce.startsWith(existingText)).toBe(true);
     expect(afterForce.endsWith(trailingNote)).toBe(true);
@@ -413,7 +413,7 @@ describe('init', () => {
 
     const result = await runInit({ cwd, yes: true });
     expect(result.ok).toBe(true);
-    expect(result.writtenFiles).toHaveLength(16);
+    expect(result.writtenFiles).toHaveLength(17);
 
     // Fresh copilot-instructions.md <= 100 lines and references /deliver + deliver.agent.md
     const instructions = await readFile(path.join(cwd, '.github', 'copilot-instructions.md'), 'utf8');
@@ -447,15 +447,22 @@ describe('init', () => {
     expect(hooksConfig.hooks.preToolUse[0]?.command).toContain('hook-pre-tool');
     expect(hooksConfig.hooks.stop[0]?.command).toContain('hook-stop');
 
-    // Safe .vscode/settings.json created with reversible autoApprove and explicit deny
+    // Safe .vscode/settings.json created with reversible autoApprove, explicit deny, and .env search.exclude
     const settings = JSON.parse(
       await readFile(path.join(cwd, '.vscode', 'settings.json'), 'utf8'),
-    ) as { 'chat.tools.terminal.autoApprove': Record<string, boolean> };
+    ) as {
+      'chat.tools.terminal.autoApprove': Record<string, boolean>;
+      'search.exclude': Record<string, boolean>;
+    };
     expect(settings['chat.tools.terminal.autoApprove']['./scripts/verify.sh']).toBe(true);
     expect(settings['chat.tools.terminal.autoApprove']['copilot-deliver checkpoint']).toBe(true);
     expect(settings['chat.tools.terminal.autoApprove']['git push']).toBe(false);
     expect(settings['chat.tools.terminal.autoApprove']['rm -rf']).toBe(false);
     expect(settings['chat.tools.terminal.autoApprove']['.env']).toBe(false);
+    expect(settings['search.exclude']['**/.env']).toBe(true);
+    expect(settings['search.exclude']['**/.env.*']).toBe(true);
+    expect(settings['search.exclude']['**/.env.example']).toBe(false);
+    expect(await readFile(path.join(cwd, '.gitignore'), 'utf8')).toContain('.copilot-deliver/');
 
     // scripts/verify.sh is executable
     const verifyStat = await stat(path.join(cwd, 'scripts', 'verify.sh'));
@@ -548,6 +555,9 @@ describe('init', () => {
       resolveRef: async () => '0'.repeat(40),
       getMergeBase: async () => '0'.repeat(40),
       getDiffNameStatus: async () => [],
+      getDiffWorkingTreeNameStatus: async () => [],
+      listUntrackedFiles: async () => [],
+      listIgnoredFiles: async () => [],
       getFileAtRef: async () => null,
       getDiffPatch: async () => '',
       getStatusPorcelain: async () => [],
@@ -598,5 +608,32 @@ describe('init', () => {
     );
     expect(recommended).toContain('chat.tools.terminal.autoApprove');
     expect(res.plan.warnings.join('\n')).toContain('.vscode/settings.copilot-deliver.recommended.json');
+  });
+
+  it('appends .copilot-deliver/ non-destructively to existing .gitignore and excludes metacharacter commands from autoApprove', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(path.join(cwd, '.gitignore'), 'node_modules/\ndist/\n', 'utf8');
+    await writeFile(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({
+        name: 'meta-scripts',
+        scripts: {
+          lint: 'eslint .',
+          test: 'vitest run && echo done',
+        },
+      }),
+      'utf8',
+    );
+
+    const res = await runInit({ cwd, yes: true });
+    expect(res.ok).toBe(true);
+    expect(await readFile(path.join(cwd, '.gitignore'), 'utf8')).toBe(
+      'node_modules/\ndist/\n.copilot-deliver/\n',
+    );
+    const settings = JSON.parse(
+      await readFile(path.join(cwd, '.vscode', 'settings.json'), 'utf8'),
+    ) as { 'chat.tools.terminal.autoApprove': Record<string, boolean> };
+    expect(settings['chat.tools.terminal.autoApprove']['npm run lint']).toBe(true);
+    expect(settings['chat.tools.terminal.autoApprove']['npm run test']).toBeUndefined();
   });
 });

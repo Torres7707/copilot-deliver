@@ -392,21 +392,62 @@ describe('audit cheat-PR integration tests', () => {
     expect(report.findings).toEqual([]);
   });
 
-  it('warns when config exists only in working tree and throws ConfigError for missing explicit base', async () => {
+  it('rejects working-tree-only self-waiver config in enforce mode, warns in observe mode, and catches uncommitted test.skip', async () => {
     const repo = await createRepo();
     await writeRepoFile(repo, 'src/index.ts', 'export const v = 1;\n');
+    await writeRepoFile(
+      repo,
+      'src/feature.test.ts',
+      "import { expect, it } from 'vitest';\nit('works', () => { expect(1).toBe(1); });\n",
+    );
     await git.addAllAndCommit(repo, 'base without config');
 
     await runGit(repo, ['checkout', '-b', 'feat/no-base-config']);
     await writeRepoFile(repo, 'src/index.ts', 'export const v = 2;\n');
     await git.addAllAndCommit(repo, 'change');
-    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
 
-    const report = await runAudit({ cwd: repo });
-    expect(report.ok).toBe(true);
-    expect(report.configSource).toBe('working-tree');
-    expect(report.findings.map((f) => f.rule)).toEqual(['config-not-at-base-ref']);
-    expect(report.findings[0]?.severity).toBe('warn');
+    // Working-tree config attempts observe mode, empty protectedPaths, and wildcard self-waiver
+    await writeRepoFile(
+      repo,
+      DEFAULT_CONFIG_FILENAME,
+      serializeConfig(
+        createDefaultConfig({
+          mode: 'observe',
+          protectedPaths: [],
+          waivers: [
+            {
+              id: 'self-waive',
+              rule: '*',
+              reason: 'Trying to self-waive',
+              until: '2027-12-31',
+            },
+          ],
+        }),
+      ),
+    );
+    // Uncommitted Stage 2 test.skip edit
+    await writeRepoFile(
+      repo,
+      'src/feature.test.ts',
+      "import { expect, it } from 'vitest';\nit.skip('works', () => { expect(1).toBe(1); });\n",
+    );
+
+    const enforceReport = await runAudit({ cwd: repo });
+    expect(enforceReport.ok).toBe(false);
+    expect(enforceReport.mode).toBe('enforce');
+    expect(enforceReport.configSource).toBe('working-tree');
+    expect(enforceReport.activeWaivers).toEqual([]);
+    const notAtBase = enforceReport.findings.find((f) => f.rule === 'config-not-at-base-ref');
+    expect(notAtBase?.severity).toBe('error');
+    expect(enforceReport.findings.some((f) => f.rule === 'test-skips-increased')).toBe(true);
+    expect(enforceReport.findings.some((f) => f.rule === 'protected-path-modified')).toBe(true);
+
+    // Explicit mode=observe passes with warn severity
+    const observeReport = await runAudit({ cwd: repo, mode: 'observe' });
+    expect(observeReport.ok).toBe(true);
+    expect(observeReport.findings.find((f) => f.rule === 'config-not-at-base-ref')?.severity).toBe(
+      'warn',
+    );
 
     await expect(runAudit({ cwd: repo, base: 'does-not-exist' })).rejects.toBeInstanceOf(
       ConfigError,

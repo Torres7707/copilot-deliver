@@ -53,9 +53,31 @@ async function loadEffectiveConfig(
   return loadConfig(repoRoot);
 }
 
+interface ReplyAuthz {
+  allowedAnswerAuthors?: readonly string[];
+  issueAuthor?: string;
+}
+
+function isAuthorizedReplyAuthor(author: string, authz: ReplyAuthz): boolean {
+  const normalizedAuthor = author.trim().toLowerCase();
+  if (normalizedAuthor.length === 0) {
+    return false;
+  }
+  if (authz.allowedAnswerAuthors && authz.allowedAnswerAuthors.length > 0) {
+    return authz.allowedAnswerAuthors.some(
+      (allowed) => allowed.trim().toLowerCase() === normalizedAuthor,
+    );
+  }
+  if (authz.issueAuthor && authz.issueAuthor.trim().length > 0) {
+    return authz.issueAuthor.trim().toLowerCase() === normalizedAuthor;
+  }
+  return false;
+}
+
 function findLatestHumanReply(
   comments: GitHubComment[],
   state: RunState,
+  authz: ReplyAuthz,
 ): GitHubComment | null {
   let anchorIndex = -1;
   if (state.questionCommentId) {
@@ -88,7 +110,10 @@ function findLatestHumanReply(
     if (comment.body.includes(QUESTION_COMMENT_MARKER)) {
       return false;
     }
-    return comment.body.trim().length > 0;
+    if (comment.body.trim().length === 0) {
+      return false;
+    }
+    return isAuthorizedReplyAuthor(comment.author, authz);
   });
 
   return replies.length > 0 ? (replies[replies.length - 1] ?? null) : null;
@@ -207,7 +232,11 @@ export async function runWatch(options: WatchOptions): Promise<WatchResult> {
             continue;
           }
           const comments = await github.listIssueComments(repoRoot, state.issueNumber);
-          const reply = findLatestHumanReply(comments, state);
+          const issue = await github.getIssue(repoRoot, state.issueNumber).catch(() => null);
+          const reply = findLatestHumanReply(comments, state, {
+            allowedAnswerAuthors: config.runner.allowedAnswerAuthors,
+            issueAuthor: issue?.author,
+          });
           if (!reply) {
             continue;
           }

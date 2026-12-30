@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_SIGNALS_DIR,
@@ -10,8 +10,8 @@ import {
   assertSafeRunId,
   getStopSignalPath,
 } from '../core/checkpoint-schema.js';
-import { DEFAULT_RUNNER_CONFIG } from '../core/config.js';
-import { listRunStates } from '../core/run-state.js';
+import { DEFAULT_CONFIG_FILENAME, DEFAULT_RUNNER_CONFIG, loadConfig } from '../core/config.js';
+import { type RunStage, listRunStates } from '../core/run-state.js';
 import { readOptionalStdin } from './stdin.js';
 
 export {
@@ -37,6 +37,25 @@ export interface HookStopResult {
   path?: string;
   signal?: StopSignalPayload;
   reason?: string;
+}
+
+interface ResolvedActiveSession {
+  runId: string;
+  targetCwd: string;
+  stage?: StageNumber;
+}
+
+function runStageToNumber(stage: RunStage): StageNumber {
+  switch (stage) {
+    case 'stage-0-disambiguate':
+      return 0;
+    case 'stage-1-contract-tests':
+      return 1;
+    case 'stage-2-implement':
+      return 2;
+    case 'stage-3-verify':
+      return 3;
+  }
 }
 
 async function resolveMainRepoRootIfWorktree(cwd: string): Promise<string | null> {
@@ -70,18 +89,38 @@ async function safeRealpath(target: string): Promise<string> {
   }
 }
 
-export async function resolveActiveRunId(
+async function loadStateDir(candidateRoots: readonly string[]): Promise<string> {
+  for (const root of candidateRoots) {
+    const configPath = path.join(root, DEFAULT_CONFIG_FILENAME);
+    try {
+      await access(configPath);
+      const config = await loadConfig(root);
+      return config.runner.stateDir;
+    } catch {
+      // Try next root or default.
+    }
+  }
+  return DEFAULT_RUNNER_CONFIG.stateDir;
+}
+
+async function resolveActiveSession(
   cwd: string,
   explicitRunId?: string,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<string | null> {
+): Promise<ResolvedActiveSession | null> {
   if (explicitRunId && explicitRunId.trim().length > 0) {
-    return assertSafeRunId(explicitRunId);
+    return {
+      runId: assertSafeRunId(explicitRunId),
+      targetCwd: cwd,
+    };
   }
 
   const envRunId = env.COPILOT_DELIVER_RUN_ID?.trim();
   if (envRunId && envRunId.length > 0) {
-    return assertSafeRunId(envRunId);
+    return {
+      runId: assertSafeRunId(envRunId),
+      targetCwd: cwd,
+    };
   }
 
   const resolvedCwd = await safeRealpath(cwd);
@@ -91,42 +130,61 @@ export async function resolveActiveRunId(
     candidateRoots.push(mainRepoRoot);
   }
 
-  const runningCandidates: Array<{ runId: string; updatedAt: string; matchesCwd: boolean }> = [];
+  const stateDir = await loadStateDir(candidateRoots);
+  const matchingCandidates: Array<{
+    runId: string;
+    worktreePath: string;
+    stage: StageNumber;
+    updatedAt: string;
+  }> = [];
+
   for (const root of candidateRoots) {
     let states;
     try {
-      states = await listRunStates(root, DEFAULT_RUNNER_CONFIG.stateDir);
+      states = await listRunStates(root, stateDir);
     } catch {
       continue;
     }
     for (const state of states) {
-      if (state.status !== 'running') {
+      if (state.status !== 'running' || state.worktreePath === undefined) {
         continue;
       }
-      const matchesCwd =
-        state.worktreePath !== undefined &&
-        (await safeRealpath(state.worktreePath)) === resolvedCwd;
-      runningCandidates.push({
+      if ((await safeRealpath(state.worktreePath)) !== resolvedCwd) {
+        continue;
+      }
+      matchingCandidates.push({
         runId: state.runId,
+        worktreePath: state.worktreePath,
+        stage: runStageToNumber(state.stage),
         updatedAt: state.updatedAt,
-        matchesCwd,
       });
     }
   }
 
-  if (runningCandidates.length === 0) {
+  if (matchingCandidates.length === 0) {
     return null;
   }
 
-  runningCandidates.sort((a, b) => {
-    if (a.matchesCwd !== b.matchesCwd) {
-      return a.matchesCwd ? -1 : 1;
-    }
-    return b.updatedAt.localeCompare(a.updatedAt);
-  });
+  matchingCandidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const best = matchingCandidates[0];
+  if (!best) {
+    return null;
+  }
 
-  const best = runningCandidates[0];
-  return best ? assertSafeRunId(best.runId) : null;
+  return {
+    runId: assertSafeRunId(best.runId),
+    targetCwd: best.worktreePath,
+    stage: best.stage,
+  };
+}
+
+export async function resolveActiveRunId(
+  cwd: string,
+  explicitRunId?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  const session = await resolveActiveSession(cwd, explicitRunId, env);
+  return session?.runId ?? null;
 }
 
 function parseStageEnv(env: NodeJS.ProcessEnv): StageNumber | undefined {
@@ -154,9 +212,9 @@ export async function runHookStop(options: HookStopOptions = {}): Promise<HookSt
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const env = options.env ?? process.env;
 
-  let runId: string | null;
+  let session: ResolvedActiveSession | null;
   try {
-    runId = await resolveActiveRunId(cwd, options.runId, env);
+    session = await resolveActiveSession(cwd, options.runId, env);
   } catch {
     return {
       ok: true,
@@ -165,30 +223,30 @@ export async function runHookStop(options: HookStopOptions = {}): Promise<HookSt
     };
   }
 
-  if (!runId) {
+  if (!session) {
     return {
       ok: true,
       skipped: true,
-      reason: 'No active runner session; skipped stop signal.',
+      reason: 'No active runner session for this worktree; skipped stop signal.',
     };
   }
 
   const stdinText =
     options.stdinText !== undefined ? options.stdinText : await readOptionalStdin();
   const hookPayload = parseOptionalPayload(stdinText);
-  const stage = options.stage ?? parseStageEnv(env);
+  const stage = options.stage ?? parseStageEnv(env) ?? session.stage;
   const createdAt = options.createdAt ?? new Date().toISOString();
 
   const signal: StopSignalPayload = StopSignalSchema.parse({
     version: 1,
-    runId,
+    runId: session.runId,
     ...(stage !== undefined ? { stage } : {}),
     ...(options.reason ? { reason: options.reason } : {}),
     createdAt,
     ...(hookPayload !== undefined ? { hookPayload } : {}),
   });
 
-  const targetPath = getStopSignalPath(cwd, runId);
+  const targetPath = getStopSignalPath(session.targetCwd, session.runId);
   const dir = path.dirname(targetPath);
   await mkdir(dir, { recursive: true });
   const tmpPath = path.join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);

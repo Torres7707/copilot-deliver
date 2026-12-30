@@ -114,6 +114,7 @@ describe('runWatch', () => {
           url: 'https://github.com/example/repo/issues/7',
           labels: ['ready-for-ai'],
           state: 'open',
+          author: 'octocat',
         },
         {
           number: 8,
@@ -129,7 +130,7 @@ describe('runWatch', () => {
     const driver = new MockCopilotDriver({
       handler: (opts) => {
         if (opts.agent === 'deliver-verifier') {
-          return { stdout: 'Verifier approved' };
+          return { stdout: 'Verifier approved\nVerdict: APPROVE' };
         }
         if (opts.prompt.includes('deliver-spec-seams')) {
           return { stdout: JSON.stringify({ status: 'clear', summary: 'Clear' }) };
@@ -191,6 +192,7 @@ describe('runWatch', () => {
           url: 'https://github.com/example/repo/issues/15',
           labels: ['ready-for-ai'],
           state: 'open',
+          author: 'octocat',
         },
       ],
     });
@@ -218,7 +220,7 @@ describe('runWatch', () => {
         { stdout: JSON.stringify({ status: 'clear', summary: 'Using localStorage' }) },
         { stdout: 'Stage 1 tests' },
         { stdout: 'Stage 2 implementation' },
-        { stdout: 'Verifier approved' },
+        { stdout: 'Verifier approved\nVerdict: APPROVE' },
       ],
     });
 
@@ -254,8 +256,32 @@ describe('runWatch', () => {
     expect(idlePoll.processed).toHaveLength(0);
     expect(github.pullRequests).toHaveLength(0);
 
-    // Human replies after the bot's question comment.
+    // Unauthorized third-party commenter MUST be ignored.
     const existingComments = github.comments.get(15) ?? [];
+    existingComments.push({
+      id: 'stranger-reply-1',
+      author: 'random-stranger',
+      body: 'Use cookies instead!',
+      createdAt: new Date().toISOString(),
+    });
+    github.comments.set(15, existingComments);
+
+    const strangerPoll = await runWatch({
+      cwd: repoRoot,
+      once: true,
+      copilotDriver: driver,
+      git,
+      github,
+      runtime,
+      commandRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+    });
+    expect(strangerPoll.ok).toBe(true);
+    expect(strangerPoll.processed).toHaveLength(0);
+
+    // Issue author replies after the bot's question comment.
     existingComments.push({
       id: 'human-reply-1',
       author: 'octocat',
@@ -285,5 +311,91 @@ describe('runWatch', () => {
     expect(driver.calls[1]?.prompt).toContain('Use localStorage please.');
     expect(github.pullRequests).toHaveLength(1);
     expect(github.pullRequests[0]?.draft).toBe(false);
+  });
+
+  it('accepts configured runner.allowedAnswerAuthors even when different from issue author', async () => {
+    const { repoRoot, initialSha } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({
+        version: 1,
+        runner: { allowedAnswerAuthors: ['lead-reviewer'] },
+      }),
+      'utf8',
+    );
+    const github = new MockGitHubClient({
+      issues: [
+        {
+          number: 21,
+          title: 'Compact header',
+          body: '# Compact header\n\n- AC-1: Shrink header on scroll\n',
+          url: 'https://github.com/example/repo/issues/21',
+          labels: ['ready-for-ai'],
+          state: 'open',
+          author: 'reporter',
+        },
+      ],
+    });
+    const driver = new MockCopilotDriver({
+      responses: [
+        {
+          stdout: JSON.stringify({
+            status: 'needs_clarification',
+            summary: 'Confirm sticky height',
+            questions: [
+              {
+                id: 'q1',
+                question: 'Sticky height?',
+                options: [
+                  { label: '48px', value: '48', recommended: true },
+                  { label: '56px', value: '56' },
+                ],
+              },
+            ],
+          }),
+        },
+        { stdout: JSON.stringify({ status: 'clear', summary: 'Using 48px' }) },
+        { stdout: 'Stage 1' },
+        { stdout: 'Stage 2' },
+        { stdout: 'Verdict: APPROVE' },
+      ],
+    });
+
+    await runDelivery({
+      cwd: repoRoot,
+      input: '#21',
+      copilotDriver: driver,
+      git,
+      github,
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+    });
+
+    const comments = github.comments.get(21) ?? [];
+    comments.push({
+      id: 'c-reviewer',
+      author: 'lead-reviewer',
+      body: 'Use 48px.',
+      createdAt: new Date().toISOString(),
+    });
+    github.comments.set(21, comments);
+
+    const resumed = await runWatch({
+      cwd: repoRoot,
+      once: true,
+      copilotDriver: driver,
+      git,
+      github,
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+    });
+    expect(resumed.processed).toHaveLength(1);
+    expect(resumed.processed[0]?.status).toBe('succeeded');
   });
 });

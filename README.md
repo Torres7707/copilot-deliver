@@ -38,10 +38,11 @@ spec / issue
 
 ## Trust Boundaries
 
-- **Base-ref governance**: `audit` and `verify` load `.copilot-deliver.json` and time-bounded `waivers` from the trusted base ref (`origin/main` or merge-base), ignoring PR-branch self-weakening or self-waivers.
-- **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` (exit `2` on deny) to block edits to protected paths (`.github/hooks/`, `.github/workflows/`, `schemas/`, `scripts/verify.sh`, `.copilot-deliver.json`, `docs/specs/`), any access (including reads) to `.env*` except `.env.example`, `git push`, destructive `rm -rf`, and mutating shell commands on protected paths.
+- **Base-ref governance**: `audit` and `verify` (both locally and in CI) load `.copilot-deliver.json` and time-bounded `waivers` from the trusted base ref (`origin/main` or merge-base). Under `enforce`, `audit` audits uncommitted working-tree edits by default and refuses working-tree-only self-waivers or `mode: observe` overrides.
+- **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` (exit `2` on deny, failing closed on malformed stdin) to enforce a strict read-only allow-list: non-read tools touching protected paths (including `apply_patch`, `uri`, `..` traversals, and `file://` URIs), `.env*` reads/searches (allowing `.env.example`), dangerous `git` commands (`push`, `reset --hard`, `branch -f/-D`, `apply`, `stash pop/drop/clear`), protected ancestor `rm`, and shell commands/interpreters touching protected paths are blocked.
+- **Authorized issue replies**: `watch` auto-resumes clarified issue runs only from `runner.allowedAnswerAuthors` (when configured) or the issue author, ignoring untrusted third-party comments.
 - **Single-repo limits vs GitHub Rulesets**: Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
-- **Clean-tree Verifier check**: Stage 3 runs in a fresh context with `verifierModel !== implementerModel`, read-only tools (`[read, search]`), and verifies recursive file hashes + `git status --porcelain` (ignoring only `.copilot-deliver/stages/` and `.copilot-deliver/signals/` IPC files). Any mutation throws `TrustBoundaryError`.
+- **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, `model-policy: required`, read-only `tools`, and distinct `model`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
 
 ## Explicit Non-Goals (v0.1)
 
@@ -117,9 +118,10 @@ copilot-deliver watch --once --label ready-for-ai
 | `hook-pre-tool` | Enforce VS Code `PreToolUse` policy for protected paths, `.env*`, and shell mutations | `--cwd`, `--tool`, `--path`, `--command`, `--json` (`0` allow / `2` deny) |
 | `checkpoint` | Record stage receipt and enforce standalone 3-round identical-error circuit breaker | `--run`, `--stage`, `--status`, `--summary`, `--error`, `--error-file`, `--reason`, `--spec`, `--branch`, `--max-rounds`, `--cwd`, `--json` (`0` ok / `3` breaker tripped) |
 
-## Scaffolded Layout (16 Managed Files)
+## Scaffolded Layout (17 Managed Files)
 
 ```text
+.gitignore                                         # Non-destructively appends .copilot-deliver/
 .copilot-deliver.json                              # Frozen commands, protectedPaths, runner.driver: "vscode-agent"
 .github/
   CODEOWNERS                                       # Governance ownership template

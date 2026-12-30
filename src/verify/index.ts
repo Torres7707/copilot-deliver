@@ -1,4 +1,5 @@
-import { readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { chmodSync, writeFileSync } from 'node:fs';
+import { chmod, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_CONFIG_FILENAME,
@@ -129,11 +130,11 @@ async function toRepoRelativePath(
 
 async function loadVerifyConfig(
   cwd: string,
-  env: NodeJS.ProcessEnv,
+  _env: NodeJS.ProcessEnv,
   git: GitClient,
   configPath?: string,
 ): Promise<{ config: DeliverConfig; configSource: 'base-ref' | 'working-tree' }> {
-  if (isCiEnv(env) && (await git.isGitRepo(cwd))) {
+  if (await git.isGitRepo(cwd)) {
     const repoRoot = await git.getRepoRoot(cwd).catch(() => cwd);
     const relPath = await toRepoRelativePath(
       cwd,
@@ -417,7 +418,10 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
       } else {
         const displayFile = formatDisplayPath(cwd, targetPath);
         let originalBytes: Buffer;
+        let originalMode: number;
         try {
+          const fileStat = await stat(targetPath);
+          originalMode = fileStat.mode;
           originalBytes = await readFile(targetPath);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -426,7 +430,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
             enabled: true,
             file: displayFile,
             caughtFailure: false,
-            restored: true,
+            restored: false,
             reason: `Unable to read canary target file ${displayFile}: ${message}`,
           };
           return { ok, cwd, configSource, stages, canary, testsRun };
@@ -436,14 +440,34 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
         let restored = false;
         let canaryExitCode = 0;
 
+        const restoreOnSignal = (signal: NodeJS.Signals): void => {
+          try {
+            writeFileSync(targetPath, originalBytes);
+            chmodSync(targetPath, originalMode);
+          } finally {
+            process.removeListener('SIGINT', onSigint);
+            process.removeListener('SIGTERM', onSigterm);
+            process.kill(process.pid, signal);
+          }
+        };
+        const onSigint = (): void => restoreOnSignal('SIGINT');
+        const onSigterm = (): void => restoreOnSignal('SIGTERM');
+
+        process.on('SIGINT', onSigint);
+        process.on('SIGTERM', onSigterm);
+
         try {
           await writeFile(targetPath, sabotaged);
           const canaryRun = await commandRunner.runShell(testCommand, { cwd, env });
           canaryExitCode = canaryRun.exitCode;
         } finally {
+          process.removeListener('SIGINT', onSigint);
+          process.removeListener('SIGTERM', onSigterm);
           await writeFile(targetPath, originalBytes);
+          await chmod(targetPath, originalMode);
           const restoredBytes = await readFile(targetPath);
-          restored = restoredBytes.equals(originalBytes);
+          const restoredStat = await stat(targetPath);
+          restored = restoredBytes.equals(originalBytes) && restoredStat.mode === originalMode;
         }
 
         if (canaryExitCode === 0) {

@@ -144,6 +144,7 @@ async function readFreshStopSignal(
   filePath: string,
   runId: string,
   dispatchedAt: number,
+  expectedStage?: StageNumber,
 ): Promise<StopSignalPayload | null> {
   let raw: string;
   try {
@@ -165,6 +166,9 @@ async function readFreshStopSignal(
   }
   const payload = parsed.data;
   if (payload.runId !== runId) {
+    return null;
+  }
+  if (expectedStage !== undefined && payload.stage !== undefined && payload.stage !== expectedStage) {
     return null;
   }
   if (!isFreshTimestamp(payload.createdAt, dispatchedAt)) {
@@ -363,7 +367,7 @@ export class VsCodeAgentDriver implements AgentDriver {
         const checkpoint = await readFreshCheckpoint(checkpointPath, runId, stage, dispatchedAt);
         if (checkpoint) {
           const maybeStop = stopSignal ?? (stopSignalPath
-            ? await readFreshStopSignal(stopSignalPath, runId, dispatchedAt)
+            ? await readFreshStopSignal(stopSignalPath, runId, dispatchedAt, stage)
             : null);
           return {
             exitCode: 0,
@@ -380,7 +384,7 @@ export class VsCodeAgentDriver implements AgentDriver {
       }
 
       if (!stopSignal && stopSignalPath) {
-        stopSignal = await readFreshStopSignal(stopSignalPath, runId, dispatchedAt);
+        stopSignal = await readFreshStopSignal(stopSignalPath, runId, dispatchedAt, stage);
         if (stopSignal) {
           stopDetectedAt = Date.now();
         }

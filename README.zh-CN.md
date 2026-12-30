@@ -38,10 +38,11 @@ spec / issue
 
 ## 信任边界
 
-- **基于基线分支的治理配置**：`audit` 与 `verify` 优先从可信基线（`origin/main` 或 merge-base）读取 `.copilot-deliver.json` 与限时 `waivers`，PR 分支无法自行放宽规则或自批豁免。
-- **IDE `preToolUse` 钩子守卫**：`.github/hooks/hooks.json` 调用 `copilot-deliver hook-pre-tool`（拒绝时退出码 `2`），拦截对受保护路径（`.github/hooks/`、`.github/workflows/`、`schemas/`、`scripts/verify.sh`、`.copilot-deliver.json`、`docs/specs/`）的修改、对 `.env*`（放行 `.env.example`）的任意读写、`git push`、危险 `rm -rf` 及修改受保护路径的 shell 命令。
+- **基于基线分支的治理配置**：`audit` 与 `verify`（本地与 CI 均适用）优先从可信基线（`origin/main` 或 merge-base）读取 `.copilot-deliver.json` 与限时 `waivers`。`audit` 默认包含未提交的工作区变更，且在 `enforce` 模式下拒绝仅存在于工作区的自批豁免或 `mode: observe` 降级。
+- **IDE `preToolUse` 钩子守卫**：`.github/hooks/hooks.json` 调用 `copilot-deliver hook-pre-tool`（拒绝时退出码 `2`，畸形 JSON 输入 fail-closed），采用严格只读白名单：拦截所有非只读工具（含 `apply_patch`、`uri`、`..` 穿越与 `file://` URI）修改受保护路径、对 `.env*`（放行 `.env.example`）的读写与搜索、危险 `git` 命令（`push`、`reset --hard`、`branch -f/-D`、`apply`、`stash pop/drop/clear`）、删除受保护祖先目录以及涉及受保护路径的脚本/解释器命令。
+- **受信任 Issue 回复鉴权**：`watch` 仅在回复者属于 `runner.allowedAnswerAuthors`（如已配置）或为 Issue 作者本人时才自动恢复等待澄清的任务，忽略第三方无关评论。
 - **单仓库边界 vs GitHub Rulesets**：本地钩子与脚本可防误改；生产级防作弊必须配合 GitHub Rulesets / 分支保护、`CODEOWNERS` 审查和 CI 固定版本校验。
-- **只读 Verifier 净树校验**：Stage 3 强制 `verifierModel !== implementerModel`、不传 `resumeSessionId`、仅开放 `[read, search]`，并在结束后比对递归文件哈希与 `git status --porcelain`（仅忽略 `.copilot-deliver/stages/` 与 `.copilot-deliver/signals/` IPC 文件）。任何意外修改都会抛出 `TrustBoundaryError`。
+- **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、`model-policy: required`、只读工具及独立模型。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
 
 ## 明确的非目标（v0.1）
 
@@ -117,9 +118,10 @@ copilot-deliver watch --once --label ready-for-ai
 | `hook-pre-tool` | 按 VS Code `PreToolUse` JSON 规范拦截受保护路径、`.env*` 与危险 shell 命令 | `--cwd`, `--tool`, `--path`, `--command`, `--json`（`0` 放行 / `2` 拒绝） |
 | `checkpoint` | 写入阶段回执并执行独立 3 轮同指纹硬熔断 | `--run`, `--stage`, `--status`, `--summary`, `--error`, `--error-file`, `--reason`, `--spec`, `--branch`, `--max-rounds`, `--cwd`, `--json`（`0` 正常 / `3` 熔断） |
 
-## 脚手架目录结构（16 个受管文件）
+## 脚手架目录结构（17 个受管文件）
 
 ```text
+.gitignore                                         # 非破坏性追加 .copilot-deliver/
 .copilot-deliver.json                              # 冻结命令、protectedPaths、runner.driver: "vscode-agent"
 .github/
   CODEOWNERS                                       # 治理路径属主模板

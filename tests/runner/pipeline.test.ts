@@ -89,6 +89,25 @@ async function createTempRepo(configOverrides?: DeliverConfigInput): Promise<{
     );
   }
 
+  await mkdir(path.join(repoRoot, '.github', 'agents'), { recursive: true });
+  await writeFile(
+    path.join(repoRoot, '.github', 'agents', 'deliver-verifier.agent.md'),
+    [
+      '---',
+      'name: deliver-verifier',
+      'tools: [read, search]',
+      'strict-tools-list: true',
+      'model: gpt-4.1',
+      'model-policy: required',
+      'handoffs: []',
+      '---',
+      '',
+      '# Verifier',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
   const initialSha = await git.addAllAndCommit(repoRoot, 'initial commit');
   return { repoRoot, specFile, initialSha };
 }
@@ -230,7 +249,7 @@ describe('runDelivery pipeline', () => {
           await writeFile(path.join(opts.cwd, 'src/avatar.ts'), 'export const size = 2;\n', 'utf8');
           return { stdout: 'Repaired implementation' };
         }
-        return { stdout: 'Verifier review: all ACs verified and scoped cleanly.' };
+        return { stdout: 'Verifier review: all ACs verified and scoped cleanly.\nVerdict: APPROVE' };
       },
     });
 
@@ -326,7 +345,7 @@ describe('runDelivery pipeline', () => {
         },
         { stdout: 'Stage 1 tests written' },
         { stdout: 'Stage 2 implementation complete' },
-        { stdout: 'Stage 3 verifier approved' },
+        { stdout: 'Stage 3 verifier approved\nVerdict: APPROVE' },
       ],
     });
 
@@ -505,7 +524,7 @@ describe('runDelivery pipeline', () => {
         { stdout: 'Stage 2 attempt 2' },
         { stdout: 'Stage 2 attempt 3' },
         { stdout: 'Stage 2 attempt 4' },
-        { stdout: 'Verifier ok' },
+        { stdout: 'Verifier ok\nVerdict: APPROVE' },
       ],
     });
 
@@ -792,7 +811,7 @@ describe('runDelivery pipeline', () => {
                   cwd: wtCwd,
                   runId,
                   stage: 3,
-                  reason: 'Read-only verifier approved all ACs',
+                  reason: 'Read-only verifier approved all ACs. Verdict: APPROVE',
                 });
               }
             }, 15);
@@ -851,5 +870,136 @@ describe('runDelivery pipeline', () => {
     expect(stage3Call?.args).toContain('deliver-verifier');
     expect(github.createdPrRequests).toHaveLength(1);
     expect(github.createdPrRequests[0]?.draft).toBe(false);
+  });
+
+  it('rejects tampered deliver-verifier.agent.md under vscode-agent before Stage 3', async () => {
+    const { repoRoot, specFile, initialSha } = await createTempRepo({
+      version: 1,
+      runner: {
+        driver: 'vscode-agent',
+        vscode: { executable: 'fake-code', pollIntervalMs: 10, stageTimeoutSeconds: 5 },
+      },
+    });
+    await mkdir(path.join(repoRoot, '.github', 'agents'), { recursive: true });
+    await writeFile(
+      path.join(repoRoot, '.github', 'agents', 'deliver-verifier.agent.md'),
+      '---\nname: deliver-verifier\ntools: [read, edit]\nstrict-tools-list: true\nmodel: gpt-4.1\nmodel-policy: required\n---\n',
+      'utf8',
+    );
+    await git.addAllAndCommit(repoRoot, 'tampered verifier agent');
+
+    const fakeCodeRunner: CommandRunner = {
+      async run(cmd, args, opts): Promise<CommandResult> {
+        if (cmd === 'fake-code' && args[0] === 'chat') {
+          const runId = opts?.env?.COPILOT_DELIVER_RUN_ID ?? '';
+          const stageNum = Number.parseInt(opts?.env?.COPILOT_DELIVER_STAGE ?? '0', 10) as 0 | 1 | 2;
+          await runCheckpoint({
+            cwd: opts?.cwd ?? repoRoot,
+            runId,
+            stage: stageNum,
+            status: stageNum === 0 ? 'clear' : 'done',
+            summary: 'ok',
+          });
+        }
+        return { command: cmd, args, stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
+      },
+      runShell: (command, opts) => commandRunner.runShell(command, opts),
+    };
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: specFile,
+        git,
+        github: new RecordingGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner: fakeCodeRunner,
+        runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+        runAuditFn: async () => passingAudit(),
+        runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+      }),
+    ).rejects.toBeInstanceOf(TrustBoundaryError);
+  });
+
+  it('opens blocked Draft PR on CHANGES_REQUESTED, Draft PR on unknown verdict, and catches symlink target mutation safely', async () => {
+    // 1. CHANGES_REQUESTED -> blocked Draft PR with BLOCKED.md
+    const changesRepo = await createTempRepo();
+    const changesGh = new RecordingGitHubClient();
+    const changesDriver = new MockCopilotDriver({
+      responses: [
+        { stdout: JSON.stringify({ status: 'clear', summary: 'Clear' }) },
+        { stdout: 'Stage 1' },
+        { stdout: 'Stage 2' },
+        { stdout: 'Missing empty state test.\nVerdict: CHANGES_REQUESTED' },
+      ],
+    });
+    const changesRes = await runDelivery({
+      cwd: changesRepo.repoRoot,
+      input: changesRepo.specFile,
+      copilotDriver: changesDriver,
+      git,
+      github: changesGh,
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? changesRepo.repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, changesRepo.initialSha),
+    });
+    expect(changesRes.ok).toBe(false);
+    expect(changesRes.status).toBe('blocked');
+    expect(changesGh.createdPrRequests[0]?.draft).toBe(true);
+
+    // 2. UNKNOWN verdict (e.g., hook-stop without APPROVE) -> Draft PR awaiting human sign-off
+    const unknownRepo = await createTempRepo();
+    const unknownGh = new RecordingGitHubClient();
+    const unknownDriver = new MockCopilotDriver({
+      responses: [
+        { stdout: JSON.stringify({ status: 'clear', summary: 'Clear' }) },
+        { stdout: 'Stage 1' },
+        { stdout: 'Stage 2' },
+        { stdout: JSON.stringify({ version: 1, runId: 'r1', createdAt: new Date().toISOString() }) },
+      ],
+    });
+    const unknownRes = await runDelivery({
+      cwd: unknownRepo.repoRoot,
+      input: unknownRepo.specFile,
+      copilotDriver: unknownDriver,
+      git,
+      github: unknownGh,
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? unknownRepo.repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, unknownRepo.initialSha),
+    });
+    expect(unknownRes.ok).toBe(true);
+    expect(unknownGh.createdPrRequests[0]?.draft).toBe(true);
+    expect(unknownGh.createdPrRequests[0]?.body).toContain('Awaiting human verifier sign-off');
+
+    // 3. Symlink mutation caught via readlink without reading outside worktree
+    const symRepo = await createTempRepo();
+    const { symlink } = await import('node:fs/promises');
+    const symDriver = new MockCopilotDriver({
+      handler: async (opts, idx) => {
+        if (idx === 0) return { stdout: JSON.stringify({ status: 'clear', summary: 'Clear' }) };
+        if (idx === 1 || idx === 2) return { stdout: 'ok' };
+        await symlink('/etc/hosts', path.join(opts.cwd, 'sneaky-link'));
+        return { stdout: 'Verdict: APPROVE' };
+      },
+    });
+    await expect(
+      runDelivery({
+        cwd: symRepo.repoRoot,
+        input: symRepo.specFile,
+        copilotDriver: symDriver,
+        git,
+        github: new RecordingGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+        runVerifyFn: async (opts) => passingVerify(opts.cwd ?? symRepo.repoRoot),
+        runAuditFn: async () => passingAudit(),
+        runEvidenceFn: async (opts) => passingEvidence(opts.specPath, symRepo.initialSha),
+      }),
+    ).rejects.toBeInstanceOf(TrustBoundaryError);
   });
 });

@@ -27,6 +27,9 @@ export interface GitClient {
   resolveRef(cwd: string, ref: string): Promise<string | null>;
   getMergeBase(cwd: string, baseRef: string, headRef?: string): Promise<string>;
   getDiffNameStatus(cwd: string, baseRef: string, headRef?: string): Promise<DiffEntry[]>;
+  getDiffWorkingTreeNameStatus(cwd: string, baseRef: string): Promise<DiffEntry[]>;
+  listUntrackedFiles(cwd: string): Promise<string[]>;
+  listIgnoredFiles(cwd: string): Promise<string[]>;
   getFileAtRef(cwd: string, ref: string, filePath: string): Promise<string | null>;
   getDiffPatch(
     cwd: string,
@@ -210,6 +213,57 @@ export class ExecGitClient implements GitClient {
       `diff -M --name-status ${baseRef}...${headRef}`,
     );
     return parseNameStatusZ(result.stdout);
+  }
+
+  async getDiffWorkingTreeNameStatus(cwd: string, baseRef: string): Promise<DiffEntry[]> {
+    const result = await this.execGit(
+      cwd,
+      ['-c', 'core.quotepath=false', 'diff', '-M', '--name-status', '-z', baseRef],
+      `diff -M --name-status ${baseRef}`,
+    );
+    return parseNameStatusZ(result.stdout);
+  }
+
+  async listUntrackedFiles(cwd: string): Promise<string[]> {
+    const result = await this.execGit(
+      cwd,
+      ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'],
+      'ls-files --others --exclude-standard',
+    );
+    return result.stdout.split('\0').filter((entry) => entry.length > 0);
+  }
+
+  async listIgnoredFiles(cwd: string): Promise<string[]> {
+    const result = await this.execGit(
+      cwd,
+      [
+        '-c',
+        'core.quotepath=false',
+        'ls-files',
+        '--others',
+        '--ignored',
+        '--exclude-standard',
+        '-z',
+        '--',
+        '.',
+        ':!node_modules',
+        ':!node_modules/**',
+      ],
+      'ls-files --others --ignored --exclude-standard',
+    );
+    return result.stdout
+      .split('\0')
+      .filter((entry) => {
+        if (entry.length === 0) {
+          return false;
+        }
+        const normalized = entry.replaceAll('\\', '/');
+        return (
+          normalized !== 'node_modules' &&
+          !normalized.startsWith('node_modules/') &&
+          !normalized.includes('/node_modules/')
+        );
+      });
   }
 
   async getFileAtRef(cwd: string, ref: string, filePath: string): Promise<string | null> {

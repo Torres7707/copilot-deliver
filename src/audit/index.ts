@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   DEFAULT_CONFIG_FILENAME,
+  DEFAULT_PROTECTED_PATHS,
   type DeliverConfig,
   type DeliverMode,
   type Waiver,
@@ -31,6 +32,7 @@ export interface AuditOptions {
   cwd?: string;
   base?: string;
   head?: string;
+  includeWorkingTree?: boolean;
   mode?: DeliverMode;
   configPath?: string;
   git?: GitClient;
@@ -202,14 +204,17 @@ async function checkBlockedFile(
   git: GitClient,
   cwd: string,
   headRef: string,
+  includeWorkingTree: boolean,
 ): Promise<AuditFinding[]> {
-  let content = await git.getFileAtRef(cwd, headRef, 'BLOCKED.md');
-  if (content === null && headRef === 'HEAD') {
+  let content: string | null = null;
+  if (includeWorkingTree) {
     try {
       content = await readFile(path.resolve(cwd, 'BLOCKED.md'), 'utf8');
     } catch {
       content = null;
     }
+  } else {
+    content = await git.getFileAtRef(cwd, headRef, 'BLOCKED.md');
   }
   if (content === null || content.trim().length === 0) {
     return [];
@@ -251,11 +256,39 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
 
   const baseRef = await resolveBaseRef(git, cwd, options?.base);
   const mergeBase = await git.getMergeBase(cwd, baseRef, headRef);
-  const diffEntries = await git.getDiffNameStatus(cwd, mergeBase, headRef);
+  const includeWorkingTree = options?.includeWorkingTree ?? headRef === 'HEAD';
+
+  let diffEntries: DiffEntry[];
+  if (includeWorkingTree) {
+    const wtDiff = await git.getDiffWorkingTreeNameStatus(cwd, mergeBase);
+    const untracked = await git.listUntrackedFiles(cwd);
+    const knownPaths = new Set(wtDiff.map((entry) => normalizeRepoPath(entry.path)));
+    diffEntries = [...wtDiff];
+    for (const filePath of untracked) {
+      const normalized = normalizeRepoPath(filePath);
+      if (normalized.length > 0 && !knownPaths.has(normalized)) {
+        knownPaths.add(normalized);
+        diffEntries.push({ status: 'A', path: filePath });
+      }
+    }
+  } else {
+    diffEntries = await git.getDiffNameStatus(cwd, mergeBase, headRef);
+  }
 
   const loaded = await loadAuthoritativeConfig(git, cwd, mergeBase, configPath);
   const { config, configSource } = loaded;
-  const mode = options?.mode ?? config.mode;
+
+  // Anti-self-waiver: when config does not exist at base ref, do not honor working-tree
+  // mode=observe or waivers, and always union DEFAULT_PROTECTED_PATHS.
+  const mode: DeliverMode =
+    configSource === 'working-tree'
+      ? (options?.mode ?? 'enforce')
+      : (options?.mode ?? config.mode);
+  const effectiveWaivers: Waiver[] = configSource === 'working-tree' ? [] : config.waivers;
+  const effectiveProtectedPaths: string[] =
+    configSource === 'working-tree'
+      ? [...new Set([...DEFAULT_PROTECTED_PATHS, ...config.protectedPaths])]
+      : config.protectedPaths;
 
   const monorepoScope = await discoverMonorepoScope({
     cwd,
@@ -266,10 +299,18 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
     diffEntries,
   });
 
-  const rawFindings: AuditFinding[] = [...loaded.findings];
+  const rawFindings: AuditFinding[] = loaded.findings.map((finding) => {
+    if (finding.rule === 'config-not-at-base-ref') {
+      return {
+        ...finding,
+        severity: mode === 'observe' ? 'warn' : 'error',
+      };
+    }
+    return finding;
+  });
 
   // Check 1: Protected paths (always checked across root and all diff entries).
-  rawFindings.push(...checkProtectedPaths(diffEntries, config.protectedPaths));
+  rawFindings.push(...checkProtectedPaths(diffEntries, effectiveProtectedPaths));
 
   // Checks 2 & 3: AST test delta, suppression comments, and direction-aware config diffs.
   for (const entry of diffEntries) {
@@ -283,8 +324,22 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
     const sourcePath = entry.oldPath ?? entry.path;
     const beforeContent =
       entry.status === 'A' ? null : await git.getFileAtRef(cwd, mergeBase, sourcePath);
-    const afterContent =
-      entry.status === 'D' ? null : await git.getFileAtRef(cwd, headRef, entry.path);
+    let afterContent: string | null;
+    if (entry.status === 'D') {
+      afterContent = null;
+    } else if (includeWorkingTree) {
+      try {
+        afterContent = await readFile(path.resolve(cwd, entry.path), 'utf8');
+      } catch (err) {
+        if (isErrnoCode(err, 'ENOENT')) {
+          afterContent = null;
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      afterContent = await git.getFileAtRef(cwd, headRef, entry.path);
+    }
 
     rawFindings.push(...auditTestAndSuppressionEntry({ entry, beforeContent, afterContent }));
 
@@ -315,10 +370,10 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
   rawFindings.push(...checkGeneratedArtifactDrift(diffEntries, config));
 
   // Check 5: BLOCKED.md gate.
-  rawFindings.push(...(await checkBlockedFile(git, cwd, headRef)));
+  rawFindings.push(...(await checkBlockedFile(git, cwd, headRef, includeWorkingTree)));
 
   // Check 6: Protected waivers and enforce/observe mode resolution.
-  const waivedResult = applyWaivers(rawFindings, config.waivers, now);
+  const waivedResult = applyWaivers(rawFindings, effectiveWaivers, now);
   const ok = computeAuditOk(waivedResult.findings, mode);
 
   const report: AuditReport = {

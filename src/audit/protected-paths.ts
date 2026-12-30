@@ -1,10 +1,15 @@
+import path from 'node:path';
 import type { DiffEntry } from '../core/git.js';
 import type { AuditFinding } from './index.js';
 
 const REGEX_META_CHARS = /[.*+?^${}()|[\]\\]/;
 
 export function normalizeRepoPath(filePath: string): string {
-  let normalized = filePath.replaceAll('\\', '/').replace(/\/{2,}/g, '/');
+  const slashed = filePath.replaceAll('\\', '/').replace(/\/{2,}/g, '/').trim();
+  if (slashed.length === 0) {
+    return '';
+  }
+  let normalized = path.posix.normalize(slashed);
   while (normalized.startsWith('./')) {
     normalized = normalized.slice(2);
   }
@@ -14,7 +19,7 @@ export function normalizeRepoPath(filePath: string): string {
   while (normalized.endsWith('/')) {
     normalized = normalized.slice(0, -1);
   }
-  return normalized;
+  return normalized === '.' ? '' : normalized;
 }
 
 function escapeRegExpChar(ch: string): string {

@@ -14,6 +14,28 @@ export const VERIFY_SCRIPT_PATH = 'scripts/verify.sh';
 export const VSCODE_HOOKS_CONFIG_PATH = '.github/hooks/hooks.json';
 export const VSCODE_SETTINGS_PATH = '.vscode/settings.json';
 export const VSCODE_RECOMMENDED_SETTINGS_PATH = '.vscode/settings.copilot-deliver.recommended.json';
+export const GITIGNORE_PATH = '.gitignore';
+export const GITIGNORE_COPILOT_DELIVER_ENTRY = '.copilot-deliver/';
+
+const UNSAFE_AUTO_APPROVE_META_REGEX = /[;&|`$<>]/;
+
+export function hasCopilotDeliverGitignoreEntry(content: string): boolean {
+  return content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .some((line) => line === '.copilot-deliver' || line === '.copilot-deliver/' || line === '/.copilot-deliver' || line === '/.copilot-deliver/');
+}
+
+export function mergeGitignore(existing: string): string {
+  if (hasCopilotDeliverGitignoreEntry(existing)) {
+    return existing;
+  }
+  if (existing.length === 0) {
+    return `${GITIGNORE_COPILOT_DELIVER_ENTRY}\n`;
+  }
+  const separator = existing.endsWith('\n') ? '' : '\n';
+  return `${existing}${separator}${GITIGNORE_COPILOT_DELIVER_ENTRY}\n`;
+}
 
 export const COPILOT_INSTRUCTIONS_START = '<!-- copilot-deliver:start -->';
 export const COPILOT_INSTRUCTIONS_END = '<!-- copilot-deliver:end -->';
@@ -319,7 +341,7 @@ function buildDeliverAgent(): string {
     '   `copilot-deliver checkpoint --run <runId> --stage 2 --status done --summary "<summary>" --spec <specPath>`',
     '',
     '## Stage 3: Evidence & Independent Verifier Handoff',
-    '1. Run `copilot-deliver evidence --spec <specPath> --json` in the integrated terminal and confirm every `AC-N` is verified.',
+    '1. Generate Playwright report evidence (for example `.copilot-deliver/evidence/playwright-raw.json` using `copilot-deliver/playwright-reporter`), then run `copilot-deliver evidence --spec <specPath> --json` in the integrated terminal and confirm every `AC-N` is verified.',
     '2. Prompt the user to click the **Hand off to read-only deliver-verifier** button below so verification runs in a fresh, strictly read-only, distinct-model context.',
     '',
     '## Redlines',
@@ -411,17 +433,16 @@ function buildSafeVsCodeSettings(detection: DetectedProject): string {
     'copilot-deliver evidence': true,
   };
 
-  if (detection.commands.typecheck) {
-    autoApprove[detection.commands.typecheck] = true;
-  }
-  if (detection.commands.lint) {
-    autoApprove[detection.commands.lint] = true;
-  }
-  if (detection.commands.test) {
-    autoApprove[detection.commands.test] = true;
-  }
-  if (detection.commands.build) {
-    autoApprove[detection.commands.build] = true;
+  for (const slot of ['typecheck', 'lint', 'test', 'build'] as const) {
+    const candidate = detection.commands[slot];
+    const body = detection.scriptBodies?.[slot] ?? '';
+    if (
+      candidate &&
+      !UNSAFE_AUTO_APPROVE_META_REGEX.test(candidate) &&
+      !UNSAFE_AUTO_APPROVE_META_REGEX.test(body)
+    ) {
+      autoApprove[candidate] = true;
+    }
   }
 
   autoApprove['git push'] = false;
@@ -430,6 +451,11 @@ function buildSafeVsCodeSettings(detection: DetectedProject): string {
 
   const settings = {
     'chat.tools.terminal.autoApprove': autoApprove,
+    'search.exclude': {
+      '**/.env': true,
+      '**/.env.*': true,
+      '**/.env.example': false,
+    },
   };
   return `${JSON.stringify(settings, null, 2)}\n`;
 }
@@ -672,6 +698,10 @@ export function buildManagedFiles(detection: DetectedProject): {
     {
       path: '.github/CODEOWNERS',
       content: buildCodeowners(),
+    },
+    {
+      path: GITIGNORE_PATH,
+      content: `${GITIGNORE_COPILOT_DELIVER_ENTRY}\n`,
     },
   ];
 

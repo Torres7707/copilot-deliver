@@ -23,6 +23,7 @@ export interface DetectedProject {
   monorepo: boolean;
   workspacePackages: string[];
   commands: CommandsConfig;
+  scriptBodies?: Partial<Record<keyof CommandsConfig, string>>;
   contract: ContractConfig;
   warnings: string[];
 }
@@ -532,11 +533,16 @@ export async function detectProject(
   }
 
   const commands: CommandsConfig = {};
+  const scriptBodies: Partial<Record<keyof CommandsConfig, string>> = {};
   const slots: readonly CommandSlot[] = ['typecheck', 'lint', 'test', 'build', 'e2e', 'apiGen'];
   for (const slot of slots) {
     const rootScript = findMatchingScript(rootScripts, slot);
     if (rootScript !== null) {
       commands[slot] = formatPackageManagerCommand(packageManager, rootScript);
+      const body = rootScripts[rootScript];
+      if (body !== undefined) {
+        scriptBodies[slot] = body;
+      }
       continue;
     }
 
@@ -619,6 +625,7 @@ export async function detectProject(
     monorepo,
     workspacePackages: packages,
     commands,
+    scriptBodies,
     contract,
     warnings,
   };

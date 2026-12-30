@@ -150,6 +150,7 @@ export const RunnerConfigSchema = z.object({
     .default(DEFAULT_RUNNER_CONFIG.pollIntervalSeconds),
   runtime: RunnerRuntimeSchema.default(DEFAULT_RUNNER_CONFIG.runtime),
   driver: DriverTypeSchema.default(DEFAULT_RUNNER_CONFIG.driver),
+  allowedAnswerAuthors: z.array(z.string().trim().min(1)).optional(),
   vscode: VsCodeRunnerConfigSchema.default(() => ({ ...DEFAULT_VSCODE_RUNNER_CONFIG })),
 });
 export type RunnerConfig = z.infer<typeof RunnerConfigSchema>;
@@ -167,6 +168,8 @@ export const EvidenceConfigSchema = z.object({
     .min(1)
     .default(() => [...DEFAULT_EVIDENCE_CONFIG.viewports]),
   requireAxe: z.boolean().default(DEFAULT_EVIDENCE_CONFIG.requireAxe),
+  playwrightReportPath: z.string().min(1).optional(),
+  axeReportPath: z.string().min(1).optional(),
 });
 export type EvidenceConfig = z.infer<typeof EvidenceConfigSchema>;
 
