@@ -1,0 +1,531 @@
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { loadConfig } from '../../src/core/config.js';
+import type { CommandResult, CommandRunner } from '../../src/core/exec.js';
+import type { GitClient } from '../../src/core/git.js';
+import { MockGitHubClient } from '../../src/core/github-client.js';
+import { parseSpecMarkdown } from '../../src/core/spec-parser.js';
+import { runDoctor } from '../../src/doctor/index.js';
+import { planInit, runInit } from '../../src/init/index.js';
+import {
+  COPILOT_INSTRUCTIONS_END,
+  COPILOT_INSTRUCTIONS_START,
+} from '../../src/init/templates.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-init-')));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('init', () => {
+  it('refuses to scaffold a pure empty directory without package.json and suggests official starters', async () => {
+    const cwd = await makeTempDir();
+
+    const plan = await planInit({ cwd });
+    expect(plan.hasPackageJson).toBe(false);
+    expect(plan.contractType).toBe('none');
+    expect(plan.actions).toEqual([]);
+    const combinedWarnings = plan.warnings.join('\n');
+    expect(combinedWarnings).toContain('Vite');
+    expect(combinedWarnings).toContain('Next.js');
+    expect(combinedWarnings).toContain('Nuxt');
+    expect(combinedWarnings).toContain('SvelteKit');
+    expect(combinedWarnings).toContain('Open-WC');
+
+    const result = await runInit({ cwd, yes: true });
+    expect(result.ok).toBe(false);
+    expect(result.dryRun).toBe(false);
+    expect(result.writtenFiles).toEqual([]);
+    expect(result.skippedFiles).toEqual([]);
+    expect(await readdir(cwd)).toEqual([]);
+  });
+
+  it('detects pnpm, npm, yarn, and bun package managers and records only real scripts', async () => {
+    const cases: Array<{
+      lockfile?: string;
+      packageManagerField?: string;
+      expectedPm: 'pnpm' | 'npm' | 'yarn' | 'bun';
+      scripts: Record<string, string>;
+    }> = [
+      {
+        lockfile: 'pnpm-lock.yaml',
+        expectedPm: 'pnpm',
+        scripts: {
+          'type-check': 'tsc --noEmit',
+          'test:unit': 'vitest run',
+          'test:e2e': 'playwright test',
+          'openapi:gen': 'openapi-typescript schemas/openapi.yaml',
+        },
+      },
+      {
+        lockfile: 'package-lock.json',
+        expectedPm: 'npm',
+        scripts: {
+          lint: 'eslint .',
+          build: 'vite build',
+          test: 'echo "Error: no test specified" && exit 1',
+        },
+      },
+      {
+        lockfile: 'yarn.lock',
+        expectedPm: 'yarn',
+        scripts: {
+          typecheck: 'tsc --noEmit',
+          test: 'jest',
+        },
+      },
+      {
+        lockfile: 'bun.lock',
+        expectedPm: 'bun',
+        scripts: {
+          build: 'bun build',
+          test: 'bun test',
+        },
+      },
+      {
+        packageManagerField: 'pnpm@9.15.0',
+        expectedPm: 'pnpm',
+        scripts: {
+          build: 'vite build',
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const cwd = await makeTempDir();
+      const pkgContent = JSON.stringify(
+        {
+          name: 'fixture-app',
+          ...(tc.packageManagerField ? { packageManager: tc.packageManagerField } : {}),
+          scripts: tc.scripts,
+        },
+        null,
+        2,
+      );
+      await writeFile(path.join(cwd, 'package.json'), pkgContent, 'utf8');
+      if (tc.lockfile) {
+        await writeFile(path.join(cwd, tc.lockfile), '# lock\n', 'utf8');
+      }
+
+      const result = await runInit({ cwd, yes: true });
+      expect(result.ok).toBe(true);
+      expect(result.plan.hasPackageJson).toBe(true);
+      expect(result.plan.packageManager).toBe(tc.expectedPm);
+
+      const config = await loadConfig(cwd);
+      expect(config.workspace?.packageManager).toBe(tc.expectedPm);
+      expect(config.workspace?.monorepo).toBe(false);
+
+      if (tc.lockfile === 'pnpm-lock.yaml') {
+        expect(config.commands).toEqual({
+          typecheck: 'pnpm run type-check',
+          test: 'pnpm run test:unit',
+          e2e: 'pnpm run test:e2e',
+          apiGen: 'pnpm run openapi:gen',
+        });
+      } else if (tc.lockfile === 'package-lock.json') {
+        expect(config.commands).toEqual({
+          lint: 'npm run lint',
+          build: 'npm run build',
+        });
+      } else if (tc.lockfile === 'yarn.lock') {
+        expect(config.commands).toEqual({
+          typecheck: 'yarn run typecheck',
+          test: 'yarn run test',
+        });
+      } else if (tc.lockfile === 'bun.lock') {
+        expect(config.commands).toEqual({
+          build: 'bun run build',
+          test: 'bun run test',
+        });
+      } else {
+        expect(config.commands).toEqual({
+          build: 'pnpm run build',
+        });
+      }
+
+      // package.json and lockfile remain byte-for-byte identical
+      expect(await readFile(path.join(cwd, 'package.json'), 'utf8')).toBe(pkgContent);
+      if (tc.lockfile) {
+        expect(await readFile(path.join(cwd, tc.lockfile), 'utf8')).toBe('# lock\n');
+      }
+    }
+  });
+
+  it('detects pnpm-workspace and package.json workspaces, ignores allowBuilds-only yaml, and warns on tools without scripts', async () => {
+    const pnpmMono = await makeTempDir();
+    await writeFile(path.join(pnpmMono, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+    await writeFile(
+      path.join(pnpmMono, 'pnpm-workspace.yaml'),
+      "packages:\n  - 'apps/*'\n  - 'packages/*'\nallowBuilds:\n  esbuild: true\n",
+      'utf8',
+    );
+    await writeFile(
+      path.join(pnpmMono, 'package.json'),
+      JSON.stringify({
+        name: 'mono-root',
+        devDependencies: {
+          typescript: '^5.9.0',
+          eslint: '^9.0.0',
+          vitest: '^3.0.0',
+          '@playwright/test': '^1.50.0',
+          'openapi-typescript': '^7.0.0',
+        },
+      }),
+      'utf8',
+    );
+    await mkdir(path.join(pnpmMono, 'apps', 'web'), { recursive: true });
+    await writeFile(
+      path.join(pnpmMono, 'apps', 'web', 'package.json'),
+      JSON.stringify({ name: '@mono/web', scripts: { test: 'vitest run' } }),
+      'utf8',
+    );
+    await mkdir(path.join(pnpmMono, 'packages', 'ui'), { recursive: true });
+    await writeFile(
+      path.join(pnpmMono, 'packages', 'ui', 'package.json'),
+      JSON.stringify({ name: '@mono/ui' }),
+      'utf8',
+    );
+    await mkdir(path.join(pnpmMono, 'packages', '.hidden'), { recursive: true });
+    await writeFile(
+      path.join(pnpmMono, 'packages', '.hidden', 'package.json'),
+      JSON.stringify({ name: '@mono/hidden' }),
+      'utf8',
+    );
+    await mkdir(path.join(pnpmMono, 'packages', 'node_modules', 'ignored'), { recursive: true });
+    await writeFile(
+      path.join(pnpmMono, 'packages', 'node_modules', 'ignored', 'package.json'),
+      JSON.stringify({ name: 'ignored' }),
+      'utf8',
+    );
+
+    const monoRes = await runInit({ cwd: pnpmMono, yes: true });
+    expect(monoRes.ok).toBe(true);
+    const monoConfig = await loadConfig(pnpmMono);
+    expect(monoConfig.workspace).toEqual({
+      root: '.',
+      packageManager: 'pnpm',
+      monorepo: true,
+      packages: ['apps/web', 'packages/ui'],
+    });
+    expect(monoConfig.commands).toEqual({});
+
+    const warningText = monoRes.plan.warnings.join('\n');
+    expect(warningText).toMatch(/TypeScript/i);
+    expect(warningText).toMatch(/ESLint/i);
+    expect(warningText).toMatch(/vitest\/jest/i);
+    expect(warningText).toMatch(/@playwright\/test/i);
+    expect(warningText).toMatch(/openapi-typescript/i);
+    expect(warningText).toContain('apps/web');
+
+    // package.json workspaces object form
+    const npmMono = await makeTempDir();
+    await writeFile(
+      path.join(npmMono, 'package.json'),
+      JSON.stringify({ name: 'npm-mono', workspaces: { packages: ['packages/*'] } }),
+      'utf8',
+    );
+    await mkdir(path.join(npmMono, 'packages', 'shared'), { recursive: true });
+    await writeFile(
+      path.join(npmMono, 'packages', 'shared', 'package.json'),
+      JSON.stringify({ name: '@acme/shared' }),
+      'utf8',
+    );
+    const npmPlan = await planInit({ cwd: npmMono });
+    expect(npmPlan.contractType).toBe('type-shared');
+
+    // allowBuilds-only pnpm-workspace.yaml is NOT a monorepo
+    const singleRepo = await makeTempDir();
+    await writeFile(path.join(singleRepo, 'pnpm-workspace.yaml'), 'allowBuilds:\n  esbuild: true\n', 'utf8');
+    await writeFile(path.join(singleRepo, 'package.json'), JSON.stringify({ name: 'single' }), 'utf8');
+    const singleRes = await runInit({ cwd: singleRepo, yes: true });
+    const singleConfig = await loadConfig(singleRepo);
+    expect(singleRes.ok).toBe(true);
+    expect(singleConfig.workspace?.monorepo).toBe(false);
+  });
+
+  it('detects all 4 contract strategies and respects explicit override', async () => {
+    const schemaDir = await makeTempDir();
+    await mkdir(path.join(schemaDir, 'schemas'), { recursive: true });
+    await mkdir(path.join(schemaDir, 'src', 'api', 'generated'), { recursive: true });
+    await writeFile(path.join(schemaDir, 'schemas', 'openapi.yaml'), 'openapi: 3.1.0\n', 'utf8');
+    await writeFile(
+      path.join(schemaDir, 'package.json'),
+      JSON.stringify({ name: 'schema-app', scripts: { 'api:gen': 'openapi-typescript schemas/openapi.yaml' } }),
+      'utf8',
+    );
+    await runInit({ cwd: schemaDir, yes: true });
+    const schemaConfig = await loadConfig(schemaDir);
+    expect(schemaConfig.contract).toEqual({
+      type: 'generated-from-schema',
+      schemaPath: 'schemas/openapi.yaml',
+      generatedDir: 'src/api/generated',
+      apiGenCommand: 'npm run api:gen',
+    });
+
+    const sharedDir = await makeTempDir();
+    await writeFile(
+      path.join(sharedDir, 'package.json'),
+      JSON.stringify({ name: 'trpc-app', dependencies: { '@trpc/client': '^11.0.0' } }),
+      'utf8',
+    );
+    await runInit({ cwd: sharedDir, yes: true });
+    expect((await loadConfig(sharedDir)).contract.type).toBe('type-shared');
+
+    const manualDir = await makeTempDir();
+    await mkdir(path.join(manualDir, 'src', 'mocks'), { recursive: true });
+    await writeFile(
+      path.join(manualDir, 'package.json'),
+      JSON.stringify({ name: 'manual-app', devDependencies: { msw: '^2.0.0' } }),
+      'utf8',
+    );
+    await runInit({ cwd: manualDir, yes: true });
+    expect((await loadConfig(manualDir)).contract).toEqual({
+      type: 'manual',
+      manualEndpointsDir: 'src/mocks',
+    });
+
+    const noneDir = await makeTempDir();
+    await writeFile(path.join(noneDir, 'package.json'), JSON.stringify({ name: 'plain-app' }), 'utf8');
+    await runInit({ cwd: noneDir, yes: true });
+    expect((await loadConfig(noneDir)).contract.type).toBe('none');
+
+    // Explicit override wins
+    const overrideDir = await makeTempDir();
+    await writeFile(path.join(overrideDir, 'package.json'), JSON.stringify({ name: 'override-app' }), 'utf8');
+    await runInit({ cwd: overrideDir, yes: true, contractType: 'manual' });
+    expect((await loadConfig(overrideDir)).contract.type).toBe('manual');
+  });
+
+  it('supports dry-run, confirmFn cancellation/approval, and refuses non-interactive writes without --yes', async () => {
+    const dryDir = await makeTempDir();
+    await writeFile(path.join(dryDir, 'package.json'), JSON.stringify({ name: 'dry-app' }), 'utf8');
+    const dryRes = await runInit({ cwd: dryDir, dryRun: true });
+    expect(dryRes.ok).toBe(true);
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.writtenFiles).toEqual([]);
+    expect(dryRes.plan.actions).toHaveLength(12);
+    expect(await readdir(dryDir)).toEqual(['package.json']);
+
+    const cancelDir = await makeTempDir();
+    await writeFile(path.join(cancelDir, 'package.json'), JSON.stringify({ name: 'cancel-app' }), 'utf8');
+    const cancelRes = await runInit({
+      cwd: cancelDir,
+      confirmFn: async () => false,
+    });
+    expect(cancelRes.ok).toBe(false);
+    expect(cancelRes.writtenFiles).toEqual([]);
+    expect(await readdir(cancelDir)).toEqual(['package.json']);
+
+    const approveRes = await runInit({
+      cwd: cancelDir,
+      confirmFn: async () => true,
+    });
+    expect(approveRes.ok).toBe(true);
+    expect(approveRes.writtenFiles).toHaveLength(12);
+
+    const nonInteractiveDir = await makeTempDir();
+    await writeFile(
+      path.join(nonInteractiveDir, 'package.json'),
+      JSON.stringify({ name: 'ci-app' }),
+      'utf8',
+    );
+    const origStdinTty = process.stdin.isTTY;
+    const origStdoutTty = process.stdout.isTTY;
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+    Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
+    try {
+      const refused = await runInit({ cwd: nonInteractiveDir });
+      expect(refused.ok).toBe(false);
+      expect(refused.writtenFiles).toEqual([]);
+      expect(refused.plan.warnings.join('\n')).toMatch(/--yes|--dry-run/);
+      expect(await readdir(nonInteractiveDir)).toEqual(['package.json']);
+    } finally {
+      Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
+      Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
+    }
+  });
+
+  it('preserves existing copilot-instructions.md, skips on second run without duplicating, and refreshes only fenced block with --force', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(path.join(cwd, 'package.json'), JSON.stringify({ name: 'existing-app' }), 'utf8');
+    await mkdir(path.join(cwd, '.github'), { recursive: true });
+    const existingText = '# My Team Rules\n\nKeep this paragraph untouched.\n';
+    const instructionsPath = path.join(cwd, '.github', 'copilot-instructions.md');
+    await writeFile(instructionsPath, existingText, 'utf8');
+
+    const first = await runInit({ cwd, yes: true });
+    expect(first.ok).toBe(true);
+    expect(first.writtenFiles).toHaveLength(12);
+
+    const merged = await readFile(instructionsPath, 'utf8');
+    expect(merged.startsWith(existingText)).toBe(true);
+    expect(merged).toContain(COPILOT_INSTRUCTIONS_START);
+    expect(merged).toContain(COPILOT_INSTRUCTIONS_END);
+
+    // Second run skips all 12 files and does not duplicate fenced markers
+    const second = await runInit({ cwd, yes: true });
+    expect(second.ok).toBe(true);
+    expect(second.writtenFiles).toEqual([]);
+    expect(second.skippedFiles).toHaveLength(12);
+    const afterSecond = await readFile(instructionsPath, 'utf8');
+    expect(afterSecond).toBe(merged);
+    expect(afterSecond.split(COPILOT_INSTRUCTIONS_START)).toHaveLength(2);
+
+    // Force refresh updates the fenced block while preserving user text before it
+    const trailingNote = '\nFooter note preserved.\n';
+    await writeFile(instructionsPath, `${merged}${trailingNote}`, 'utf8');
+    const forced = await runInit({ cwd, yes: true, force: true });
+    expect(forced.ok).toBe(true);
+    expect(forced.writtenFiles).toHaveLength(12);
+    const afterForce = await readFile(instructionsPath, 'utf8');
+    expect(afterForce.startsWith(existingText)).toBe(true);
+    expect(afterForce.endsWith(trailingNote)).toBe(true);
+    expect(afterForce.split(COPILOT_INSTRUCTIONS_START)).toHaveLength(2);
+  });
+
+  it('generates valid, original, MIT-compliant managed files including doctor-passing CODEOWNERS', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(path.join(cwd, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+    await writeFile(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({
+        name: 'clean-app',
+        scripts: { typecheck: 'tsc --noEmit', lint: 'eslint .', test: 'vitest run', build: 'vite build' },
+      }),
+      'utf8',
+    );
+
+    const result = await runInit({ cwd, yes: true });
+    expect(result.ok).toBe(true);
+    expect(result.writtenFiles).toHaveLength(12);
+
+    // Fresh copilot-instructions.md <= 100 lines
+    const instructions = await readFile(path.join(cwd, '.github', 'copilot-instructions.md'), 'utf8');
+    expect(instructions.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(100);
+
+    // scripts/verify.sh is executable
+    const verifyStat = await stat(path.join(cwd, 'scripts', 'verify.sh'));
+    expect(verifyStat.mode & 0o111).not.toBe(0);
+
+    // Scoped protected instructions frontmatter
+    const protectedDoc = await readFile(
+      path.join(cwd, '.github', 'instructions', 'deliver-protected.instructions.md'),
+      'utf8',
+    );
+    expect(protectedDoc).toContain(
+      'applyTo: "schemas/**,docs/specs/**,.github/**,scripts/verify.sh,.copilot-deliver.json"',
+    );
+
+    // Read-only verifier agent frontmatter
+    const agent = await readFile(
+      path.join(cwd, '.github', 'agents', 'deliver-verifier.agent.md'),
+      'utf8',
+    );
+    expect(agent).toContain('name: deliver-verifier');
+    expect(agent).toContain('tools: [read, search]');
+    expect(agent).toContain('strict-tools-list: true');
+    expect(agent).toContain('model: gpt-4.1');
+    expect(agent).toContain('model-policy: required');
+    expect(agent).toContain('handoffs: []');
+
+    // All 3 SKILL.md files have valid frontmatter (name, description)
+    for (const skillName of [
+      'deliver-spec-seams',
+      'deliver-implement-guard',
+      'deliver-pr-verifier',
+    ]) {
+      const skill = await readFile(
+        path.join(cwd, '.github', 'skills', skillName, 'SKILL.md'),
+        'utf8',
+      );
+      expect(skill.startsWith('---\n')).toBe(true);
+      expect(skill).toContain(`name: ${skillName}`);
+      expect(skill).toMatch(/^description:\s+.+$/m);
+    }
+
+    // CI workflow pins copilot-deliver@0.1.0 and documents Rulesets trust boundary
+    const workflow = await readFile(
+      path.join(cwd, '.github', 'workflows', 'copilot-deliver-ci.yml'),
+      'utf8',
+    );
+    expect(workflow).toContain('npx --yes copilot-deliver@0.1.0 audit');
+    expect(workflow).toContain('npx --yes copilot-deliver@0.1.0 verify');
+    expect(workflow).toMatch(/Rulesets/i);
+
+    // Spec template parses cleanly with AC-1, AC-2, outOfScope, contractSection
+    const specRaw = await readFile(path.join(cwd, 'docs', 'specs', '_template.md'), 'utf8');
+    const parsedSpec = parseSpecMarkdown(specRaw, 'docs/specs/_template.md');
+    expect(parsedSpec.acceptanceCriteria.map((ac) => ac.id)).toEqual(['AC-1', 'AC-2']);
+    expect(parsedSpec.outOfScope.length).toBeGreaterThan(0);
+    expect(parsedSpec.contractSection.length).toBeGreaterThan(0);
+    expect(specRaw).toContain('1440x900');
+    expect(specRaw).toContain('390x844');
+
+    // Generated .copilot-deliver.json parses via loadConfig
+    const config = await loadConfig(cwd);
+    expect(config.version).toBe(1);
+    expect(config.commands.typecheck).toBe('pnpm run typecheck');
+
+    // Generated .github/CODEOWNERS passes doctor check
+    const fakeRunner: CommandRunner = {
+      async run(cmd, args): Promise<CommandResult> {
+        return { command: cmd, args: [...args], stdout: `${cmd} 1.0.0\n`, stderr: '', exitCode: 0, durationMs: 1 };
+      },
+      async runShell(command): Promise<CommandResult> {
+        return { command, args: [], stdout: '', stderr: '', exitCode: 0, durationMs: 1 };
+      },
+    };
+    const fakeGit: GitClient = {
+      isGitRepo: async () => true,
+      getRepoRoot: async (dir) => dir,
+      getCurrentBranch: async () => 'main',
+      getHeadSha: async () => '0'.repeat(40),
+      resolveRef: async () => '0'.repeat(40),
+      getMergeBase: async () => '0'.repeat(40),
+      getDiffNameStatus: async () => [],
+      getFileAtRef: async () => null,
+      getDiffPatch: async () => '',
+      getStatusPorcelain: async () => [],
+      worktreeAdd: async () => undefined,
+      worktreeRemove: async () => undefined,
+      worktreeList: async () => [],
+      addAllAndCommit: async () => '0'.repeat(40),
+      pushBranch: async () => undefined,
+      getRemoteUrl: async () => null,
+    };
+    const doctorReport = await runDoctor({
+      cwd,
+      nodeVersion: 'v22.14.0',
+      commandRunner: fakeRunner,
+      git: fakeGit,
+      github: new MockGitHubClient({
+        authenticated: true,
+        branchProtection: {
+          branch: 'main',
+          protected: true,
+          requiresPullRequest: true,
+          requiresStatusChecks: true,
+          requiresCodeOwnerReviews: true,
+        },
+      }),
+    });
+    expect(doctorReport.checks.find((c) => c.id === 'codeowners')?.status).toBe('pass');
+    expect(doctorReport.checks.find((c) => c.id === 'config')?.status).toBe('pass');
+    expect(doctorReport.ok).toBe(true);
+  });
+});

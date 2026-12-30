@@ -1,0 +1,525 @@
+import {
+  DEFAULT_CONFIG_FILENAME,
+  DEFAULT_EVIDENCE_CONFIG,
+  DEFAULT_PROTECTED_PATHS,
+  DEFAULT_RUNNER_CONFIG,
+  type PackageManager,
+  serializeConfig,
+} from '../core/config.js';
+import type { DetectedProject } from './detect.js';
+
+export const COPILOT_INSTRUCTIONS_PATH = '.github/copilot-instructions.md';
+export const VERIFY_SCRIPT_PATH = 'scripts/verify.sh';
+
+export const COPILOT_INSTRUCTIONS_START = '<!-- copilot-deliver:start -->';
+export const COPILOT_INSTRUCTIONS_END = '<!-- copilot-deliver:end -->';
+
+export interface ManagedTemplateFile {
+  path: string;
+  content: string;
+  executable?: boolean;
+}
+
+export function hasManagedInstructionsMarkers(content: string): boolean {
+  const start = content.indexOf(COPILOT_INSTRUCTIONS_START);
+  const end = content.indexOf(COPILOT_INSTRUCTIONS_END);
+  return start !== -1 && end !== -1 && end > start;
+}
+
+export function mergeCopilotInstructions(
+  existing: string,
+  fencedBlock: string,
+  force: boolean,
+): string {
+  const start = existing.indexOf(COPILOT_INSTRUCTIONS_START);
+  const end = existing.indexOf(COPILOT_INSTRUCTIONS_END);
+
+  if (start !== -1 && end !== -1 && end > start) {
+    if (!force) {
+      return existing;
+    }
+    const before = existing.slice(0, start);
+    const after = existing.slice(end + COPILOT_INSTRUCTIONS_END.length);
+    return `${before}${fencedBlock}${after}`;
+  }
+
+  if (existing.length === 0) {
+    return `${fencedBlock}\n`;
+  }
+  const separator = existing.endsWith('\n') ? '\n' : '\n\n';
+  return `${existing}${separator}${fencedBlock}\n`;
+}
+
+function buildConfigContent(detection: DetectedProject): string {
+  return serializeConfig({
+    version: 1,
+    mode: 'enforce',
+    protectedPaths: [...DEFAULT_PROTECTED_PATHS],
+    commands: { ...detection.commands },
+    contract: { ...detection.contract },
+    runner: { ...DEFAULT_RUNNER_CONFIG },
+    evidence: {
+      outputDir: DEFAULT_EVIDENCE_CONFIG.outputDir,
+      viewports: [...DEFAULT_EVIDENCE_CONFIG.viewports],
+      requireAxe: DEFAULT_EVIDENCE_CONFIG.requireAxe,
+    },
+    workspace: {
+      root: '.',
+      packageManager: detection.packageManager,
+      monorepo: detection.monorepo,
+      ...(detection.workspacePackages.length > 0
+        ? { packages: [...detection.workspacePackages] }
+        : {}),
+    },
+    waivers: [],
+  });
+}
+
+function buildCopilotInstructionsFencedBlock(detection: DetectedProject): string {
+  const commandLines: string[] = [];
+  if (detection.commands.typecheck) {
+    commandLines.push(`- Typecheck: \`${detection.commands.typecheck}\``);
+  }
+  if (detection.commands.lint) {
+    commandLines.push(`- Lint: \`${detection.commands.lint}\``);
+  }
+  if (detection.commands.test) {
+    commandLines.push(`- Unit tests: \`${detection.commands.test}\``);
+  }
+  if (detection.commands.build) {
+    commandLines.push(`- Build: \`${detection.commands.build}\``);
+  }
+  if (detection.commands.e2e) {
+    commandLines.push(`- E2E tests: \`${detection.commands.e2e}\``);
+  }
+  if (detection.commands.apiGen) {
+    commandLines.push(`- API codegen: \`${detection.commands.apiGen}\``);
+  }
+  commandLines.push(`- Full gate: \`./${VERIFY_SCRIPT_PATH}\``);
+
+  const lines = [
+    COPILOT_INSTRUCTIONS_START,
+    '# Repository Delivery Guardrails',
+    '',
+    '## Commands',
+    ...commandLines,
+    '',
+    '## Architecture & Workspace',
+    `- Package manager: \`${detection.packageManager}\` (${detection.monorepo ? 'monorepo workspace' : 'single package'})`,
+    `- Contract mode: \`${detection.contract.type}\``,
+    '- Keep changes strictly scoped to the assigned spec and acceptance criteria.',
+    '- Do not modify frozen specs, schemas, generated API files, or CI gates unless approved.',
+    '',
+    '## Non-Negotiable Redlines',
+    '- Never weaken tests, lint rules, TypeScript strictness, or retry settings to pass checks.',
+    '- Never introduce `.skip`, `.only`, `.todo`, or empty assertions in acceptance tests.',
+    '- Never read, log, commit, or paste `.env*` secrets or credentials.',
+    '- Never add self-approved waivers inside a pull request branch.',
+    '- Stop after 3 failed repair rounds and write `BLOCKED.md` with facts and options.',
+    '',
+    '## Copilot Assets',
+    '- Spec & seam review: `.github/skills/deliver-spec-seams/SKILL.md`',
+    '- Guarded implementation: `.github/skills/deliver-implement-guard/SKILL.md`',
+    '- Read-only PR verification: `.github/skills/deliver-pr-verifier/SKILL.md`',
+    '- Verifier agent profile: `.github/agents/deliver-verifier.agent.md`',
+    COPILOT_INSTRUCTIONS_END,
+  ];
+
+  return lines.join('\n');
+}
+
+function buildProtectedInstructions(): string {
+  return [
+    '---',
+    'applyTo: "schemas/**,docs/specs/**,.github/**,scripts/verify.sh,.copilot-deliver.json"',
+    '---',
+    '',
+    '# Protected Paths Guardrail',
+    '',
+    'Files matching this rule define frozen contracts, acceptance specifications, verification gates, and repository governance.',
+    '',
+    '## Rules',
+    '1. Treat frozen specs (`docs/specs/**`) and contracts (`schemas/**`) as read-only during implementation.',
+    '2. Do not edit `.copilot-deliver.json`, `scripts/verify.sh`, or `.github/**` to bypass, weaken, or silence checks.',
+    '3. Never add or extend waivers in `.copilot-deliver.json` on the same branch being verified; waivers are only honored from the trusted base branch.',
+    '4. If a task cannot be completed without modifying a protected file, stop and escalate with a written rationale and proposed diff.',
+    '',
+  ].join('\n');
+}
+
+function buildSpecSeamsSkill(): string {
+  return [
+    '---',
+    'name: deliver-spec-seams',
+    'description: Clarify ambiguous specs, map architectural seams, run a blindspot pass, and emit a structured Stage 0 readiness verdict.',
+    '---',
+    '',
+    '# Spec Seams & Stage 0 Disambiguation',
+    '',
+    'Use this skill before writing implementation code or acceptance tests.',
+    '',
+    '## Workflow',
+    '1. **Parse requirements**: List every `AC-N` item, UI state (loading, empty, error, success), responsive viewport (`1440x900`, `390x844`), frozen contract, and out-of-scope boundary.',
+    '2. **Architectural seam mapping**: Identify the minimal public interfaces, data boundaries, and state transitions affected. Confirm no unapproved contract edits are required.',
+    '3. **Multi-round decision tree**: When behavior is underspecified, group questions into crisp, mutually exclusive choices and mark one option as `recommended: true`. Prefer a single focused round over open-ended prose.',
+    '4. **Blindspot pass**: Check authorization (`401`/`403`), validation errors, empty collections, slow/failed network responses, concurrency/double-submit, keyboard accessibility, and rollback safety.',
+    '5. **Emit Stage 0 verdict**: Return strict JSON matching this contract:',
+    '',
+    '```json',
+    '{',
+    '  "status": "clear",',
+    '  "summary": "Spec and contract define all required states and boundaries.",',
+    '  "blindspots": [],',
+    '  "risks": []',
+    '}',
+    '```',
+    '',
+    'When clarification is required, set `"status": "needs_clarification"` and provide at least one structured question:',
+    '',
+    '```json',
+    '{',
+    '  "status": "needs_clarification",',
+    '  "summary": "Missing decision on error rendering for forbidden responses.",',
+    '  "questions": [',
+    '    {',
+    '      "id": "q1",',
+    '      "question": "How should HTTP 403 responses be presented?",',
+    '      "options": [',
+    '        { "label": "Inline permission banner", "value": "inline-banner", "recommended": true },',
+    '        { "label": "Redirect to forbidden page", "value": "redirect" }',
+    '      ],',
+    '      "reason": "The spec defines 401 redirect behavior but omits 403."',
+    '    }',
+    '  ],',
+    '  "blindspots": ["403 response UX"],',
+    '  "risks": []',
+    '}',
+    '```',
+    '',
+    '## Guardrails',
+    '- Do not fabricate backend fields, error codes, or default business rules.',
+    '- Do not edit application code during Stage 0 review.',
+    '',
+  ].join('\n');
+}
+
+function buildImplementGuardSkill(): string {
+  return [
+    '---',
+    'name: deliver-implement-guard',
+    'description: Implement features with outer AC acceptance tests, inner vertical-slice TDD, strict anti-cheat boundaries, and a 3-round circuit breaker.',
+    '---',
+    '',
+    '# Guarded Implementation & Repair Loop',
+    '',
+    'Use this skill after Stage 0 reports `clear` and the contract is frozen.',
+    '',
+    '## Outer & Inner Loop',
+    '1. **Outer acceptance tests (`AC-1..N`)**: Write failing acceptance tests covering every `AC-N` requirement before changing production code. Confirm each test fails for the right behavioral reason.',
+    '2. **Inner vertical-slice TDD**: Implement one slice at a time (one failing test, minimal production code to pass, keep changes narrow). Do not batch speculative abstractions.',
+    '3. **Verification gate**: Run the configured checks (`typecheck`, `lint`, `test`, `build`, `e2e`) and `./scripts/verify.sh` after completing the slices.',
+    '',
+    '## Forbidden Mutations',
+    '- Never modify frozen specs (`docs/specs/**`), API schemas (`schemas/**`), or generated contract artifacts by hand.',
+    '- Never alter existing acceptance tests, weaken assertions, or add `.skip`, `.only`, or `.todo`.',
+    '- Never edit `.copilot-deliver.json`, `scripts/verify.sh`, `.github/**`, lint rules, or `tsconfig*.json` to make failing gates pass.',
+    '- Never read, log, or commit `.env*` files or secrets.',
+    '',
+    '## 3-Round Circuit Breaker',
+    '- You have at most **3 repair rounds** to resolve verification failures.',
+    '- After each failed round, summarize the exact failing command, error evidence, and attempted fix.',
+    '- If round 3 still fails or you hit a frozen-contract conflict, **stop immediately** and write `BLOCKED.md` at the repo root containing:',
+    '  - Summary of completed slices and remaining failures.',
+    '  - Exact commands run and relevant error excerpts (no secrets).',
+    '  - Root-cause hypothesis and 2–3 actionable options for a human reviewer.',
+    '',
+  ].join('\n');
+}
+
+function buildPrVerifierSkill(): string {
+  return [
+    '---',
+    'name: deliver-pr-verifier',
+    'description: Perform strictly read-only pull request verification covering visual summary, AC evidence traceability, UNVERIFIED flags, and merge danger assessment.',
+    '---',
+    '',
+    '# Read-Only PR Verifier',
+    '',
+    'Use this skill during Stage 3 independent verification. Stay strictly read-only: do not edit files, create commits, or execute mutating shell commands.',
+    '',
+    '## Verification Checklist',
+    '1. **Cleanliness & scope**: Confirm the diff stays within the spec scope, touches no forbidden or protected paths, and leaves the working tree clean.',
+    '2. **Minimal visual summary**: Summarize what changed in at most 5 short bullets plus one concise ASCII flow or file impact map when helpful.',
+    '3. **Evidence traceability (`AC <-> Test <-> Screenshot <-> Status`)**: Verify every acceptance criterion from the spec against its test reference, screenshot hash (when applicable), accessibility result, and commit SHA.',
+    '   - Mark any criterion lacking concrete passing test or artifact evidence as **`UNVERIFIED`**.',
+    '   - Never infer verification from code inspection alone.',
+    '4. **Merge danger & reversibility**:',
+    '   - Classify merge risk as `LOW`, `MEDIUM`, or `HIGH` with concrete reasons.',
+    '   - Call out data migrations, auth/permission changes, contract updates, feature flags, and exact rollback steps.',
+    '',
+    '## Output Format',
+    '- Verdict: `APPROVE` or `CHANGES_REQUESTED` (must be `CHANGES_REQUESTED` if any AC is `UNVERIFIED` or failed).',
+    '- Evidence table: `| AC | Test | Screenshot | Status | Notes |`.',
+    '- Findings ranked by severity (`blocker`, `major`, `minor`) with file paths and line references.',
+    '',
+  ].join('\n');
+}
+
+function buildVerifierAgent(): string {
+  return [
+    '---',
+    'name: deliver-verifier',
+    'description: Independent read-only verifier that audits diffs and AC evidence without write, edit, or shell access.',
+    'tools: [read, search]',
+    'strict-tools-list: true',
+    `model: ${DEFAULT_RUNNER_CONFIG.verifierModel}`,
+    'model-policy: required',
+    'handoffs: []',
+    '---',
+    '',
+    '# Independent Delivery Verifier',
+    '',
+    'You are the single end-of-run verifier for `copilot-deliver`. You operate in a fresh context with a distinct model from the implementer.',
+    '',
+    '## Hard Constraints',
+    '- Strictly read-only: you have only `read` and `search` tools.',
+    '- Do not attempt to edit files, run shell commands, install packages, or delegate writes.',
+    '- Do not mutate or trust self-approved waivers from the PR branch.',
+    '- Never read or disclose `.env*` files or secrets.',
+    '',
+    '## Responsibilities',
+    '1. Compare changed files and implementation against the frozen specification and acceptance criteria.',
+    '2. Follow `.github/skills/deliver-pr-verifier/SKILL.md` to verify `AC <-> Test <-> Screenshot <-> Status` evidence.',
+    '3. Flag any missing, stale, skipped, or mismatched evidence explicitly as `UNVERIFIED` and reject approval.',
+    '4. Report concrete file/line findings, merge danger rating, and rollback guidance.',
+    '',
+  ].join('\n');
+}
+
+function buildSpecTemplate(): string {
+  return [
+    '# Feature Title',
+    '',
+    '> Status: Draft',
+    '> Owner: @your-org/maintainers',
+    '',
+    '## Summary',
+    '',
+    'Describe the user problem and expected outcome in 2–3 sentences.',
+    '',
+    '## Acceptance Criteria',
+    '',
+    '- **AC-1**: Describe the primary user flow and verifiable expected result.',
+    '- **AC-2**: Describe the key error or boundary behavior and verifiable expected result.',
+    '',
+    '## UI States',
+    '',
+    '- **Loading**: Define skeleton, spinner, or pending control behavior.',
+    '- **Empty**: Define copy and primary call-to-action when no records exist.',
+    '- **Error**: Define inline/banner messaging and retry behavior for failures (`401`, `403`, `5xx`).',
+    '- **Success**: Define confirmation feedback and final rendered state.',
+    '',
+    '## Responsive Viewports',
+    '',
+    '- `1440x900` (desktop)',
+    '- `390x844` (mobile)',
+    '',
+    '## Frozen Contract',
+    '',
+    '- Endpoints / schemas / shared types required before implementation starts:',
+    '  - Example: `GET /api/example` returning `{ items: ExampleItem[] }`',
+    '- Contract edits are frozen during automated delivery; changes require human approval.',
+    '',
+    '## Out of Scope',
+    '',
+    '- Live SSO / MFA provider integration tests (mocked auth boundaries only).',
+    '- Unrelated refactoring or visual redesign outside the criteria above.',
+    '',
+  ].join('\n');
+}
+
+function buildFeatureMap(): string {
+  return [
+    '# Feature Map',
+    '',
+    'Track user-facing features, their frozen specs, primary routes, and verification coverage.',
+    '',
+    '| Feature | Spec | Entry Route / Surface | Contract Type | E2E Coverage | Status |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| _Example feature_ | `docs/specs/_template.md` | `/example` | `none` | `tests/e2e/example.spec.ts` | Planned |',
+    '',
+  ].join('\n');
+}
+
+function buildVerifyScript(): string {
+  return [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    '',
+    '# Package-manager-neutral verification gate for copilot-deliver.',
+    '# Pass optional flags through to verify, for example:',
+    '#   ./scripts/verify.sh --canary',
+    '',
+    'npx copilot-deliver audit',
+    'npx copilot-deliver verify "$@"',
+    '',
+  ].join('\n');
+}
+
+function buildPackageManagerSetupStep(pm: PackageManager): string[] {
+  if (pm === 'pnpm') {
+    return [
+      '      - uses: pnpm/action-setup@v4',
+      '        with:',
+      '          version: 9',
+      '      - uses: actions/setup-node@v4',
+      '        with:',
+      '          node-version: 22',
+      '          cache: pnpm',
+      '      - run: pnpm install --frozen-lockfile',
+    ];
+  }
+  if (pm === 'yarn') {
+    return [
+      '      - uses: actions/setup-node@v4',
+      '        with:',
+      '          node-version: 22',
+      '          cache: yarn',
+      '      - run: yarn install --frozen-lockfile',
+    ];
+  }
+  if (pm === 'bun') {
+    return [
+      '      - uses: oven-sh/setup-bun@v2',
+      '      - uses: actions/setup-node@v4',
+      '        with:',
+      '          node-version: 22',
+      '      - run: bun install --frozen-lockfile',
+    ];
+  }
+  return [
+    '      - uses: actions/setup-node@v4',
+    '        with:',
+    '          node-version: 22',
+    '          cache: npm',
+    '      - run: npm ci',
+  ];
+}
+
+function buildWorkflow(detection: DetectedProject): string {
+  return [
+    '# Trust boundary notice:',
+    '# A workflow inside the same repository can be modified by a PR branch with write access.',
+    '# For production anti-cheat enforcement, combine this workflow with:',
+    '#   1. GitHub Rulesets / branch protection requiring this check on `main`.',
+    '#   2. CODEOWNERS reviews on `.github/`, `scripts/verify.sh`, and `.copilot-deliver.json`.',
+    '#   3. Organization-level GitHub Rulesets required workflows so PRs cannot edit the judge itself.',
+    '',
+    'name: copilot-deliver CI',
+    '',
+    'on:',
+    '  pull_request:',
+    '    branches: [main]',
+    '  push:',
+    '    branches: [main]',
+    '',
+    'permissions:',
+    '  contents: read',
+    '  pull-requests: write',
+    '',
+    'jobs:',
+    '  deliver-gates:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - uses: actions/checkout@v4',
+    '        with:',
+    '          fetch-depth: 0',
+    ...buildPackageManagerSetupStep(detection.packageManager),
+    '      - name: Anti-cheat diff audit (pinned)',
+    '        run: npx --yes copilot-deliver@0.1.0 audit',
+    '      - name: Frozen verification checks (pinned)',
+    '        run: npx --yes copilot-deliver@0.1.0 verify',
+    '      # Optional: generate and post deterministic AC evidence when a spec path is provided.',
+    '      # - name: Assemble evidence table',
+    '      #   if: github.event_name == \'pull_request\'',
+    '      #   run: npx --yes copilot-deliver@0.1.0 evidence --spec docs/specs/<feature>.md --json',
+    '',
+  ].join('\n');
+}
+
+function buildCodeowners(): string {
+  return [
+    '# Default ownership for protected copilot-deliver governance, contracts, and test gates.',
+    '# Replace @your-org/maintainers with your repository team or maintainer handles.',
+    '',
+    '.github/ @your-org/maintainers',
+    'scripts/verify.sh @your-org/maintainers',
+    '.copilot-deliver.json @your-org/maintainers',
+    'schemas/ @your-org/maintainers',
+    'tests/e2e/ @your-org/maintainers',
+    'eslint.config.* @your-org/maintainers',
+    'tsconfig*.json @your-org/maintainers',
+    '',
+  ].join('\n');
+}
+
+export function buildManagedFiles(detection: DetectedProject): {
+  files: ManagedTemplateFile[];
+  copilotInstructionsFencedBlock: string;
+} {
+  const copilotInstructionsFencedBlock = buildCopilotInstructionsFencedBlock(detection);
+
+  const files: ManagedTemplateFile[] = [
+    {
+      path: DEFAULT_CONFIG_FILENAME,
+      content: buildConfigContent(detection),
+    },
+    {
+      path: COPILOT_INSTRUCTIONS_PATH,
+      content: `${copilotInstructionsFencedBlock}\n`,
+    },
+    {
+      path: '.github/instructions/deliver-protected.instructions.md',
+      content: buildProtectedInstructions(),
+    },
+    {
+      path: '.github/skills/deliver-spec-seams/SKILL.md',
+      content: buildSpecSeamsSkill(),
+    },
+    {
+      path: '.github/skills/deliver-implement-guard/SKILL.md',
+      content: buildImplementGuardSkill(),
+    },
+    {
+      path: '.github/skills/deliver-pr-verifier/SKILL.md',
+      content: buildPrVerifierSkill(),
+    },
+    {
+      path: '.github/agents/deliver-verifier.agent.md',
+      content: buildVerifierAgent(),
+    },
+    {
+      path: 'docs/specs/_template.md',
+      content: buildSpecTemplate(),
+    },
+    {
+      path: 'docs/feature-map.md',
+      content: buildFeatureMap(),
+    },
+    {
+      path: VERIFY_SCRIPT_PATH,
+      content: buildVerifyScript(),
+      executable: true,
+    },
+    {
+      path: '.github/workflows/copilot-deliver-ci.yml',
+      content: buildWorkflow(detection),
+    },
+    {
+      path: '.github/CODEOWNERS',
+      content: buildCodeowners(),
+    },
+  ];
+
+  return { files, copilotInstructionsFencedBlock };
+}
