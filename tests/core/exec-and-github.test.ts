@@ -185,5 +185,7 @@ describe('CLI wiring', () => {
     const parsed = JSON.parse(stderr) as { ok: boolean; error: { code: string; message: string } };
     expect(parsed.ok).toBe(false);
     expect(parsed.error.code).toBe('CONFIG_ERROR');
-  });
+    // `doctor` probes the local environment (git, gh, code, copilot): give the CLI run room on a
+    // loaded CI runner instead of failing at the default 5s timeout.
+  }, 30_000);
 });

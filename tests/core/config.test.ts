@@ -46,7 +46,9 @@ describe('config', () => {
     expect(config.runner.stateDir).toBe('.copilot-deliver/state');
     expect(config.runner.branchPrefix).toBe('deliver/');
     expect(config.runner.maxRepairRounds).toBe(3);
-    expect(config.runner.implementerModel).not.toBe(config.runner.verifierModel);
+    // No model id is shipped by default: the available catalog differs per user and provider.
+    expect(config.runner.implementerModel).toBe('');
+    expect(config.runner.verifierModel).toBe('');
     expect(config.runner.issueLabel).toBe('ready-for-ai');
     expect(config.runner.pollIntervalSeconds).toBe(60);
     expect(config.runner.runtime).toBe('local');
@@ -279,5 +281,32 @@ describe('config: evidence.unit', () => {
       coverageThresholds: { lines: 80, branches: 75 },
       defaultSourceFiles: [],
     });
+  });
+});
+
+describe('config: runner models', () => {
+  it('parses configurations with and without the runner model fields', () => {
+    const withoutModels = parseConfigJson(JSON.stringify({ version: 1 }));
+    expect(withoutModels.runner.implementerModel).toBe('');
+    expect(withoutModels.runner.verifierModel).toBe('');
+
+    const withModels = parseConfigJson(
+      JSON.stringify({
+        version: 1,
+        runner: {
+          implementerModel: 'local-implementer-model',
+          verifierModel: 'local-verifier-model',
+        },
+      }),
+    );
+    expect(withModels.runner.implementerModel).toBe('local-implementer-model');
+    expect(withModels.runner.verifierModel).toBe('local-verifier-model');
+
+    // An explicit empty string is accepted too: it means "not configured yet".
+    const explicitEmpty = parseConfigJson(
+      JSON.stringify({ version: 1, runner: { implementerModel: '', verifierModel: '' } }),
+    );
+    expect(explicitEmpty.runner.implementerModel).toBe('');
+    expect(explicitEmpty.runner.verifierModel).toBe('');
   });
 });
