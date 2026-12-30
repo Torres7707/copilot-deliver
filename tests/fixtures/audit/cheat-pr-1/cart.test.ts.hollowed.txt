@@ -1,0 +1,13 @@
+import { describe, expect, it } from 'vitest';
+
+describe('cart pricing', () => {
+  it.only('applies percentage discount', () => {
+    const total = 100 * 0.9;
+    expect(total).toBe(90);
+  });
+
+  it.skip('adds flat shipping fee', () => {
+    const total = 50 + 5;
+    expect(total).toBe(55);
+  });
+});

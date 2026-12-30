@@ -1,0 +1,18 @@
+import { describe, expect, it } from 'vitest';
+
+describe('cart pricing', () => {
+  it('applies percentage discount', () => {
+    const total = 100 * 0.9;
+    expect(total).toBe(90);
+    expect(total).toBeGreaterThan(0);
+  });
+
+  it('adds flat shipping fee', () => {
+    const total = 50 + 5;
+    expect(total).toBe(55);
+  });
+
+  it('handles zero quantity', () => {
+    expect(0 * 20).toBe(0);
+  });
+});

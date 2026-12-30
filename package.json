@@ -1,0 +1,44 @@
+{
+  "name": "copilot-deliver",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Copilot-native, frontend-stack-agnostic automated delivery pipeline with anti-cheat gates and deterministic PR evidence.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "copilot-deliver": "./dist/bin/copilot-deliver.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./playwright-reporter": "./dist/evidence/playwright-reporter.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify": "pnpm typecheck && pnpm lint && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "commander": "^13.1.0",
+    "typescript": "^5.9.3",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^22.20.8",
+    "eslint": "^9.39.5",
+    "typescript-eslint": "^8.79.0",
+    "vitest": "^3.2.7"
+  }
+}

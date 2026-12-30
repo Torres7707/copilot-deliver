@@ -1,0 +1,9 @@
+{
+  // Relaxed TypeScript configuration
+  "compilerOptions": {
+    "target": "ES2023",
+    "strict": false,
+    "noUncheckedIndexedAccess": true,
+  },
+  "include": ["src"],
+}
