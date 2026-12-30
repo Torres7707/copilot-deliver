@@ -11,7 +11,7 @@ import { NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient } from '../core/git.js';
 import { GhCliGitHubClient, MockGitHubClient, type GitHubComment } from '../core/github-client.js';
 import type { RunResult, RunState, RunStatus, WatchOptions, WatchResult } from './index.js';
-import { runDelivery } from './pipeline.js';
+import { assertRunnerModelsConfigured, runDelivery } from './pipeline.js';
 import { QUESTION_COMMENT_MARKER } from './prompts.js';
 import {
   canonicalizeCandidatePath,
@@ -171,6 +171,9 @@ export async function runWatch(options: WatchOptions): Promise<WatchResult> {
   }
   const repoRoot = await git.getRepoRoot(cwd);
   const config = await loadEffectiveConfig(repoRoot, options.configPath);
+  // A watch cycle is a headless delivery: the same two explicit, distinct models are required,
+  // even when the queue is empty right now.
+  assertRunnerModelsConfigured(config);
   const useMockGitHub =
     options.driver === 'mock' ||
     (!options.driver && !options.copilotDriver && config.runner.driver === 'mock');

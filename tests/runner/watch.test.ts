@@ -444,3 +444,73 @@ describe('runWatch', () => {
     expect(result.processed[0]?.status).toBe('succeeded');
   });
 });
+
+describe('headless runner model validation (watch and edge cases)', () => {
+  it('rejects a whitespace-only verifier model', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({
+        version: 1,
+        runner: { implementerModel: 'test-implementer-model', verifierModel: '  ' },
+      }),
+      'utf8',
+    );
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: path.join(repoRoot, 'docs/specs/feature.md'),
+        copilotDriver: new MockCopilotDriver({ responses: [] }),
+        git,
+        github: new MockGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/runner\.verifierModel/);
+  });
+
+  it('rejects a configuration that sets only one of the two models', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({
+        version: 1,
+        runner: { implementerModel: 'test-implementer-model' },
+      }),
+      'utf8',
+    );
+
+    await expect(
+      runDelivery({
+        cwd: repoRoot,
+        input: path.join(repoRoot, 'docs/specs/feature.md'),
+        copilotDriver: new MockCopilotDriver({ responses: [] }),
+        git,
+        github: new MockGitHubClient(),
+        runtime: new LocalWorktreeRuntime(git),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/runner\.verifierModel/);
+  });
+
+  it('fails a watch cycle without models even when the queue is empty', async () => {
+    const { repoRoot } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, '.copilot-deliver.json'),
+      JSON.stringify({ version: 1, runner: { implementerModel: '', verifierModel: '' } }),
+      'utf8',
+    );
+
+    await expect(
+      runWatch({
+        cwd: repoRoot,
+        once: true,
+        driver: 'mock',
+        git,
+        github: new MockGitHubClient(),
+        commandRunner,
+      }),
+    ).rejects.toThrow(/Headless delivery requires explicit models/);
+  });
+});
