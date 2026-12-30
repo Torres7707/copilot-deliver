@@ -143,6 +143,53 @@ describe('copilot-driver', () => {
     expect(fallback.sessionId).toBe('mock-session-r2');
   });
 
+  it('F5 MINOR: infers Stage 3 for verifier prompts and Stage 0 for spec-seams prompts when options.stage is omitted', async () => {
+    const driver = new MockCopilotDriver();
+
+    // Verifier identity via prompt marker only (no stage, no agent, no mode).
+    const verifier = await driver.invoke({
+      prompt: 'You are the independent `deliver-verifier` agent performing a single end-of-run review.',
+      cwd: '/repo',
+      runId: 'r-infer',
+    });
+    expect(verifier.stdout).toContain('Verdict: APPROVE');
+    expect(verifier.checkpoint?.stage).toBe(3);
+    expect(verifier.checkpoint?.verifierSummary).toContain('Verdict: APPROVE');
+
+    // Stage 0 inferred from the skill marker alone.
+    const stage0 = await driver.invoke({
+      prompt: 'Use the `deliver-spec-seams` skill to evaluate this specification.',
+      cwd: '/repo',
+      runId: 'r-infer',
+    });
+    expect(stage0.checkpoint?.stage).toBe(0);
+    expect(Stage0VerdictSchema.parse(JSON.parse(stage0.stdout)).status).toBe('clear');
+
+    // An explicit stage always wins over inference.
+    const explicit = await driver.invoke({
+      prompt: 'You are the independent `deliver-verifier` agent performing a single end-of-run review.',
+      cwd: '/repo',
+      runId: 'r-infer',
+      stage: 1,
+    });
+    expect(explicit.checkpoint?.stage).toBe(1);
+    expect(explicit.checkpoint?.verifierSummary).toBeUndefined();
+
+    // A Stage 0 prompt whose spec body merely mentions the verifier name must not route to Stage 3.
+    const stage0WithVerifierMention = await driver.invoke({
+      prompt:
+        'Use the `deliver-spec-seams` skill to evaluate this specification.\n\n### Full Specification\nThe deliver-verifier agent reviews the PR.',
+      cwd: '/repo',
+      runId: 'r-infer',
+    });
+    expect(stage0WithVerifierMention.checkpoint?.stage).toBe(0);
+
+    // Unrecognized prompts still fall back to the generic response.
+    const generic = await driver.invoke({ prompt: 'noop', cwd: '/repo' });
+    expect(generic.checkpoint).toBeUndefined();
+    expect(JSON.parse(generic.stdout)).toMatchObject({ status: 'ok' });
+  });
+
   it('extracts sessionId and checks version in CliCopilotDriver via CommandRunner', async () => {
     const seen: Array<{ cmd: string; args: string[] }> = [];
     const fakeRunner: CommandRunner = {

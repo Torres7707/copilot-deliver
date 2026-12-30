@@ -543,17 +543,40 @@ export interface MockCopilotDriverOptions {
   defaultResponses?: boolean;
 }
 
+const VERIFIER_AGENT_NAME = 'deliver-verifier';
+const VERIFIER_PROMPT_MARKER = 'independent `deliver-verifier` agent';
+const STAGE0_SKILL_NAME = 'deliver-spec-seams';
+
+/**
+ * Infer the stage for built-in mock responses when programmatic callers omit `options.stage`.
+ * The CLI runner always passes an explicit `stage`, so this only affects direct API usage.
+ * Order matters: explicit stage wins, then verifier identity (agent/mode/prompt marker), then Stage 0.
+ * The verifier prompt marker is intentionally narrow so spec bodies mentioning `deliver-verifier`
+ * in Stage 0/1/2 prompts cannot mis-route a mock response to Stage 3.
+ */
+export function inferMockStage(options: AgentInvocationOptions): StageNumber | undefined {
+  if (options.stage !== undefined) {
+    return options.stage;
+  }
+  const prompt = options.prompt ?? '';
+  if (
+    options.agent === VERIFIER_AGENT_NAME ||
+    options.mode === VERIFIER_AGENT_NAME ||
+    prompt.includes(VERIFIER_PROMPT_MARKER)
+  ) {
+    return 3;
+  }
+  if (prompt.includes(STAGE0_SKILL_NAME)) {
+    return 0;
+  }
+  return undefined;
+}
+
 function buildDefaultMockResponse(options: AgentInvocationOptions): MockCopilotResponse {
   const runId = options.runId ?? 'mock-run';
   const sessionId = options.resumeSessionId ?? `mock-session-${runId}`;
   const createdAt = new Date().toISOString();
-  const stage =
-    options.stage ??
-    (options.agent === 'deliver-verifier' || options.mode === 'deliver-verifier'
-      ? 3
-      : options.prompt.includes('deliver-spec-seams')
-        ? 0
-        : undefined);
+  const stage = inferMockStage(options);
 
   if (stage === 0) {
     const verdict = {

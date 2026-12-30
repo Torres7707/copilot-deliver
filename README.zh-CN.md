@@ -36,10 +36,12 @@ spec / issue
 | `copilot-cli` | 可选（`--driver copilot-cli`，别名 `cli`） | 无头调用 `copilot -p <prompt> -s --agent --model --allow-tool --deny-tool --resume=<id>` | 可选 `copilot` 二进制（缺失时 `doctor` 报 `skip`，永不失败） |
 | `mock` | 离线测试（`--driver mock`） | 内置 Stage 0–3 默认响应（`MockCopilotDriver` / `MockAgentDriver`）、模拟 verify/evidence、真实 `audit`、不触发 GitHub/push | 无 |
 
+> 离线模拟（`MockGitHubClient`、模拟 `verify`/`evidence`）仅在未传入程序化 `copilotDriver` 的 CLI 等价路径上启用。若程序化调用同时传入自定义 `copilotDriver` 与 `driver: 'mock'`，仍会执行真实的 `verify`、`evidence` 与 `GhCliGitHubClient`，除非同时注入 `runVerifyFn` / `runEvidenceFn` / `github`。
+
 ## 信任边界
 
 - **基于基线分支的治理配置与首 PR `--bootstrap`**：`audit` 与 `verify`（本地与 CI 均适用）优先从可信基线（`origin/main` 或 merge-base）读取 `.copilot-deliver.json` 与限时 `waivers`。`audit` 默认包含未提交的工作区变更，且在 `enforce` 模式下拒绝仅存在于工作区的自批豁免或 `mode: observe` 降级。在基线分支尚无 `.copilot-deliver.json` 的首个交付 PR 上，可传入 `audit --bootstrap`（别名 `--allow-missing-base-config`）将 `config-not-at-base-ref` 与新增（`A`）治理文件降级为警告，同时所有反作弊规则仍保持致命；一旦基线已存在配置文件，`--bootstrap` 自动失效。输出包含 `antiCheatOk`、`governanceOk`、`findingsByClass`（`antiCheat` / `governance`）以及 fail-closed 的 `evaluateAuditGate(report, { allowGovernanceOnly })`。
-- **新增 `tests/e2e/**` 测试放行与 MSW 忽略**：`audit` 与 `hook-pre-tool` 仅对新增的 `tests/e2e/**` 测试文件免除 `protected-path-modified`（修改/删除/重命名已有文件、非测试文件与红线治理路径仍严格拦截，AST 五项指标依然会捕获新增 E2E 测试中的 `.skip`、`.only`、`.todo` 与抑制注释）。自动生成的 `**/mockServiceWorker.js` 不触发 `suppression-comments-increased`。
+- **新增 `tests/e2e/**` 测试放行与 MSW 忽略**：`audit` 与 `hook-pre-tool` 仅对新增的 `tests/e2e/**` 测试文件免除 `protected-path-modified`（修改/删除/重命名已有文件、非测试文件与红线治理路径仍严格拦截，AST 五项指标依然会捕获新增 E2E 测试中的 `.skip`、`.only`、`.todo` 与抑制注释）。自动生成的 `**/mockServiceWorker.js` 不触发 `suppression-comments-increased`。该豁免刻意 fail-closed：仅当命中该新增文件的**所有** `protectedPaths` 模式都是 e2e 目录模式（`tests/e2e` / `tests/e2e/**`）时才生效；若你额外保护了 `tests/` 这类更宽的目录，新增 e2e 测试文件将按设计继续被拦截。
 - **IDE `preToolUse` 钩子守卫**：`.github/hooks/hooks.json` 优先使用本地 `./node_modules/.bin/copilot-deliver`（依次回退至 `pnpm exec`、`npx --no-install`、全局 `copilot-deliver`，版本探针均重定向 `</dev/null >/dev/null 2>&1` 绝不吞掉 stdin JSON）调用 `hook-pre-tool`（拒绝时退出码 `2`，畸形 JSON 输入 fail-closed），拦截所有非只读工具修改受保护路径、对 `.env*`（放行 `.env.example`）的读写与搜索、危险 `git` 命令、删除受保护祖先目录以及涉及受保护路径的脚本/解释器命令。
 - **受信任 Issue 回复鉴权**：`watch` 仅在回复者属于 `runner.allowedAnswerAuthors`（如已配置）或为 Issue 作者本人时才自动恢复等待澄清的任务，忽略第三方无关评论。
 - **单仓库边界 vs GitHub Rulesets**：本地钩子与脚本可防误改；生产级防作弊必须配合 GitHub Rulesets / 分支保护、`CODEOWNERS` 审查和 CI 固定版本校验。
