@@ -140,7 +140,7 @@ copilot-deliver evidence --spec docs/specs/my-feature.md \
 copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
 ```
 
-`--check` 不生成清单，而是校验已有清单：确认每个被引用的产物都存在、其 SHA-256 与清单记录的哈希一致、记录的 `commitSha` 与当前 HEAD 一致，以及单元证据（测试报告与覆盖率报告）与清单一致。因此手写或被篡改的 `evidence.json` 会校验失败。
+`--check` 不生成清单，而是校验已有清单：确认每个被引用的产物都存在、其 SHA-256 与清单记录的哈希一致、记录的 `commitSha` 与当前 HEAD 一致。对单元证据，它会重新解析归档的测试报告与覆盖率报告，重算每条 AC 的通过/失败/跳过计数、绑定用例名与覆盖率百分比，并重新推导每条 logic AC 的状态。决定一条 AC 能否被验证的输入——证据模式、覆盖范围与覆盖率阈值——一律从**规格书**与 `.copilot-deliver.json` 重新读取，绝不信任清单本身；清单必须恰好包含规格书中声明的验收标准。因此手写或被篡改的 `evidence.json`（翻转模式、调低阈值、改状态或计数、删掉某条 AC）都会校验失败。
 
 ### 逻辑证据的反作弊规则
 

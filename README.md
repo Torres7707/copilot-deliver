@@ -140,7 +140,7 @@ Precedence: **CLI flag > config > auto-discovered default paths** (`.copilot-del
 copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
 ```
 
-`--check` re-verifies an existing manifest instead of generating one. It verifies that every referenced artifact exists, that its SHA-256 matches the hash recorded in the manifest, that the recorded `commitSha` matches the current HEAD, and that the unit evidence (test report and coverage report) is consistent with the manifest. A hand-written or tampered `evidence.json` therefore fails the check.
+`--check` re-verifies an existing manifest instead of generating one. It verifies that every referenced artifact exists, that its SHA-256 matches the hash recorded in the manifest, and that the recorded `commitSha` matches the current HEAD. For unit evidence it re-parses the archived test report and coverage report, recomputes the per-AC test counts, bound test names and coverage percentages, and re-derives every logic AC status. The inputs that decide whether an AC may be verified — its evidence mode, its coverage scope and the coverage thresholds — are re-read from the **specification** and from `.copilot-deliver.json`, never from the manifest, and the manifest must contain exactly the acceptance criteria declared in the spec. A hand-written or tampered `evidence.json` (flipped mode, lowered threshold, edited status or count, dropped AC) therefore fails the check.
 
 ### Anti-cheat rules for logic evidence
 

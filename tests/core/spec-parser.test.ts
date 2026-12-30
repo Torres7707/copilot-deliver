@@ -129,6 +129,7 @@ AC-1：Loads existing profile fields from API
 - **AC-7** [LOGIC]: Case-insensitive tags are supported.
 - **AC-8** [Evidence: Logic]: The prefix is case-insensitive too.
 - **AC-9** [证据: 逻辑]: The Chinese prefix is supported too.
+- **AC-11** [evidence mode: logic]: The prompt notation is accepted too.
 - **AC-10** [证据：界面]: The Chinese prefix with a full-width colon is supported.
 `;
 
@@ -144,6 +145,7 @@ AC-1：Loads existing profile fields from API
     expect(byId.get('AC-7')?.evidenceMode).toBe('logic');
     expect(byId.get('AC-8')?.evidenceMode).toBe('logic');
     expect(byId.get('AC-9')?.evidenceMode).toBe('logic');
+    expect(byId.get('AC-11')?.evidenceMode).toBe('logic');
     expect(byId.get('AC-10')?.evidenceMode).toBe('ui');
   });
 

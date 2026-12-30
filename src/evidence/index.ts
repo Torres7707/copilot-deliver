@@ -3,10 +3,12 @@ import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
+  createDefaultConfig,
   DEFAULT_CONFIG_FILENAME,
   DEFAULT_COVERAGE_THRESHOLDS,
   type DeliverConfig,
   loadConfig,
+  parseConfigJson,
   type UnitCoverageFormat,
   type UnitEvidenceConfig,
   type UnitReportFormat,
@@ -19,6 +21,7 @@ import {
   type AcceptanceCriterion,
   type EvidenceMode,
   extractAcIds,
+  type ParsedSpec,
   parseSpecMarkdown,
 } from '../core/spec-parser.js';
 import {
@@ -1576,9 +1579,49 @@ function resolveCoverageRef(manifest: EvidenceManifest): ArchivedArtifactRef | u
   };
 }
 
+async function loadCheckConfig(
+  root: string,
+): Promise<{ config?: DeliverConfig; error?: string }> {
+  const configPath = path.join(root, DEFAULT_CONFIG_FILENAME);
+  try {
+    const raw = await readFile(configPath, 'utf8');
+    return { config: parseConfigJson(raw, configPath) };
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === 'ENOENT') {
+      return { config: createDefaultConfig() };
+    }
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function readSpecForCheck(
+  manifest: EvidenceManifest,
+  manifestDir: string,
+  realRoot: string,
+): Promise<{ spec?: ParsedSpec; error?: string }> {
+  const candidates = [path.resolve(realRoot, manifest.specPath), path.resolve(manifestDir, manifest.specPath)];
+  for (const candidate of candidates) {
+    if (await isRegularFile(candidate)) {
+      try {
+        const raw = await readFile(candidate, 'utf8');
+        return { spec: parseSpecMarkdown(raw, candidate) };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  }
+  return { error: `spec "${manifest.specPath}" is not readable from the repository root` };
+}
+
 /**
  * Re-verifies the archived unit artifacts: file SHA-256, per-AC test counts and bound test names,
  * and per-AC coverage percentages recomputed from the archived coverage report.
+ *
+ * The inputs that decide whether an acceptance criterion may be verified (its evidence mode, its
+ * coverage scope and the coverage thresholds) are re-read from the specification and from
+ * `.copilot-deliver.json`, never from the manifest: a manifest that flips a mode, lowers a threshold
+ * or drops an entry must fail the check.
  */
 async function verifyUnitEvidence(
   manifest: EvidenceManifest,
@@ -1588,8 +1631,11 @@ async function verifyUnitEvidence(
   const mismatches: string[] = [];
   const reportRef = resolveUnitReportRef(manifest);
   const coverageRef = resolveCoverageRef(manifest);
+  const logicEntries = manifest.entries.filter(
+    (entry) => entry.evidenceMode === 'logic' || entry.unitEvidence !== undefined,
+  );
 
-  if (!reportRef && !coverageRef) {
+  if (!reportRef && !coverageRef && logicEntries.length === 0) {
     return mismatches;
   }
 
@@ -1611,10 +1657,7 @@ async function verifyUnitEvidence(
         mismatches.push(`Unsupported unit test report format in manifest: ${reportRef.format}`);
       } else {
         try {
-          testCases = getUnitTestReportAdapter(format.data).parseTests(
-            bytes.toString('utf8'),
-            resolved,
-          );
+          testCases = getUnitTestReportAdapter(format.data).parseTests(bytes.toString('utf8'), resolved);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           mismatches.push(`Unable to re-parse archived unit test report ${reportRef.path}: ${message}`);
@@ -1693,30 +1736,121 @@ async function verifyUnitEvidence(
     }
   }
 
+  // The specification and the configuration decide the evidence contract; the manifest only records
+  // what the generator produced.
+  const specResult = await readSpecForCheck(manifest, manifestDir, realRoot);
+  const configResult = await loadCheckConfig(realRoot);
+  if (specResult.error !== undefined) {
+    mismatches.push(
+      `Cannot re-read the specification (${specResult.error}); acceptance criteria cannot be re-derived`,
+    );
+  }
+  if (configResult.error !== undefined) {
+    mismatches.push(`Cannot read ${DEFAULT_CONFIG_FILENAME} (${configResult.error})`);
+  }
+  const specAcs = new Map(
+    (specResult.spec?.acceptanceCriteria ?? []).map((criterion) => [criterion.id, criterion]),
+  );
+  const unitConfig = configResult.config?.evidence.unit;
+  const configuredThresholds = unitConfig?.coverageThresholds ?? DEFAULT_COVERAGE_THRESHOLDS;
+  const configuredDefaults = unitConfig?.defaultSourceFiles ?? [];
+
+  for (const entry of manifest.entries) {
+    if (!specAcs.has(entry.id)) {
+      mismatches.push(`${entry.id}: manifest entry is not declared in the specification`);
+    }
+  }
+  for (const criterion of specAcs.values()) {
+    const matches = manifest.entries.filter((entry) => entry.id === criterion.id);
+    if (matches.length === 0) {
+      mismatches.push(`${criterion.id}: acceptance criterion from the specification is missing in the manifest`);
+    } else if (matches.length > 1) {
+      mismatches.push(
+        `${criterion.id}: acceptance criterion appears ${matches.length} times in the manifest`,
+      );
+    }
+  }
+
   const onlyFiles = testCases ? await detectOnlyTestFiles(testCases, realRoot) : [];
 
-  // Re-derive the status of every logic entry from the recomputed evidence, so editing a status
-  // (for example UNVERIFIED -> VERIFIED) in a hand-written manifest fails the check.
   for (const entry of manifest.entries) {
-    const isLogic = entry.evidenceMode === 'logic' || entry.unitEvidence !== undefined;
+    const criterion = specAcs.get(entry.id);
+    const recordedMode = entry.evidenceMode ?? 'ui';
+    if (criterion !== undefined && recordedMode !== criterion.evidenceMode) {
+      mismatches.push(
+        `${entry.id}: evidence mode mismatch (manifest ${recordedMode}, spec ${criterion.evidenceMode})`,
+      );
+    }
+
+    const isLogic = recordedMode === 'logic' || entry.unitEvidence !== undefined;
     if (!isLogic) {
+      if (entry.status === 'verified' && entry.tests.length === 0) {
+        mismatches.push(`${entry.id}: verified ui entry without any recorded test`);
+      }
       continue;
     }
+
     if (!entry.unitEvidence) {
       mismatches.push(`${entry.id}: logic entry without a unitEvidence record`);
     }
+
+    const sourceFiles =
+      criterion !== undefined && criterion.sourceFiles.length > 0
+        ? criterion.sourceFiles
+        : configuredDefaults;
+    const thresholds = configuredThresholds;
+
+    const recorded = entry.coverage;
+    if (recorded) {
+      if (
+        recorded.thresholds.lines < thresholds.lines ||
+        recorded.thresholds.branches < thresholds.branches
+      ) {
+        mismatches.push(
+          `${entry.id}: manifest coverage thresholds (lines ${recorded.thresholds.lines}, branches ${recorded.thresholds.branches}) are below the configured thresholds (lines ${thresholds.lines}, branches ${thresholds.branches})`,
+        );
+      }
+      const sameScope =
+        recorded.sourceFiles.length === sourceFiles.length &&
+        recorded.sourceFiles.every((value, index) => value === sourceFiles[index]);
+      if (!sameScope) {
+        mismatches.push(
+          `${entry.id}: coverage scope mismatch (manifest [${recorded.sourceFiles.join(', ')}], spec/config [${sourceFiles.join(', ')}])`,
+        );
+      }
+      if (!coverage) {
+        mismatches.push(
+          `${entry.id}: recorded coverage cannot be recomputed because the archived coverage report is unavailable`,
+        );
+      } else {
+        const scope = computeScopeCoverage(sourceFiles, coverage, thresholds);
+        if (scope.linesPct !== recorded.linesPct) {
+          mismatches.push(
+            `${entry.id}: line coverage mismatch (manifest ${recorded.linesPct}%, report ${scope.linesPct}%)`,
+          );
+        }
+        if (scope.branchesPct !== recorded.branchesPct) {
+          mismatches.push(
+            `${entry.id}: branch coverage mismatch (manifest ${recorded.branchesPct}%, report ${scope.branchesPct}%)`,
+          );
+        }
+      }
+    }
+
+    // Re-derive the status from the recomputed evidence, so editing a status (for example
+    // UNVERIFIED -> VERIFIED) in a hand-written manifest fails the check.
     const [recomputed] = evaluateLogicAc({
       acs: [
         {
           id: entry.id,
           description: entry.description,
           evidenceMode: 'logic',
-          sourceFiles: entry.coverage?.sourceFiles ?? [],
+          sourceFiles,
         },
       ],
       testCases: testCases ?? [],
       ...(coverage ? { coverage } : {}),
-      coverageThresholds: entry.coverage?.thresholds ?? DEFAULT_COVERAGE_THRESHOLDS,
+      coverageThresholds: thresholds,
       defaultSourceFiles: [],
       onlyFiles,
     });
@@ -1727,33 +1861,8 @@ async function verifyUnitEvidence(
     }
   }
 
-  for (const entry of manifest.entries) {
-    const recorded = entry.coverage;
-    if (!recorded) {
-      continue;
-    }
-    if (!coverage) {
-      mismatches.push(
-        `${entry.id}: recorded coverage cannot be recomputed because the archived coverage report is unavailable`,
-      );
-      continue;
-    }
-    const scope = computeScopeCoverage(recorded.sourceFiles, coverage, recorded.thresholds);
-    if (scope.linesPct !== recorded.linesPct) {
-      mismatches.push(
-        `${entry.id}: line coverage mismatch (manifest ${recorded.linesPct}%, report ${scope.linesPct}%)`,
-      );
-    }
-    if (scope.branchesPct !== recorded.branchesPct) {
-      mismatches.push(
-        `${entry.id}: branch coverage mismatch (manifest ${recorded.branchesPct}%, report ${scope.branchesPct}%)`,
-      );
-    }
-  }
-
   return mismatches;
 }
-
 export async function verifyEvidenceIntegrity(
   manifestPath: string,
   expectedCommitSha: string,

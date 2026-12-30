@@ -227,6 +227,60 @@ ok 6 - inline skip # SKIP missing feature`;
     expect(cases).toHaveLength(7);
   });
 
+  it('parses real node --test --test-reporter=tap output without counting containers', () => {
+    const nodeTap = `TAP version 13
+# Subtest: /repo/tests/calc.test.mjs
+    # Subtest: money
+        # Subtest: rounds half up AC-2
+        ok 1 - rounds half up AC-2
+          ---
+          duration_ms: 0.29
+          type: 'test'
+          ...
+        # Subtest: formats AC-2
+        ok 2 - formats AC-2
+          ---
+          type: 'test'
+          ...
+        1..2
+    ok 1 - money
+      ---
+      type: 'suite'
+      ...
+    # Subtest: AC-9 wallet
+        # Subtest: rejects negatives
+        ok 1 - rejects negatives
+          ---
+          type: 'test'
+          ...
+        1..1
+    ok 2 - AC-9 wallet
+      ---
+      type: 'suite'
+      ...
+    1..2
+ok 1 - /repo/tests/calc.test.mjs
+  ---
+  type: 'suite'
+  ...
+1..1`;
+
+    const adapter = getUnitTestReportAdapter('tap');
+    const cases = adapter.parseTests(nodeTap, 'unit-results.tap');
+    const names = cases.map((testCase) => testCase.fullName);
+
+    // Only the three leaf tests remain; the file, the suites and their summary lines are containers.
+    expect(cases).toHaveLength(3);
+    expect(names).toEqual([
+      'money rounds half up AC-2',
+      'money formats AC-2',
+      'AC-9 wallet rejects negatives',
+    ]);
+    expect(cases.every((testCase) => testCase.status === 'passed')).toBe(true);
+    // A path-like subtest name identifies the file of every nested case.
+    expect(cases.every((testCase) => testCase.file === '/repo/tests/calc.test.mjs')).toBe(true);
+  });
+
   it('keeps a subtest that has no nested results as a test of its own', () => {
     const adapter = getUnitTestReportAdapter('tap');
     const cases = adapter.parseTests(

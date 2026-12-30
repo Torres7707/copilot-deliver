@@ -1222,4 +1222,70 @@ describe('logic acceptance criteria evidence', () => {
     expect(entry?.status).toBe('unverified');
     expect(entry?.notes).toContain('.only()');
   });
+
+  it('rejects a manifest that flips a logic AC to ui, lowers thresholds, or drops an AC', async () => {
+    const dir = await createLogicProject();
+    const result = await runEvidence({
+      cwd: dir,
+      specPath: 'spec.md',
+      unitReportPath: 'reports/unit-results.json',
+      coverageReportPath: 'reports/coverage-summary.json',
+      commitSha: 'attack-sha',
+    });
+    const manifestPath = result.manifestPath;
+    const honest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>;
+      summary: Record<string, number>;
+    };
+
+    // (a) flip the mode to ui and claim a verified status without screenshots or axe evidence.
+    const flipped = JSON.parse(JSON.stringify(honest)) as typeof honest;
+    const flippedEntry = flipped.entries.find((item) => item.id === 'AC-2');
+    if (flippedEntry) {
+      flippedEntry.evidenceMode = 'ui';
+      delete flippedEntry.unitEvidence;
+      delete flippedEntry.coverage;
+      flippedEntry.tests = ['fake'];
+      flippedEntry.screenshots = [];
+      flippedEntry.status = 'verified';
+    }
+    await writeFile(manifestPath, JSON.stringify(flipped, null, 2), 'utf8');
+    const flippedCheck = await checkEvidenceManifest({
+      manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'attack-sha',
+    });
+    expect(flippedCheck.ok).toBe(false);
+    expect(flippedCheck.unitEvidenceMismatches.join(' ')).toContain('evidence mode mismatch');
+
+    // (b) lower the recorded thresholds so the real coverage would pass.
+    const lowered = JSON.parse(JSON.stringify(honest)) as typeof honest;
+    const loweredEntry = lowered.entries.find((item) => item.id === 'AC-2');
+    if (loweredEntry) {
+      (loweredEntry.coverage as Record<string, unknown>).thresholds = { lines: 0, branches: 0 };
+    }
+    await writeFile(manifestPath, JSON.stringify(lowered, null, 2), 'utf8');
+    const loweredCheck = await checkEvidenceManifest({
+      manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'attack-sha',
+    });
+    expect(loweredCheck.ok).toBe(false);
+    expect(loweredCheck.unitEvidenceMismatches.join(' ')).toContain('below the configured thresholds');
+
+    // (c) drop the logic acceptance criterion from the manifest entirely.
+    const dropped = JSON.parse(JSON.stringify(honest)) as typeof honest;
+    dropped.entries = dropped.entries.filter((item) => item.id !== 'AC-2');
+    dropped.summary = { total: 1, verified: 1, failed: 0, unverified: 0 };
+    await writeFile(manifestPath, JSON.stringify(dropped, null, 2), 'utf8');
+    const droppedCheck = await checkEvidenceManifest({
+      manifestPath,
+      cwd: dir,
+      expectedCommitSha: 'attack-sha',
+    });
+    expect(droppedCheck.ok).toBe(false);
+    expect(droppedCheck.unitEvidenceMismatches.join(' ')).toContain(
+      'acceptance criterion from the specification is missing',
+    );
+  });
 });

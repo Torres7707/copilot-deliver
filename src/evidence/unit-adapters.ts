@@ -290,8 +290,30 @@ interface TapSubtest {
   indent: number;
   /** Index of the test case in the result list. */
   caseIndex: number;
-  /** True once a nested result line was seen inside this subtest block. */
+  /** True once a nested result or nested subtest was seen inside this subtest block. */
   hasChildren: boolean;
+  /** File this subtest belongs to, when the subtest name is a path (node:test file subtests). */
+  file?: string;
+}
+
+/** Enclosing subtest names, skipping file subtests (a path is not part of a test title). */
+function namePrefix(stack: readonly TapSubtest[]): string {
+  return stack
+    .filter((entry) => entry.file === undefined)
+    .map((entry) => entry.name)
+    .join(' ')
+    .trim();
+}
+
+/** File of the innermost enclosing subtest that declared a path-like name. */
+function nearestFile(stack: readonly TapSubtest[]): string | undefined {
+  for (let index = stack.length - 1; index >= 0; index -= 1) {
+    const file = stack[index]?.file;
+    if (file !== undefined) {
+      return file;
+    }
+  }
+  return undefined;
 }
 
 function parseTap(raw: string): NormalizedTestCase[] {
@@ -317,11 +339,25 @@ function parseTap(raw: string): NormalizedTestCase[] {
     const subtestMatch = TAP_SUBTEST_PATTERN.exec(trimmed);
     if (subtestMatch) {
       const name = (subtestMatch[1] ?? '').trim();
-      const prefix = stack.map((entry) => entry.name).join(' ').trim();
+      const prefix = namePrefix(stack);
       const fullName = prefix.length > 0 ? `${prefix} ${name}` : name;
       const caseIndex = cases.length;
-      cases.push({ fullName, status: 'skipped' });
-      stack.push({ name, indent, caseIndex, hasChildren: false });
+      // node:test declares every nested test and suite with a "# Subtest:" directive, so a nested
+      // directive already proves that its parent is a container.
+      const parent = stack[stack.length - 1];
+      if (parent !== undefined) {
+        parent.hasChildren = true;
+      }
+      const ownFile = TEST_FILE_PATTERN.test(name) ? name : undefined;
+      const file = ownFile ?? nearestFile(stack);
+      cases.push({ fullName, status: 'skipped', ...(file !== undefined ? { file } : {}) });
+      stack.push({
+        name,
+        indent,
+        caseIndex,
+        hasChildren: false,
+        ...(ownFile !== undefined ? { file: ownFile } : {}),
+      });
       continue;
     }
 
@@ -388,9 +424,14 @@ function parseTap(raw: string): NormalizedTestCase[] {
       parent.hasChildren = true;
     }
 
-    const prefix = stack.map((entry) => entry.name).join(' ').trim();
+    const prefix = namePrefix(stack);
     const fullName = prefix.length > 0 ? `${prefix} ${name}` : name;
-    cases.push({ fullName, status: tapStatus(isOk, directive) });
+    const file = nearestFile(stack);
+    cases.push({
+      fullName,
+      status: tapStatus(isOk, directive),
+      ...(file !== undefined ? { file } : {}),
+    });
   }
 
   // A subtest that only groups nested results is a container, not a test of its own: counting it
