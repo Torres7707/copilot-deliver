@@ -18,14 +18,18 @@ import {
 } from '../core/config.js';
 import { ConfigError, CopilotDeliverError } from '../core/errors.js';
 import { runDoctor } from '../doctor/index.js';
-import { runEvidence } from '../evidence/index.js';
+import {
+  checkEvidenceManifest,
+  resolveEvidenceManifestPath,
+  runEvidence,
+} from '../evidence/index.js';
 import { runCheckpoint, runHookPreTool, runHookStop } from '../hooks/index.js';
 import { runInit } from '../init/index.js';
 import { runDelivery, runWatch } from '../runner/index.js';
 import { runVerify } from '../verify/index.js';
 import { z } from 'zod';
 
-const PACKAGE_VERSION = '0.1.1';
+const PACKAGE_VERSION = '0.1.2';
 
 function parseContractType(value: string): ContractType {
   const parsed = ContractTypeSchema.safeParse(value);
@@ -309,27 +313,80 @@ export function createProgram(): Command {
     .command('evidence')
     .description('Assemble deterministic AC evidence manifest and PR traceability table')
     .option('--cwd <dir>', 'Repository directory')
-    .requiredOption('--spec <path>', 'Path to feature specification markdown file')
+    .option('--spec <path>', 'Path to feature specification markdown file (required unless --check)')
     .option('--playwright-report <path>', 'Path to Playwright JSON or reporter output')
     .option('--axe-report <path>', 'Path to axe accessibility report JSON')
+    .option('--test-report <path>', 'Path to the machine-readable unit test report')
+    .option('--vitest-report <path>', 'Alias for --test-report')
+    .option('--coverage-report <path>', 'Path to the unit coverage report')
     .option('--output <dir>', 'Output directory for evidence manifest')
-    .option('--commit-sha <sha>', 'Commit SHA to bind into evidence manifest')
+    .option('--commit-sha <sha>', 'Commit SHA to bind into (or verify against) the evidence manifest')
+    .option('--check', 'Re-verify an existing evidence manifest instead of generating one')
+    .option('--manifest <path>', 'Path to the evidence manifest used by --check')
     .option('--json', 'Output JSON report')
     .action(
       async (opts: {
         cwd?: string;
-        spec: string;
+        spec?: string;
         playwrightReport?: string;
         axeReport?: string;
+        testReport?: string;
+        vitestReport?: string;
+        coverageReport?: string;
         output?: string;
         commitSha?: string;
+        check?: boolean;
+        manifest?: string;
         json?: boolean;
       }) => {
+        if (opts.check) {
+          const manifestPath = await resolveEvidenceManifestPath({
+            cwd: opts.cwd,
+            manifestPath: opts.manifest,
+            outputDir: opts.output,
+          });
+          const integrity = await checkEvidenceManifest({
+            manifestPath,
+            cwd: opts.cwd,
+            expectedCommitSha: opts.commitSha,
+            ...(opts.spec !== undefined ? { specPath: opts.spec } : {}),
+          });
+          if (opts.json) {
+            writeJson(integrity);
+          } else {
+            process.stdout.write(
+              `Evidence integrity check ${integrity.ok ? 'passed' : 'failed'} (manifest ${manifestPath}).\n`,
+            );
+            process.stdout.write(
+              `  commitSha: expected ${integrity.expectedCommitSha}, manifest ${integrity.actualCommitSha ?? 'unknown'}\n`,
+            );
+            for (const file of integrity.missingFiles) {
+              process.stdout.write(`  missing file: ${file}\n`);
+            }
+            for (const mismatch of integrity.hashMismatches) {
+              process.stdout.write(
+                `  sha256 mismatch: ${mismatch.path} (expected ${mismatch.expected}, actual ${mismatch.actual})\n`,
+              );
+            }
+            for (const mismatch of integrity.unitEvidenceMismatches) {
+              process.stdout.write(`  unit evidence: ${mismatch}\n`);
+            }
+          }
+          setExitCode(integrity.ok ? 0 : 1);
+          return;
+        }
+
+        if (!opts.spec) {
+          throw new ConfigError('The --spec <path> option is required unless --check is used.');
+        }
+
         const result = await runEvidence({
           cwd: opts.cwd,
           specPath: opts.spec,
           playwrightReportPath: opts.playwrightReport,
           axeReportPath: opts.axeReport,
+          unitReportPath: opts.testReport ?? opts.vitestReport,
+          coverageReportPath: opts.coverageReport,
           outputDir: opts.output,
           commitSha: opts.commitSha,
         });

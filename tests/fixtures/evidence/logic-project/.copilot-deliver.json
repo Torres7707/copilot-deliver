@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "mode": "enforce",
+  "evidence": {
+    "outputDir": ".copilot-deliver/evidence",
+    "viewports": [
+      "1440x900",
+      "390x844"
+    ],
+    "requireAxe": true,
+    "unit": {
+      "runner": "vitest",
+      "reportFormat": "jest-json",
+      "reportCommand": "vitest run --reporter=json --outputFile=reports/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=reports/coverage",
+      "reportPath": "reports/unit-results.json",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": "reports/coverage-summary.json",
+      "coverageThresholds": {
+        "lines": 80,
+        "branches": 75
+      },
+      "defaultSourceFiles": []
+    }
+  }
+}

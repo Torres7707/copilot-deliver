@@ -130,7 +130,7 @@ describe('CLI wiring', () => {
       dependencies: Record<string, string>;
     };
     expect(program.version()).toBe(pkg.version);
-    expect(pkg.version).toBe('0.1.1');
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.scripts.prepare).toBe('tsc -p tsconfig.build.json');
     expect(pkg.exports['.']).toEqual({
       types: './dist/index.d.ts',

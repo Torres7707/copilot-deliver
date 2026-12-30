@@ -1,10 +1,14 @@
 import { access, readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { DEFAULT_COVERAGE_THRESHOLDS } from '../core/config.js';
 import type {
   CommandsConfig,
   ContractConfig,
   ContractType,
   PackageManager,
+  UnitCoverageFormat,
+  UnitReportFormat,
+  UnitTestRunner,
 } from '../core/config.js';
 import { ConfigError } from '../core/errors.js';
 
@@ -17,6 +21,16 @@ interface RawPackageJson {
   devDependencies?: unknown;
 }
 
+export interface DetectedUnitTest {
+  runner: UnitTestRunner;
+  reportFormat: UnitReportFormat;
+  reportCommand?: string;
+  reportPath?: string;
+  coverageFormat: UnitCoverageFormat;
+  coverageReportPath?: string;
+  coverageThresholds: { lines: number; branches: number };
+}
+
 export interface DetectedProject {
   hasPackageJson: true;
   packageManager: PackageManager;
@@ -25,6 +39,7 @@ export interface DetectedProject {
   commands: CommandsConfig;
   scriptBodies?: Partial<Record<keyof CommandsConfig, string>>;
   contract: ContractConfig;
+  unitTest: DetectedUnitTest;
   warnings: string[];
 }
 
@@ -493,6 +508,240 @@ function hasSharedWorkspacePackage(
   });
 }
 
+const UNIT_REPORT_COMMAND: Readonly<Record<Exclude<UnitTestRunner, 'custom'>, string>> = {
+  vitest:
+    'vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=.copilot-deliver/coverage',
+  jest: 'jest --json --outputFile=.copilot-deliver/unit-results.json --coverage --coverageReporters=json-summary --coverageDirectory=.copilot-deliver/coverage',
+  mocha:
+    'mocha --reporter mocha-junit-reporter --reporter-options output=.copilot-deliver/unit-results.xml',
+  node: 'node --test --test-reporter=junit --test-reporter-destination=.copilot-deliver/unit-results.xml',
+};
+
+const JSON_UNIT_REPORT_PATH = '.copilot-deliver/unit-results.json';
+const JUNIT_UNIT_REPORT_PATH = '.copilot-deliver/unit-results.xml';
+const JSON_COVERAGE_REPORT_PATH = '.copilot-deliver/coverage/coverage-summary.json';
+
+type UnitTestDefaults = Omit<DetectedUnitTest, 'runner'>;
+
+const UNIT_TEST_DEFAULTS: Readonly<Record<UnitTestRunner, UnitTestDefaults>> = {
+  vitest: {
+    reportFormat: 'jest-json',
+    reportCommand: UNIT_REPORT_COMMAND.vitest,
+    reportPath: JSON_UNIT_REPORT_PATH,
+    coverageFormat: 'istanbul-json-summary',
+    coverageReportPath: JSON_COVERAGE_REPORT_PATH,
+    coverageThresholds: { ...DEFAULT_COVERAGE_THRESHOLDS },
+  },
+  jest: {
+    reportFormat: 'jest-json',
+    reportCommand: UNIT_REPORT_COMMAND.jest,
+    reportPath: JSON_UNIT_REPORT_PATH,
+    coverageFormat: 'istanbul-json-summary',
+    coverageReportPath: JSON_COVERAGE_REPORT_PATH,
+    coverageThresholds: { ...DEFAULT_COVERAGE_THRESHOLDS },
+  },
+  mocha: {
+    reportFormat: 'junit',
+    reportCommand: UNIT_REPORT_COMMAND.mocha,
+    reportPath: JUNIT_UNIT_REPORT_PATH,
+    coverageFormat: 'none',
+    coverageThresholds: { ...DEFAULT_COVERAGE_THRESHOLDS },
+  },
+  node: {
+    reportFormat: 'junit',
+    reportCommand: UNIT_REPORT_COMMAND.node,
+    reportPath: JUNIT_UNIT_REPORT_PATH,
+    coverageFormat: 'none',
+    coverageThresholds: { ...DEFAULT_COVERAGE_THRESHOLDS },
+  },
+  custom: {
+    reportFormat: 'junit',
+    coverageFormat: 'istanbul-json-summary',
+    coverageThresholds: { ...DEFAULT_COVERAGE_THRESHOLDS },
+  },
+};
+
+function buildDetectedUnitTest(runner: UnitTestRunner): DetectedUnitTest {
+  const defaults = UNIT_TEST_DEFAULTS[runner];
+  return {
+    runner,
+    reportFormat: defaults.reportFormat,
+    ...(defaults.reportCommand !== undefined ? { reportCommand: defaults.reportCommand } : {}),
+    ...(defaults.reportPath !== undefined ? { reportPath: defaults.reportPath } : {}),
+    coverageFormat: defaults.coverageFormat,
+    ...(defaults.coverageReportPath !== undefined
+      ? { coverageReportPath: defaults.coverageReportPath }
+      : {}),
+    coverageThresholds: { ...defaults.coverageThresholds },
+  };
+}
+
+/** Precise runner matching on the raw script body; null means "nothing recognizable". */
+function detectRunnerFromScript(script: string): UnitTestRunner | null {
+  const text = script.toLowerCase();
+  if (/(?<![\w@/-])vitest(?![\w-])/.test(text)) {
+    return 'vitest';
+  }
+  if (/(?<![\w@/-])jest(?![\w-])/.test(text)) {
+    return 'jest';
+  }
+  if (/(?<![\w@/-])mocha(?![\w-])/.test(text)) {
+    return 'mocha';
+  }
+  if (/node\s+--test\b/.test(text) || /node:test/.test(text) || /--test-reporter\b/.test(text)) {
+    return 'node';
+  }
+  return null;
+}
+
+const UNIT_RUNNER_CONFIG_FILES: ReadonlyArray<{
+  runner: UnitTestRunner;
+  files: readonly string[];
+  requiresTestSection: boolean;
+}> = [
+  {
+    runner: 'vitest',
+    files: [
+      'vitest.config.ts',
+      'vitest.config.mts',
+      'vitest.config.cts',
+      'vitest.config.js',
+      'vitest.config.mjs',
+      'vitest.config.cjs',
+    ],
+    requiresTestSection: false,
+  },
+  {
+    runner: 'vitest',
+    files: [
+      'vite.config.ts',
+      'vite.config.mts',
+      'vite.config.cts',
+      'vite.config.js',
+      'vite.config.mjs',
+      'vite.config.cjs',
+    ],
+    requiresTestSection: true,
+  },
+  {
+    runner: 'jest',
+    files: [
+      'jest.config.ts',
+      'jest.config.mts',
+      'jest.config.cts',
+      'jest.config.js',
+      'jest.config.mjs',
+      'jest.config.cjs',
+      'jest.config.json',
+    ],
+    requiresTestSection: false,
+  },
+  {
+    runner: 'mocha',
+    files: [
+      '.mocharc.json',
+      '.mocharc.jsonc',
+      '.mocharc.js',
+      '.mocharc.cjs',
+      '.mocharc.mjs',
+      '.mocharc.yaml',
+      '.mocharc.yml',
+    ],
+    requiresTestSection: false,
+  },
+];
+
+const VITE_TEST_SECTION_PATTERN = /(?:^|[\s,{])test\s*:/m;
+
+async function detectRunnerFromConfigFile(cwd: string): Promise<UnitTestRunner | null> {
+  for (const candidate of UNIT_RUNNER_CONFIG_FILES) {
+    for (const fileName of candidate.files) {
+      const fullPath = path.join(cwd, fileName);
+      if (!(await pathExists(fullPath))) {
+        continue;
+      }
+      if (!candidate.requiresTestSection) {
+        return candidate.runner;
+      }
+      let content: string;
+      try {
+        content = await readFile(fullPath, 'utf8');
+      } catch {
+        continue;
+      }
+      if (VITE_TEST_SECTION_PATTERN.test(content)) {
+        return candidate.runner;
+      }
+    }
+  }
+  return null;
+}
+
+function detectRunnerFromDependencies(deps: ReadonlySet<string>): UnitTestRunner | null {
+  if (deps.has('vitest')) {
+    return 'vitest';
+  }
+  if (deps.has('jest')) {
+    return 'jest';
+  }
+  if (deps.has('mocha')) {
+    return 'mocha';
+  }
+  return null;
+}
+
+async function detectUnitTest(
+  cwd: string,
+  rootScripts: Record<string, string>,
+  workspaceInfos: ReadonlyArray<{ relPath: string; scripts: Record<string, string> }>,
+  allDeps: ReadonlySet<string>,
+  warnings: string[],
+): Promise<DetectedUnitTest> {
+  const scriptBodies: string[] = [];
+  for (const scriptName of ['test:unit', 'test'] as const) {
+    const body = rootScripts[scriptName];
+    if (typeof body === 'string' && body.trim().length > 0) {
+      scriptBodies.push(body);
+    }
+  }
+  for (const info of workspaceInfos) {
+    for (const scriptName of ['test:unit', 'test'] as const) {
+      const body = info.scripts[scriptName];
+      if (typeof body === 'string' && body.trim().length > 0) {
+        scriptBodies.push(body);
+      }
+    }
+  }
+
+  let runner: UnitTestRunner | null = null;
+  for (const body of scriptBodies) {
+    runner = detectRunnerFromScript(body);
+    if (runner !== null) {
+      break;
+    }
+  }
+  if (runner === null) {
+    runner = await detectRunnerFromConfigFile(cwd);
+  }
+  if (runner === null) {
+    runner = detectRunnerFromDependencies(allDeps);
+  }
+
+  const resolved: UnitTestRunner = runner ?? 'custom';
+  if (resolved === 'custom') {
+    warnings.push(
+      'Could not detect a known unit-test runner (vitest / jest / mocha / node --test). Set evidence.unit.reportFormat and evidence.unit.reportCommand in .copilot-deliver.json; JUnit XML is the most portable interchange format.',
+    );
+  }
+  if (resolved === 'vitest' && !allDeps.has('@vitest/coverage-v8')) {
+    warnings.push(
+      'Vitest was detected, but @vitest/coverage-v8 is not a dependency; coverage evidence for logic acceptance criteria needs @vitest/coverage-v8.',
+    );
+  }
+
+  return buildDetectedUnitTest(resolved);
+}
+
 export async function detectProject(
   cwd: string,
   overrideContractType?: ContractType,
@@ -580,6 +829,8 @@ export async function detectProject(
     );
   }
 
+  const unitTest = await detectUnitTest(cwd, rootScripts, workspaceInfos, allDeps, warnings);
+
   // Contract detection
   const schemaPath = await firstExistingRelative(cwd, SCHEMA_CANDIDATES, false);
   const generatedDir = await firstExistingRelative(cwd, GENERATED_DIR_CANDIDATES, true);
@@ -627,6 +878,7 @@ export async function detectProject(
     commands,
     scriptBodies,
     contract,
+    unitTest,
     warnings,
   };
 }

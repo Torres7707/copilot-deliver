@@ -1,6 +1,6 @@
 {
   "name": "copilot-deliver",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "type": "module",
   "description": "Copilot-native, frontend-stack-agnostic automated delivery pipeline with anti-cheat gates and deterministic PR evidence.",

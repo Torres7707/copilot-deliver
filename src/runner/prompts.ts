@@ -67,8 +67,31 @@ function formatAcList(spec: ParsedSpec): string {
     return '- (No explicit AC-* identifiers found in spec)';
   }
   return spec.acceptanceCriteria
-    .map((ac) => (ac.description ? `- ${ac.id}: ${ac.description}` : `- ${ac.id}`))
+    .map((ac) => {
+      const mode = ac.evidenceMode === 'logic' ? 'logic' : 'ui';
+      const head = `- ${ac.id} [evidence mode: ${mode}]`;
+      return ac.description ? `${head}: ${ac.description}` : head;
+    })
     .join('\n');
+}
+
+/**
+ * Framework-agnostic evidence contract per acceptance criterion mode.
+ * The unit-test framework is never named here: it is read from
+ * `.copilot-deliver.json` (`evidence.unit`).
+ */
+function buildEvidenceModeRules(specPath: string): string[] {
+  const qSpecPath = shellSingleQuote(specPath);
+  return [
+    '### Evidence Mode Rules',
+    '- An acceptance criterion listed as `[evidence mode: ui]` needs a Playwright test, a screenshot, and an axe accessibility check.',
+    '- An acceptance criterion listed as `[evidence mode: logic]` needs a unit/component test written for the unit-test runner configured in `.copilot-deliver.json` (`evidence.unit`), whose FULL test title contains the token `AC-n` (for example `AC-2`), plus a machine-readable report and a coverage report produced by the configured `evidence.unit.reportCommand`.',
+    '- The mode shown here is read from the frozen spec; it is declared in the spec itself with an inline tag (`[logic]`, `[evidence: logic]`, `[逻辑]`) or an `Evidence` table column. Never edit the spec to change a mode.',
+    '- The evidence mode is a property of the frozen spec: never change an acceptance criterion mode, and never downgrade a `ui` criterion to `logic` to escape screenshots or axe checks.',
+    '- A test whose title merely contains the token `AC-n` is **not** evidence for that criterion: its assertions must really verify the criterion wording. When a criterion is pure logic (parsing, escaping, rounding, validation), declare it `logic` in the spec and put the `AC-n` token in the title of the unit test that verifies it. Never let an unrelated, pre-existing test that happens to contain the same number stand in for the new behavior.',
+    '- Use exactly one audit command: `copilot-deliver audit`. Do not invent a second, project-specific wrapper for the same check.',
+    `- After the implementation, run \`copilot-deliver evidence --spec ${qSpecPath} --test-report <evidence.unit.reportPath> --coverage-report <evidence.unit.coverageReportPath>\` so the logic evidence is generated.`,
+  ];
 }
 
 function formatOutOfScope(spec: ParsedSpec): string {
@@ -158,6 +181,8 @@ export function buildStage1Prompt(input: Stage1PromptInput): string {
     '### Acceptance Criteria',
     formatAcList(input.spec),
     '',
+    ...buildEvidenceModeRules(input.specPath),
+    '',
     '### Out of Scope',
     formatOutOfScope(input.spec),
     '',
@@ -194,6 +219,8 @@ export function buildStage2Prompt(input: Stage2PromptInput): string {
     '',
     '### Acceptance Criteria',
     formatAcList(input.spec),
+    '',
+    ...buildEvidenceModeRules(input.specPath),
     '',
     '### Out of Scope',
     formatOutOfScope(input.spec),
@@ -244,6 +271,12 @@ export function buildStage3VerifierPrompt(input: Stage3VerifierPromptInput): str
     '### Acceptance Criteria',
     formatAcList(input.spec),
     '',
+    '### Evidence Modes',
+    '- A `ui` acceptance criterion is backed by a Playwright test, a screenshot with a recorded SHA-256, and an axe report with 0 violations.',
+    '- For every criterion, open the source of the bound test and confirm its **assertions** verify the criterion wording (matching keywords of the requirement). A passing test whose title only carries the `AC-n` number is not evidence: report it as `UNVERIFIED` and reject approval.',
+    '- A `logic` acceptance criterion is backed by a unit/component test whose full test title contains the token `AC-n` (written for the unit-test runner configured in `.copilot-deliver.json`) and by a coverage report that meets the configured thresholds.',
+    '- A `logic` acceptance criterion without coverage evidence is **not verified**: mark it `UNVERIFIED` and reject approval.',
+    '',
     '### Out of Scope',
     formatOutOfScope(input.spec),
     '',
@@ -262,6 +295,7 @@ export function buildStage3VerifierPrompt(input: Stage3VerifierPromptInput): str
       : ['- (No pending uncommitted entries)']),
     '',
     'Provide a concise independent assessment covering: (1) AC completeness and edge cases, (2) out-of-scope discipline, (3) any remaining residual risks for the human reviewer.',
+    'For every acceptance criterion, open the source of the bound test and verify that its assertions really cover the criterion wording (the requirement keywords must appear in the assertions). A criterion whose evidence is only an unrelated pre-existing test that happens to contain the same `AC-n` number must be reported as `UNVERIFIED`.',
     'End your response with an explicit verdict line: `Verdict: APPROVE` or `Verdict: CHANGES_REQUESTED` (or JSON `{ "verdict": "APPROVE" | "CHANGES_REQUESTED" }`).',
   ].join('\n');
 }

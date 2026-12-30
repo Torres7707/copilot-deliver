@@ -4,7 +4,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_CONFIG_FILENAME,
+  DEFAULT_COVERAGE_THRESHOLDS,
   DEFAULT_PROTECTED_PATHS,
+  UnitCoverageFormatSchema,
+  UnitEvidenceConfigSchema,
+  UnitReportFormatSchema,
+  UnitTestRunnerSchema,
   createDefaultConfig,
   loadConfig,
   parseConfigJson,
@@ -154,5 +159,125 @@ describe('config', () => {
     await writeFile(customPath, serializeConfig(createDefaultConfig({ mode: 'observe' })), 'utf8');
     const customLoaded = await loadConfig(dir, 'custom.json');
     expect(customLoaded.mode).toBe('observe');
+  });
+});
+
+describe('config: evidence.unit', () => {
+  it('defaults the unit evidence block for configs that do not declare one', () => {
+    const config = parseConfigJson(JSON.stringify({ evidence: { requireAxe: false } }));
+
+    expect(config.evidence.unit).toEqual({
+      runner: 'custom',
+      reportFormat: 'jest-json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { lines: 80, branches: 75 },
+      defaultSourceFiles: [],
+    });
+    expect(DEFAULT_COVERAGE_THRESHOLDS).toEqual({ lines: 80, branches: 75 });
+    expect(config.evidence.requireAxe).toBe(false);
+    expect(config.evidence.viewports).toEqual(['1440x900', '390x844']);
+  });
+
+  it('fills the unit defaults when only part of the unit block is provided', () => {
+    const config = parseConfigJson(JSON.stringify({ evidence: { unit: { runner: 'vitest' } } }));
+
+    expect(config.evidence.unit.runner).toBe('vitest');
+    expect(config.evidence.unit.reportFormat).toBe('jest-json');
+    expect(config.evidence.unit.coverageFormat).toBe('istanbul-json-summary');
+    expect(config.evidence.unit.coverageThresholds).toEqual({ lines: 80, branches: 75 });
+    expect(config.evidence.unit.defaultSourceFiles).toEqual([]);
+  });
+
+  it('accepts a fully specified unit evidence block', () => {
+    const config = parseConfigJson(
+      JSON.stringify({
+        evidence: {
+          unit: {
+            runner: 'vitest',
+            reportFormat: 'jest-json',
+            reportCommand: 'vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json',
+            reportPath: '.copilot-deliver/unit-results.json',
+            coverageFormat: 'istanbul-json-summary',
+            coverageReportPath: '.copilot-deliver/coverage/coverage-summary.json',
+            coverageThresholds: { lines: 90, branches: 70 },
+            defaultSourceFiles: ['src/money.ts'],
+          },
+        },
+      }),
+    );
+
+    expect(config.evidence.unit).toEqual({
+      runner: 'vitest',
+      reportFormat: 'jest-json',
+      reportCommand: 'vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json',
+      reportPath: '.copilot-deliver/unit-results.json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageReportPath: '.copilot-deliver/coverage/coverage-summary.json',
+      coverageThresholds: { lines: 90, branches: 70 },
+      defaultSourceFiles: ['src/money.ts'],
+    });
+  });
+
+  it('fills a missing coverage threshold and rejects invalid unit values', () => {
+    const config = parseConfigJson(
+      JSON.stringify({ evidence: { unit: { coverageThresholds: { lines: 95 } } } }),
+    );
+    expect(config.evidence.unit.coverageThresholds).toEqual({ lines: 95, branches: 75 });
+
+    expect(() =>
+      parseConfigJson(JSON.stringify({ evidence: { unit: { runner: 'pytest' } } })),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(JSON.stringify({ evidence: { unit: { reportFormat: 'xml' } } })),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(JSON.stringify({ evidence: { unit: { coverageFormat: 'html' } } })),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(
+        JSON.stringify({ evidence: { unit: { coverageThresholds: { lines: 120 } } } }),
+      ),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(
+        JSON.stringify({ evidence: { unit: { coverageThresholds: { branches: -1 } } } }),
+      ),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(JSON.stringify({ evidence: { unit: { reportCommand: '' } } })),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(JSON.stringify({ evidence: { unit: { defaultSourceFiles: [''] } } })),
+    ).toThrow(ConfigError);
+  });
+
+  it('supports a custom runner with a machine-readable report format', () => {
+    const config = parseConfigJson(
+      JSON.stringify({
+        evidence: { unit: { runner: 'custom', reportFormat: 'junit', coverageFormat: 'none' } },
+      }),
+    );
+
+    expect(config.evidence.unit.runner).toBe('custom');
+    expect(config.evidence.unit.reportFormat).toBe('junit');
+    expect(config.evidence.unit.coverageFormat).toBe('none');
+  });
+
+  it('exposes the unit schemas and their accepted values', () => {
+    expect(UnitTestRunnerSchema.options).toEqual(['vitest', 'jest', 'mocha', 'node', 'custom']);
+    expect(UnitReportFormatSchema.options).toEqual(['jest-json', 'junit', 'tap', 'custom']);
+    expect(UnitCoverageFormatSchema.options).toEqual([
+      'istanbul-json-summary',
+      'lcov',
+      'none',
+      'custom',
+    ]);
+    expect(UnitEvidenceConfigSchema.parse({})).toEqual({
+      runner: 'custom',
+      reportFormat: 'jest-json',
+      coverageFormat: 'istanbul-json-summary',
+      coverageThresholds: { lines: 80, branches: 75 },
+      defaultSourceFiles: [],
+    });
   });
 });

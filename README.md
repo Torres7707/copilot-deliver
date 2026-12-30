@@ -19,11 +19,11 @@ spec / issue
 
 | | Mode 1: VS Code Agent UI Only (`vscode-ui`) | Mode 2: Local Auto-Runner (`vscode-agent` / `copilot-cli`) |
 | --- | --- | --- |
-| **Entry point** | Type `/deliver <spec>` in VS Code Agent Chat (`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`) | `copilot-deliver run <spec-or-issue>` or `copilot-deliver watch` |
+| **Entry point** | Type `/deliver <spec>` in VS Code Agent Chat. **VS Code 1.151+** loads the skill (`.github/skills/deliver/SKILL.md`); **older VS Code** loads the prompt (`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`). Both entry points are scaffolded by `init`. | `copilot-deliver run <spec-or-issue>` or `copilot-deliver watch` |
 | **Prerequisites** | Node `>= 22`, `git`, `.github/` assets (**works even if both `code` and `copilot` are absent from `PATH`**) | Node `>= 22`, `git`, `gh`, `.github/hooks/hooks.json`, plus `code` (`vscode-agent`) or optional `copilot` (`copilot-cli`) |
 | **Workspace** | Current checkout/branch | Isolated git worktree under `.copilot-deliver/worktrees/` |
 | **Gates & breaker** | Standalone `audit`, `verify`, `checkpoint` (exit `3` + `BLOCKED.md`), `evidence` in integrated terminal | Automated Stage 0–3 loop with same gates, dual-channel `checkpoint` + `stop` handshake, and `BLOCKED.md` draft PR |
-| **Independent Verifier** | Click the native **Hand off to read-only deliver-verifier** button | Fresh `code chat -m deliver-verifier` (no session resume) + hash/status clean-tree check |
+| **Independent Verifier** | The agent calls the `request_agent_handoff` tool (VS Code 1.151+); on older VS Code click the native **Hand off to read-only deliver-verifier** button or pick `deliver-verifier` in the agent selector | Fresh `code chat -m deliver-verifier` (no session resume) + hash/status clean-tree check |
 | **Honest UX boundary** | **Requires manually typing `/deliver` once and clicking the Handoff button.** | **Zero-click stage dispatch via `code chat`** (or optional `copilot` CLI). |
 
 > Pure UI mode avoids external CLI runners completely; zero-click auto-ignition requires the `code chat` Local Auto-Runner (or a future optional lightweight VS Code companion extension).
@@ -45,7 +45,112 @@ spec / issue
 - **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` via local-first binary resolution (`./node_modules/.bin/copilot-deliver`, `pnpm exec`, `npx --no-install`, then global `copilot-deliver`; stdin-safe probes redirect `</dev/null >/dev/null 2>&1`) returning exit `2` on deny and failing closed on malformed stdin. It enforces a strict read-only allow-list: non-read tools touching protected paths (including `apply_patch`, `uri`, `..` traversals, and `file://` URIs), `.env*` reads/searches (allowing `.env.example`), dangerous `git` commands (`push`, `reset --hard`, `branch -f/-D`, `apply`, `stash pop/drop/clear`), protected ancestor `rm`, and shell commands/interpreters touching protected paths are blocked.
 - **Authorized issue replies**: `watch` auto-resumes clarified issue runs only from `runner.allowedAnswerAuthors` (when configured) or the issue author, ignoring untrusted third-party comments.
 - **Single-repo limits vs GitHub Rulesets**: Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
-- **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, `model-policy: required`, read-only `tools`, and distinct `model`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
+- **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, read-only `tools`, and a distinct model. The agent file deliberately pins **no** model id: a retired model id makes the agent unselectable in newer VS Code agent runtimes. Pick a different available model in the agent picker for the verification run; the headless runner uses `runner.verifierModel` from `.copilot-deliver.json`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
+
+## Logic Acceptance Criteria (Unit Test + Coverage Evidence)
+
+Since v0.1.2 every acceptance criterion (AC) carries an **evidence mode**. The mode is a property of the *spec*, never of the implementation: an AC that is `ui` in the base ref cannot be silently downgraded to `logic` to escape screenshots and axe checks.
+
+| Mode | Meaning | Required evidence |
+| --- | --- | --- |
+| `ui` (default) | User-visible behavior | Playwright test passed + screenshot (SHA-256) + axe 0 violations |
+| `logic` | Non-visual behavior (parsing, calculation, validation, permission rules) | Unit/component test passed + coverage thresholds met |
+
+### Spec syntax
+
+Inline tags on the AC line:
+
+```markdown
+- **AC-1**: The dashboard renders the summary table.
+- **AC-2** [logic]: Currency amounts are rounded half-up.
+- **AC-3** [evidence: logic] [sources: src/money.ts, src/ledger.ts]: Ledger entries reject negative amounts.
+```
+
+Table with an `Evidence` column:
+
+```markdown
+| AC | Requirement | Evidence | Source Files |
+| --- | --- | --- | --- |
+| AC-1 | The dashboard renders the summary table. | ui | |
+| AC-2 | Currency amounts are rounded half-up. | logic | src/money.ts |
+```
+
+- The `Evidence` column is detected by its header cell (`Evidence`, `Evidence Mode`, `证据`, `证据模式`); the source column by `Source Files`, `Sources`, `Source`, `源文件`, `覆盖范围`, `覆盖文件`.
+- An AC without a mode annotation is `ui`. An unrecognized mode value normalizes to `ui`, never to `logic`.
+- There is no "both" mode: split the requirement into one `ui` AC and one `logic` AC so each has exactly one evidence contract.
+
+### The `evidence.unit` configuration block
+
+`copilot-deliver init` detects the unit-test runner of the project and writes it into `.copilot-deliver.json`. The unit-test framework is **never hard-coded**: `evidence` reads reports through a format adapter layer (Jest/Vitest JSON, JUnit XML, TAP), so any runner that can emit a supported report format works — including a custom runner with `reportFormat: "junit"`.
+
+A Vitest project:
+
+```json
+{
+  "evidence": {
+    "outputDir": ".copilot-deliver/evidence",
+    "viewports": ["1440x900", "390x844"],
+    "requireAxe": true,
+    "unit": {
+      "runner": "vitest",
+      "reportFormat": "jest-json",
+      "reportCommand": "vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=.copilot-deliver/coverage",
+      "reportPath": ".copilot-deliver/unit-results.json",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": ".copilot-deliver/coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+A Jest project that emits JUnit XML (the same shape works for any custom runner with `reportFormat: "junit"`):
+
+```json
+{
+  "evidence": {
+    "unit": {
+      "runner": "jest",
+      "reportFormat": "junit",
+      "reportCommand": "jest --ci --reporters=jest-junit --coverage",
+      "reportPath": "junit.xml",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": "coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+A `logic` AC is bound to a unit/component test whose **full test title contains the token `AC-n`**, and the coverage scope is the declared `[sources: ...]` list. Reports are produced with the configured `evidence.unit.reportCommand`.
+
+### Generating the evidence
+
+```sh
+copilot-deliver evidence --spec docs/specs/my-feature.md \
+  --test-report .copilot-deliver/unit-results.json \
+  --coverage-report .copilot-deliver/coverage/coverage-summary.json
+```
+
+Precedence: **CLI flag > config > auto-discovered default paths** (`.copilot-deliver/unit-results.json`, `.copilot-deliver/coverage/coverage-summary.json`).
+
+### `evidence --check`
+
+```sh
+copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
+```
+
+`--check` re-verifies an existing manifest instead of generating one. It verifies that every referenced artifact exists, that its SHA-256 matches the hash recorded in the manifest, and that the recorded `commitSha` matches the current HEAD. For unit evidence it re-parses the archived test report and coverage report, recomputes the per-AC test counts, bound test names and coverage percentages, and re-derives every logic AC status. The inputs that decide whether an AC may be verified — its evidence mode, its coverage scope and the coverage thresholds — are re-read from the **specification** and from `.copilot-deliver.json`, never from the manifest, and the manifest must contain exactly the acceptance criteria declared in the spec. A hand-written or tampered `evidence.json` (flipped mode, lowered threshold, edited status or count, dropped AC, stripped unit evidence) therefore fails the check.
+
+Pass `--spec <path>` to pin the specification the check runs against. Unit evidence is **only** verified against a pinned specification: the path recorded in the manifest is under the manifest's own control, so `--check` without `--spec` refuses to verify unit evidence, and a pinned specification that cannot be read fails instead of falling back. The manifest also records the SHA-256 of the specification it was generated from, and a mismatch fails the check.
+
+### Anti-cheat rules for logic evidence
+
+- `ac-evidence-mode-downgraded` (error): an AC that exists as `ui` in the base-ref spec is changed to `logic` at head. Adding a **new** logic AC is allowed.
+- `evidence-coverage-threshold-lowered` (error): `.copilot-deliver.json` lowers or removes `evidence.unit.coverageThresholds`, sets `coverageFormat` to `none`, or drops `evidence.unit`.
+- `coverage-disabled` (error): a test-runner config sets `coverage.enabled = false`.
+
+`doctor` additionally reports a `unit-evidence` check (`pass` / `warn` / `skip`, never `fail` for a non-Vitest project).
 
 ## Explicit Non-Goals (v0.1)
 
@@ -90,9 +195,10 @@ copilot-deliver init --cwd /path/to/your-app --yes
 ### Run Mode 1: VS Code Agent UI Only (`/deliver`)
 
 1. Open the initialized repository in VS Code.
-2. Open Copilot Chat in Agent mode and type `/deliver docs/specs/my-feature.md`.
-3. `deliver` runs Stage 0 -> Stage 1 -> Stage 2 using `copilot-deliver verify`, `audit`, `checkpoint` (hard 3-round breaker exiting `3` with `BLOCKED.md`), and `evidence`.
-4. When deterministic checks pass, click **Hand off to read-only deliver-verifier** to complete independent review.
+2. Open Copilot Chat in Agent mode and type `/deliver docs/specs/my-feature.md` (VS Code 1.151+ runs the `/deliver` skill, older VS Code runs the `deliver` prompt file).
+3. `deliver` runs Stage 0 -> Stage 1 -> Stage 2 using `copilot-deliver verify`, `copilot-deliver audit`, `checkpoint` (hard 3-round breaker exiting `3` with `BLOCKED.md`), and `evidence`. The audit command has exactly one source: `copilot-deliver audit`.
+4. Commit the work locally (when allowed) and re-run `copilot-deliver evidence` so the manifest binds to the delivered commit; evidence generated from an uncommitted tree must be regenerated after the commit.
+5. When deterministic checks pass, hand off to the independent verifier: the agent prefers the `request_agent_handoff` tool (VS Code 1.151+); on older VS Code click **Hand off to read-only deliver-verifier**.
 
 ### Run Mode 2: Local Auto-Runner (`vscode-agent` / `copilot-cli` / `mock`)
 
@@ -135,7 +241,7 @@ copilot-deliver watch --once --label ready-for-ai
   copilot-instructions.md                          # <= 100 lines, fenced update block
   agents/
     deliver.agent.md                               # UI orchestrator with native handoffs -> deliver-verifier
-    deliver-verifier.agent.md                      # Read-only verifier (tools: [read, search], distinct model)
+    deliver-verifier.agent.md                      # Read-only verifier (tools: [read, search], no pinned model id)
   hooks/
     hooks.json                                     # preToolUse guard + silent stop signal
   instructions/
@@ -143,6 +249,7 @@ copilot-deliver watch --once --label ready-for-ai
   prompts/
     deliver.prompt.md                              # /deliver slash prompt for VS Code Agent UI
   skills/
+    deliver/SKILL.md                              # /deliver command for the VS Code 1.151+ agent runtime
     deliver-spec-seams/SKILL.md                    # Original MIT Stage 0 disambiguation skill
     deliver-implement-guard/SKILL.md               # Original MIT outer/inner TDD + breaker skill
     deliver-pr-verifier/SKILL.md                   # Original MIT read-only PR verifier skill

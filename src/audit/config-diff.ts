@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import { DEFAULT_COVERAGE_THRESHOLDS } from '../core/config.js';
 import type { AuditFinding } from './index.js';
 import { normalizeRepoPath } from './protected-paths.js';
 
@@ -555,6 +556,8 @@ interface TestRunnerConfigSnapshot {
   retries?: number;
   thresholds: Map<string, number>;
   passWithNoTests?: boolean;
+  /** True when the config explicitly sets `coverage.enabled = false`. */
+  coverageDisabled: boolean;
 }
 
 function extractNumericValueFromAst(rawExpr: ts.Expression): number | undefined {
@@ -643,7 +646,7 @@ function extractTestRunnerSnapshotFromJson(raw: string): TestRunnerConfigSnapsho
   if (!parsed) {
     return null;
   }
-  const snapshot: TestRunnerConfigSnapshot = { thresholds: new Map() };
+  const snapshot: TestRunnerConfigSnapshot = { thresholds: new Map(), coverageDisabled: false };
 
   const visit = (obj: Record<string, unknown>): void => {
     for (const [key, value] of Object.entries(obj)) {
@@ -665,6 +668,9 @@ function extractTestRunnerSnapshotFromJson(raw: string): TestRunnerConfigSnapsho
         !Array.isArray(value)
       ) {
         const coverageObj = value as Record<string, unknown>;
+        if (coverageObj.enabled === false) {
+          snapshot.coverageDisabled = true;
+        }
         for (const metric of COVERAGE_THRESHOLD_KEYS) {
           const metricValue = coverageObj[metric];
           if (typeof metricValue === 'number' && Number.isFinite(metricValue)) {
@@ -690,7 +696,7 @@ function extractTestRunnerSnapshotFromAst(raw: string, filePath: string): TestRu
     true,
     getConfigScriptKind(filePath),
   );
-  const snapshot: TestRunnerConfigSnapshot = { thresholds: new Map() };
+  const snapshot: TestRunnerConfigSnapshot = { thresholds: new Map(), coverageDisabled: false };
 
   function visit(node: ts.Node): void {
     if (ts.isPropertyAssignment(node)) {
@@ -718,6 +724,10 @@ function extractTestRunnerSnapshotFromAst(raw: string, filePath: string): TestRu
             continue;
           }
           const metric = getPropertyNameText(prop.name);
+          if (metric === 'enabled' && extractBooleanValueFromAst(prop.initializer) === false) {
+            snapshot.coverageDisabled = true;
+            continue;
+          }
           if (metric && COVERAGE_THRESHOLD_KEYS.has(metric)) {
             const num = extractNumericValueFromAst(prop.initializer);
             if (num !== undefined) {
@@ -788,6 +798,16 @@ export function diffTestRunnerConfig(
         });
       }
     }
+  }
+
+  if (after.coverageDisabled && before?.coverageDisabled !== true) {
+    findings.push({
+      rule: 'coverage-disabled',
+      severity: 'error',
+      message: `Coverage was disabled ("coverage.enabled: false") in "${filePath}".`,
+      path: filePath,
+      details: { before: before?.coverageDisabled ?? false, after: true },
+    });
   }
 
   if (after.passWithNoTests === true && before?.passWithNoTests !== true) {
@@ -910,6 +930,118 @@ export function diffPackageJson(
         details: { script: scriptName, before: beforeCmd, after: afterCmd, reasons },
       });
     }
+  }
+
+  return findings;
+}
+
+function readRecordField(value: unknown, key: string): Record<string, unknown> | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+  const child = (value as Record<string, unknown>)[key];
+  if (child === null || typeof child !== 'object' || Array.isArray(child)) {
+    return null;
+  }
+  return child as Record<string, unknown>;
+}
+
+function readNumericField(value: Record<string, unknown> | null, key: string): number | undefined {
+  if (value === null) {
+    return undefined;
+  }
+  const raw = value[key];
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+}
+
+/**
+ * Direction-aware diff of the deliver configuration file (.copilot-deliver.json).
+ *
+ * Emits anti-cheat findings when the logic-evidence contract is weakened:
+ * `evidence.unit.coverageThresholds.lines|branches` lowered or removed,
+ * `evidence.unit.coverageFormat` switched to `none`, or `evidence.unit` dropped entirely.
+ */
+export function diffDeliverConfig(
+  beforeContent: string | null,
+  afterContent: string | null,
+  filePath: string,
+): AuditFinding[] {
+  if (beforeContent === null) {
+    return [];
+  }
+  const before = parseJsonc(beforeContent);
+  if (!before) {
+    return [];
+  }
+  const beforeUnit = readRecordField(readRecordField(before, 'evidence'), 'unit');
+
+  const after = afterContent === null ? null : parseJsonc(afterContent);
+  if (afterContent !== null && after === null) {
+    // Unparseable head version: no reliable direction, leave it to the config loader.
+    return [];
+  }
+
+  const findings: AuditFinding[] = [];
+  const afterUnit = after === null ? null : readRecordField(readRecordField(after, 'evidence'), 'unit');
+
+  if (afterUnit === null) {
+    if (beforeUnit === null) {
+      return findings;
+    }
+    findings.push({
+      rule: 'evidence-coverage-threshold-lowered',
+      severity: 'error',
+      message: `"evidence.unit" was removed from "${filePath}"; logic acceptance criteria lose their coverage evidence contract.`,
+      path: filePath,
+      details: { reason: 'unit-removed', before: 'present', after: null },
+    });
+    return findings;
+  }
+
+  const beforeThresholds = readRecordField(beforeUnit, 'coverageThresholds');
+  const afterThresholds = readRecordField(afterUnit, 'coverageThresholds');
+
+  // A key that is absent in a configuration is not "unconfigured": the schema default applies.
+  // Comparing against the default keeps a lowered or silently dropped threshold detectable even
+  // when the base configuration never spelled it out.
+  for (const key of ['lines', 'branches'] as const) {
+    const explicitPrev = readNumericField(beforeThresholds, key);
+    const prev = explicitPrev ?? DEFAULT_COVERAGE_THRESHOLDS[key];
+    const explicitNext = readNumericField(afterThresholds, key);
+    const next = explicitNext ?? DEFAULT_COVERAGE_THRESHOLDS[key];
+    if (next < prev) {
+      findings.push({
+        rule: 'evidence-coverage-threshold-lowered',
+        severity: 'error',
+        message: `"evidence.unit.coverageThresholds.${key}" in "${filePath}" was lowered from ${prev} to ${next}${
+          explicitNext === undefined ? ' (the key was removed and the default now applies)' : ''
+        }.`,
+        path: filePath,
+        details: {
+          metric: key,
+          before: prev,
+          after: explicitNext ?? null,
+          effectiveAfter: next,
+          baseline: explicitPrev === undefined ? 'schema-default' : 'explicit',
+        },
+      });
+    }
+  }
+
+  const beforeFormat =
+    beforeUnit !== null && typeof beforeUnit.coverageFormat === 'string'
+      ? beforeUnit.coverageFormat
+      : undefined;
+  const afterFormat =
+    typeof afterUnit.coverageFormat === 'string' ? afterUnit.coverageFormat : undefined;
+  if (afterFormat === 'none' && beforeFormat !== 'none') {
+    findings.push({
+      rule: 'evidence-coverage-threshold-lowered',
+      severity: 'error',
+      message: `"evidence.unit.coverageFormat" in "${filePath}" was switched to "none"; logic acceptance criteria can no longer be verified.`,
+      path: filePath,
+      details: { reason: 'coverage-format-none', before: beforeFormat ?? null, after: 'none' },
+    });
   }
 
   return findings;

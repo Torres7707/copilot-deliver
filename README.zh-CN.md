@@ -19,11 +19,11 @@ spec / issue
 
 | | 模式 1：纯 VS Code Agent UI（`vscode-ui`） | 模式 2：本地自动 Runner（`vscode-agent` / `copilot-cli`） |
 | --- | --- | --- |
-| **入口** | 在 VS Code Agent Chat 输入 `/deliver <spec>`（`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`） | `copilot-deliver run <spec-or-issue>` 或 `copilot-deliver watch` |
+| **入口** | 在 VS Code Agent Chat 输入 `/deliver <spec>`。**VS Code 1.151+** 加载 Skill（`.github/skills/deliver/SKILL.md`）；**旧版 VS Code** 加载提示词（`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`）。两种入口都由 `init` 生成。 | `copilot-deliver run <spec-or-issue>` 或 `copilot-deliver watch` |
 | **环境要求** | Node `>= 22`、`git`、`.github/` 资产（**即使 `code` 和 `copilot` 都不在 `PATH` 也可用**） | Node `>= 22`、`git`、`gh`、`.github/hooks/hooks.json`，以及 `code`（`vscode-agent`）或可选的 `copilot`（`copilot-cli`） |
 | **工作区** | 当前分支/工作目录 | `.copilot-deliver/worktrees/` 下的隔离 git worktree |
 | **门禁与熔断** | 在集成终端独立运行 `audit`、`verify`、`checkpoint`（退出码 `3` + `BLOCKED.md`）、`evidence` | 自动编排 Stage 0–3，复用同一套门禁、`checkpoint` + `stop` 双通道握手与 `BLOCKED.md` 草稿 PR |
-| **独立 Verifier** | 点击原生 **Hand off to read-only deliver-verifier** 按钮切换 | 全新 `code chat -m deliver-verifier` 调用（不复用会话）+ 哈希/状态净树校验 |
+| **独立 Verifier** | Agent 优先调用 `request_agent_handoff` 工具（VS Code 1.151+）；旧版 VS Code 点击原生 **Hand off to read-only deliver-verifier** 按钮或在 Agent 选择器中选择 `deliver-verifier` | 全新 `code chat -m deliver-verifier` 调用（不复用会话）+ 哈希/状态净树校验 |
 | **诚实的交互边界** | **需手动输入一次 `/deliver`，并在收尾时点击 Handoff 按钮。** | **通过 `code chat`（或可选 `copilot` CLI）自动派发各阶段。** |
 
 > 纯 UI 模式完全不依赖外部 CLI Runner；零点击自动点火需要 `code chat` 本地自动 Runner（或未来可选的轻量 VS Code 伴生扩展）。
@@ -45,7 +45,112 @@ spec / issue
 - **IDE `preToolUse` 钩子守卫**：`.github/hooks/hooks.json` 优先使用本地 `./node_modules/.bin/copilot-deliver`（依次回退至 `pnpm exec`、`npx --no-install`、全局 `copilot-deliver`，版本探针均重定向 `</dev/null >/dev/null 2>&1` 绝不吞掉 stdin JSON）调用 `hook-pre-tool`（拒绝时退出码 `2`，畸形 JSON 输入 fail-closed），拦截所有非只读工具修改受保护路径、对 `.env*`（放行 `.env.example`）的读写与搜索、危险 `git` 命令、删除受保护祖先目录以及涉及受保护路径的脚本/解释器命令。
 - **受信任 Issue 回复鉴权**：`watch` 仅在回复者属于 `runner.allowedAnswerAuthors`（如已配置）或为 Issue 作者本人时才自动恢复等待澄清的任务，忽略第三方无关评论。
 - **单仓库边界 vs GitHub Rulesets**：本地钩子与脚本可防误改；生产级防作弊必须配合 GitHub Rulesets / 分支保护、`CODEOWNERS` 审查和 CI 固定版本校验。
-- **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、`model-policy: required`、只读工具及独立模型。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
+- **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、只读工具及独立模型。该 agent 文件**故意不写死模型 id**：写死的模型一旦下架，新版 VS Code Agent 运行时就选不到这个 agent。验证时请在 Agent 选择器里挑一个与实现方不同的可用模型；无头 Runner 使用 `.copilot-deliver.json` 里的 `runner.verifierModel`。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
+
+## 逻辑验收标准（单元测试 + 覆盖率证据）
+
+自 v0.1.2 起，每条验收标准（AC）都带有一个**证据模式**。模式属于*规格书*，而不属于实现：基线中为 `ui` 的 AC 绝不能被悄悄降级为 `logic` 来逃避截图与 axe 检查。
+
+| 模式 | 含义 | 必需证据 |
+| --- | --- | --- |
+| `ui`（默认） | 用户可见行为 | Playwright 测试通过 + 截图（SHA-256）+ axe 0 违规 |
+| `logic` | 非视觉行为（解析、计算、校验、权限规则） | 单元/组件测试通过 + 覆盖率阈值达标 |
+
+### 规格书语法
+
+在 AC 行内使用标签：
+
+```markdown
+- **AC-1**: The dashboard renders the summary table.
+- **AC-2** [logic]: Currency amounts are rounded half-up.
+- **AC-3** [evidence: logic] [sources: src/money.ts, src/ledger.ts]: Ledger entries reject negative amounts.
+```
+
+带 `Evidence` 列的表格：
+
+```markdown
+| AC | Requirement | Evidence | Source Files |
+| --- | --- | --- | --- |
+| AC-1 | The dashboard renders the summary table. | ui | |
+| AC-2 | Currency amounts are rounded half-up. | logic | src/money.ts |
+```
+
+- `Evidence` 列按表头识别（`Evidence`、`Evidence Mode`、`证据`、`证据模式`）；源文件列按 `Source Files`、`Sources`、`Source`、`源文件`、`覆盖范围`、`覆盖文件` 识别。
+- 未标注模式的 AC 默认为 `ui`；无法识别的模式值同样归一化为 `ui`，绝不会归一化为 `logic`。
+- 不存在 "both" 模式：请把需求拆成一条 `ui` AC 与一条 `logic` AC，让每条 AC 只有一份证据契约。
+
+### `evidence.unit` 配置块
+
+`copilot-deliver init` 会检测项目的单元测试运行器并写入 `.copilot-deliver.json`。单元测试框架**从不硬编码**：`evidence` 通过格式适配层读取报告（Jest/Vitest JSON、JUnit XML、TAP），因此任何能输出受支持报告格式的运行器都可以，包括使用 `reportFormat: "junit"` 的自定义运行器。
+
+Vitest 项目：
+
+```json
+{
+  "evidence": {
+    "outputDir": ".copilot-deliver/evidence",
+    "viewports": ["1440x900", "390x844"],
+    "requireAxe": true,
+    "unit": {
+      "runner": "vitest",
+      "reportFormat": "jest-json",
+      "reportCommand": "vitest run --reporter=json --outputFile=.copilot-deliver/unit-results.json --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=.copilot-deliver/coverage",
+      "reportPath": ".copilot-deliver/unit-results.json",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": ".copilot-deliver/coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+输出 JUnit XML 的 Jest 项目（自定义运行器配 `reportFormat: "junit"` 时结构相同）：
+
+```json
+{
+  "evidence": {
+    "unit": {
+      "runner": "jest",
+      "reportFormat": "junit",
+      "reportCommand": "jest --ci --reporters=jest-junit --coverage",
+      "reportPath": "junit.xml",
+      "coverageFormat": "istanbul-json-summary",
+      "coverageReportPath": "coverage/coverage-summary.json",
+      "coverageThresholds": { "lines": 80, "branches": 75 }
+    }
+  }
+}
+```
+
+`logic` AC 绑定到一条**完整测试标题包含 `AC-n` 标记**的单元/组件测试，覆盖范围即声明的 `[sources: ...]` 列表；报告由配置的 `evidence.unit.reportCommand` 生成。
+
+### 生成证据
+
+```sh
+copilot-deliver evidence --spec docs/specs/my-feature.md \
+  --test-report .copilot-deliver/unit-results.json \
+  --coverage-report .copilot-deliver/coverage/coverage-summary.json
+```
+
+优先级：**CLI 参数 > 配置 > 自动发现的默认路径**（`.copilot-deliver/unit-results.json`、`.copilot-deliver/coverage/coverage-summary.json`）。
+
+### `evidence --check`
+
+```sh
+copilot-deliver evidence --check [--manifest <path>] [--cwd <dir>] [--json]
+```
+
+`--check` 不生成清单，而是校验已有清单：确认每个被引用的产物都存在、其 SHA-256 与清单记录的哈希一致、记录的 `commitSha` 与当前 HEAD 一致。对单元证据，它会重新解析归档的测试报告与覆盖率报告，重算每条 AC 的通过/失败/跳过计数、绑定用例名与覆盖率百分比，并重新推导每条 logic AC 的状态。决定一条 AC 能否被验证的输入——证据模式、覆盖范围与覆盖率阈值——一律从**规格书**与 `.copilot-deliver.json` 重新读取，绝不信任清单本身；清单必须恰好包含规格书中声明的验收标准。因此手写或被篡改的 `evidence.json`（翻转模式、调低阈值、改状态或计数、删掉某条 AC、删掉全部单元证据）都会校验失败。
+
+请用 `--spec <path>` 固定校验所依据的规格书。单元证据**只能**对照被固定的规格书校验：清单里记录的路径由清单自己控制，因此不带 `--spec` 的 `--check` 会拒绝校验单元证据；固定的规格书读不到时直接判失败，绝不回退。清单同时记录生成时规格书的 SHA-256，哈希不一致即校验失败。
+
+### 逻辑证据的反作弊规则
+
+- `ac-evidence-mode-downgraded`（error）：基线规格书中为 `ui` 的 AC 在 head 被改成 `logic`。**新增**一条 logic AC 是允许的。
+- `evidence-coverage-threshold-lowered`（error）：`.copilot-deliver.json` 调低或删除 `evidence.unit.coverageThresholds`、把 `coverageFormat` 设为 `none`，或删除整个 `evidence.unit`。
+- `coverage-disabled`（error）：测试运行器配置中出现 `coverage.enabled = false`。
+
+此外 `doctor` 会输出 `unit-evidence` 检查项（`pass` / `warn` / `skip`，对非 Vitest 项目绝不会 `fail`）。
 
 ## 明确的非目标（v0.1）
 
@@ -90,9 +195,10 @@ copilot-deliver init --cwd /path/to/your-app --yes
 ### 模式 1：纯 VS Code Agent UI（`/deliver`）
 
 1. 用 VS Code 打开已初始化的仓库。
-2. 在 Copilot Agent Chat 中输入 `/deliver docs/specs/my-feature.md`。
-3. `deliver` Agent 会通过集成终端调用 `copilot-deliver verify`、`audit`、`checkpoint`（连续 3 次同指纹失败自动写入 `BLOCKED.md` 并退出 `3`）及 `evidence`。
-4. 所有确定性检查通过后，点击 **Hand off to read-only deliver-verifier** 按钮进入独立只读审查。
+2. 在 Copilot Agent Chat 中输入 `/deliver docs/specs/my-feature.md`（VS Code 1.151+ 走 `/deliver` Skill，旧版走 `deliver` 提示词文件）。
+3. `deliver` 会通过集成终端调用 `copilot-deliver verify`、`copilot-deliver audit`、`checkpoint`（连续 3 次同指纹失败自动写入 `BLOCKED.md` 并退出 `3`）及 `evidence`；audit 命令只有一个来源：`copilot-deliver audit`。
+4. 在允许的情况下先本地提交，再重新运行 `copilot-deliver evidence`，让清单绑定到实际交付的提交；若证据是在未提交的工作区生成的，必须说明并在提交后重新生成。
+5. 所有确定性检查通过后进入独立只读审查：优先调用 `request_agent_handoff` 工具（VS Code 1.151+），旧版 VS Code 则点击 **Hand off to read-only deliver-verifier** 按钮。
 
 ### 模式 2：本地自动 Runner（`vscode-agent` / `copilot-cli` / `mock`）
 
@@ -135,7 +241,7 @@ copilot-deliver watch --once --label ready-for-ai
   copilot-instructions.md                          # <= 100 行，带受管标记块
   agents/
     deliver.agent.md                               # 主编排 Agent，内置 handoffs -> deliver-verifier
-    deliver-verifier.agent.md                      # 只读 Verifier（tools: [read, search]，独立模型）
+    deliver-verifier.agent.md                      # 只读 Verifier（tools: [read, search]，不写死模型 id）
   hooks/
     hooks.json                                     # preToolUse 守卫 + 静默 stop 信号
   instructions/
@@ -143,6 +249,7 @@ copilot-deliver watch --once --label ready-for-ai
   prompts/
     deliver.prompt.md                              # VS Code Agent UI 的 /deliver 斜杠命令
   skills/
+    deliver/SKILL.md                              # VS Code 1.151+ Agent 运行时的 /deliver 命令
     deliver-spec-seams/SKILL.md                    # 原创 MIT Stage 0 消歧技能
     deliver-implement-guard/SKILL.md               # 原创 MIT 双循环 TDD 与熔断技能
     deliver-pr-verifier/SKILL.md                   # 原创 MIT 只读 PR 审查技能
