@@ -19,13 +19,16 @@ describe('release workflow: npm trusted publishing', () => {
     expect(workflow).not.toMatch(/NODE_AUTH_TOKEN\s*:/);
 
     // Minimal permissions: read the repository, mint an OIDC token, nothing else.
-    const permissionsBlock = /permissions:\n((?:  .*\n)+)/.exec(workflow)?.[1] ?? '';
+    const permissionsBlock = /permissions:\n((?: {2}.*\n)+)/.exec(workflow)?.[1] ?? '';
     expect(permissionsBlock).toContain('contents: read');
     expect(permissionsBlock).toContain('id-token: write');
-    expect(permissionsBlock).not.toMatch(/:\s*write/);
+    const granted = [...permissionsBlock.matchAll(/^ {2}([a-z-]+):\s*(\S+)/gm)].map(
+      (match) => `${match[1]}: ${match[2]}`,
+    );
+    expect(granted.sort()).toEqual(['contents: read', 'id-token: write']);
 
     // The publish step itself carries no token.
-    const publishStep = /- name: Publish to npm\n((?:        .*\n)+)/.exec(workflow)?.[1] ?? '';
+    const publishStep = /- name: Publish to npm\n((?: {8}.*\n)+)/.exec(workflow)?.[1] ?? '';
     expect(publishStep).toContain('npm publish');
     expect(publishStep).not.toMatch(/env:/);
     expect(publishStep).not.toMatch(/NODE_AUTH_TOKEN\s*:/);
