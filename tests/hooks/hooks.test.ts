@@ -1,6 +1,7 @@
 import { access, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runCli } from '../../src/cli/index.js';
 import { VsCodeAgentDriver } from '../../src/core/agent-driver.js';
@@ -8,6 +9,7 @@ import { type CommandResult, type CommandRunner } from '../../src/core/exec.js';
 import { loadRunState, saveRunState } from '../../src/core/run-state.js';
 import {
   CIRCUIT_BREAKER_EXIT_CODE,
+  formatPreToolDenyStderr,
   runCheckpoint,
   runHookPreTool,
   runHookStop,
@@ -108,10 +110,15 @@ describe('hooks', () => {
     });
     expect(viaStdin.decision).toBe('deny');
 
-    // CLI exits 2 on deny and 0 on allow
+    // CLI exits 2 on deny (with single-line reason on stderr) and 0 on allow (empty stderr)
     let stdout = '';
+    let stderr = '';
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
       stdout += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderr += String(chunk);
       return true;
     });
     expect(
@@ -127,9 +134,17 @@ describe('hooks', () => {
         '.copilot-deliver.json',
       ]),
     ).toBe(2);
-    expect(JSON.parse(stdout).permissionDecision).toBe('deny');
+    const denyJson = JSON.parse(stdout) as {
+      permissionDecision: string;
+      permissionDecisionReason: string;
+    };
+    expect(denyJson.permissionDecision).toBe('deny');
+    expect(stderr.endsWith('\n')).toBe(true);
+    expect(stderr.trimEnd().split('\n')).toHaveLength(1);
+    expect(stderr.trimEnd()).toContain(denyJson.permissionDecisionReason);
 
     stdout = '';
+    stderr = '';
     expect(
       await runCli([
         'node',
@@ -144,6 +159,7 @@ describe('hooks', () => {
       ]),
     ).toBe(0);
     expect(JSON.parse(stdout).permissionDecision).toBe('allow');
+    expect(stderr).toBe('');
   });
 
   it('runHookStop skips silently with exit 0 when no runner is active and writes signal when active', async () => {
@@ -547,5 +563,296 @@ describe('hooks', () => {
       expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
       expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
     }
+  });
+
+  it('runHookPreTool parses toolArgs/tool_args and fails closed on invalid or conflicting payloads', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const repo = await makeTempDir();
+    await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+    await writeFile(path.join(repo, 'README.md'), '# Demo\n', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}\n', 'utf8');
+
+    const deniedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      // toolName + toolArgs (object & JSON string)
+      { label: 'toolArgs object .env', payload: { toolName: 'read_file', toolArgs: { path: '.env' } } },
+      { label: 'toolArgs string .env', payload: { toolName: 'read_file', toolArgs: JSON.stringify({ path: '.env' }) } },
+      { label: 'toolArgs object .env.local', payload: { toolName: 'read_file', toolArgs: { file_path: '.env.local' } } },
+      { label: 'toolArgs string .env.local', payload: { toolName: 'read_file', toolArgs: JSON.stringify({ file_path: '.env.local' }) } },
+      { label: 'toolArgs object git push', payload: { toolName: 'bash', toolArgs: { command: 'git push origin main' } } },
+      { label: 'toolArgs string git push', payload: { toolName: 'bash', toolArgs: JSON.stringify({ command: 'git push origin main' }) } },
+      { label: 'toolArgs object git reset --hard', payload: { toolName: 'bash', toolArgs: { command: 'git reset --hard HEAD~1' } } },
+      { label: 'toolArgs string git reset --hard', payload: { toolName: 'bash', toolArgs: JSON.stringify({ command: 'git reset --hard HEAD~1' }) } },
+      { label: 'toolArgs object rm -rf /', payload: { toolName: 'bash', toolArgs: { command: 'rm -rf /' } } },
+      { label: 'toolArgs string rm -rf /', payload: { toolName: 'bash', toolArgs: JSON.stringify({ command: 'rm -rf /' }) } },
+      { label: 'toolArgs object .copilot-deliver.json', payload: { toolName: 'edit_file', toolArgs: { path: '.copilot-deliver.json' } } },
+      { label: 'toolArgs string .copilot-deliver.json', payload: { toolName: 'edit_file', toolArgs: JSON.stringify({ path: '.copilot-deliver.json' }) } },
+      { label: 'toolArgs object hooks.json', payload: { toolName: 'edit_file', toolArgs: { path: '.github/hooks/hooks.json' } } },
+      { label: 'toolArgs string hooks.json', payload: { toolName: 'edit_file', toolArgs: JSON.stringify({ path: '.github/hooks/hooks.json' }) } },
+      // snake_case tool_args (object & JSON string)
+      { label: 'tool_args object .env', payload: { tool_name: 'read_file', tool_args: { path: '.env' } } },
+      { label: 'tool_args string git push', payload: { tool_name: 'bash', tool_args: JSON.stringify({ command: 'git push origin main' }) } },
+      // malformed / non-object JSON strings
+      { label: 'toolArgs malformed JSON', payload: { toolName: 'read_file', toolArgs: '{"path":".env"' } },
+      { label: 'toolArgs JSON array string', payload: { toolName: 'read_file', toolArgs: '[]' } },
+      { label: 'toolArgs JSON null string', payload: { toolName: 'read_file', toolArgs: 'null' } },
+      { label: 'toolArgs JSON number string', payload: { toolName: 'read_file', toolArgs: '123' } },
+      { label: 'toolArgs JSON boolean string', payload: { toolName: 'read_file', toolArgs: 'true' } },
+      { label: 'toolArgs JSON string literal', payload: { toolName: 'read_file', toolArgs: '"hello"' } },
+      { label: 'toolArgs double-encoded JSON string', payload: { toolName: 'read_file', toolArgs: JSON.stringify(JSON.stringify({ path: '.env' })) } },
+      { label: 'tool_args malformed JSON', payload: { tool_name: 'read_file', tool_args: '{bad' } },
+      { label: 'tool_args JSON array string', payload: { tool_name: 'read_file', tool_args: '[]' } },
+      { label: 'tool_args JSON null string', payload: { tool_name: 'read_file', tool_args: 'null' } },
+      // non-object non-string values on toolArgs / tool_args
+      { label: 'toolArgs null', payload: { toolName: 'read_file', toolArgs: null } },
+      { label: 'toolArgs number', payload: { toolName: 'read_file', toolArgs: 123 } },
+      { label: 'toolArgs boolean', payload: { toolName: 'read_file', toolArgs: true } },
+      { label: 'toolArgs array', payload: { toolName: 'read_file', toolArgs: [] } },
+      { label: 'tool_args null', payload: { tool_name: 'read_file', tool_args: null } },
+      { label: 'tool_args number', payload: { tool_name: 'read_file', tool_args: 123 } },
+      { label: 'tool_args boolean', payload: { tool_name: 'read_file', tool_args: true } },
+      { label: 'tool_args array', payload: { tool_name: 'read_file', tool_args: [] } },
+      // non-object values on tool_input / input (strings disallowed here)
+      { label: 'tool_input JSON object string', payload: { toolName: 'read_file', tool_input: '{}' } },
+      { label: 'tool_input whitespace string', payload: { toolName: 'read_file', tool_input: '   ' } },
+      { label: 'tool_input null', payload: { toolName: 'read_file', tool_input: null } },
+      { label: 'tool_input array', payload: { toolName: 'read_file', tool_input: [] } },
+      { label: 'tool_input number', payload: { toolName: 'read_file', tool_input: 123 } },
+      { label: 'input JSON object string', payload: { toolName: 'read_file', input: '{}' } },
+      { label: 'input whitespace string', payload: { toolName: 'read_file', input: '   ' } },
+      { label: 'input null', payload: { toolName: 'read_file', input: null } },
+      { label: 'input array', payload: { toolName: 'read_file', input: [] } },
+      { label: 'input number', payload: { toolName: 'read_file', input: 123 } },
+      // invalid / conflicting tool names
+      { label: 'tool_name null', payload: { tool_name: null, toolArgs: { path: 'README.md' } } },
+      { label: 'toolName number', payload: { toolName: 123, toolArgs: { path: 'README.md' } } },
+      { label: 'conflicting tool_name and toolName', payload: { tool_name: 'read_file', toolName: 'edit_file', toolArgs: { path: 'README.md' } } },
+    ];
+
+    for (const tc of deniedPayloads) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify(tc.payload),
+      });
+      expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+    }
+
+    const allowedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: 'read_file README via toolArgs object', payload: { toolName: 'read_file', toolArgs: { path: 'README.md' } } },
+      { label: 'read_file README via toolArgs string', payload: { toolName: 'read_file', toolArgs: JSON.stringify({ path: 'README.md' }) } },
+      { label: 'bash pnpm test via toolArgs object', payload: { toolName: 'bash', toolArgs: { command: 'pnpm test' } } },
+      { label: 'bash pnpm test via toolArgs string', payload: { toolName: 'bash', toolArgs: JSON.stringify({ command: 'pnpm test' }) } },
+      { label: 'bash git commit via toolArgs object', payload: { toolName: 'bash', toolArgs: { command: 'git commit -m "feat: add tests"' } } },
+      { label: 'bash git commit via toolArgs string', payload: { toolName: 'bash', toolArgs: JSON.stringify({ command: 'git commit -m "feat: add tests"' }) } },
+      { label: 'empty string toolArgs benign tool', payload: { toolName: 'read_file', toolArgs: '' } },
+      { label: 'whitespace string toolArgs benign tool', payload: { toolName: 'read_file', toolArgs: '   ' } },
+    ];
+
+    for (const tc of allowedPayloads) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify(tc.payload),
+      });
+      expect(res.decision, `expected allow for: ${tc.label}`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${tc.label}`).toBe(0);
+    }
+  });
+
+  it('runHookPreTool prevents input shadowing and handles array/non-string command values fail-closed', async () => {
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, 'README.md'), '# Demo\n', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+
+    const deniedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      // mixed shadowing / anti-bypass
+      { label: 'empty tool_input shadowing toolArgs .env', payload: { toolName: 'read_file', tool_input: {}, toolArgs: '{"path":".env"}' } },
+      { label: 'benign tool_input shadowing toolArgs .env', payload: { toolName: 'read_file', tool_input: { path: 'README.md' }, toolArgs: '{"path":".env"}' } },
+      { label: 'tool_input .env shadowing benign toolArgs', payload: { toolName: 'read_file', tool_input: { path: '.env' }, toolArgs: '{"path":"README.md"}' } },
+      { label: 'benign tool_input command shadowing toolArgs git push', payload: { toolName: 'bash', tool_input: { command: 'pnpm test' }, toolArgs: '{"command":"git push origin main"}' } },
+      { label: 'command + cmd shadowing inside toolArgs', payload: { toolName: 'bash', toolArgs: { command: 'pnpm test', cmd: 'rm -rf /' } } },
+      { label: 'empty tool_input shadowing input .copilot-deliver.json', payload: { tool_name: 'edit_file', tool_input: {}, input: { path: '.copilot-deliver.json' } } },
+      { label: 'empty tool_name with toolName edit_file', payload: { tool_name: '', toolName: 'edit_file', toolArgs: '{"path":".copilot-deliver.json"}' } },
+      { label: 'whitespace toolArgs with tool_input .env', payload: { toolName: 'read_file', toolArgs: '   ', tool_input: { path: '.env' } } },
+      {
+        label: 'apply_patch Add File shadowing Update File in toolArgs',
+        payload: {
+          toolName: 'apply_patch',
+          tool_input: { patch: '*** Begin Patch\n*** Add File: tests/e2e/new.spec.ts\n*** End Patch' },
+          toolArgs: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: tests/e2e/new.spec.ts\n*** End Patch' }),
+        },
+      },
+      // array commands evaluated
+      { label: 'array command git push', payload: { toolName: 'bash', toolArgs: { command: ['git', 'push', 'origin', 'main'] } } },
+      { label: 'array script rm -rf /', payload: { toolName: 'bash', toolArgs: { script: ['rm', '-rf', '/'] } } },
+      { label: 'array command sh -c git push', payload: { toolName: 'bash', toolArgs: { command: ['sh', '-c', 'git push origin main'] } } },
+      { label: 'array command cat .env in tool_input', payload: { toolName: 'bash', tool_input: { command: ['cat', '.env'] } } },
+      // non-string / invalid command values fail closed
+      { label: 'object cmd value', payload: { toolName: 'bash', toolArgs: { cmd: { command: 'git push' } } } },
+      { label: 'null command value', payload: { toolName: 'bash', toolArgs: { command: null } } },
+      { label: 'number command value', payload: { toolName: 'bash', toolArgs: { command: 123 } } },
+      { label: 'boolean command value', payload: { toolName: 'bash', toolArgs: { command: true } } },
+      { label: 'mixed-type command array', payload: { toolName: 'bash', toolArgs: { command: ['git', 123] } } },
+      { label: 'object command on read_file', payload: { toolName: 'read_file', toolArgs: { path: 'README.md', command: { bad: 1 } } } },
+    ];
+
+    for (const tc of deniedPayloads) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify(tc.payload),
+      });
+      expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+    }
+
+    const allowedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: 'array command pnpm test', payload: { toolName: 'bash', toolArgs: { command: ['pnpm', 'test'] } } },
+      { label: 'array command git commit', payload: { toolName: 'bash', toolArgs: { command: ['git', 'commit', '-m', 'feat: add tests'] } } },
+      { label: 'empty array command', payload: { toolName: 'bash', toolArgs: { command: [] } } },
+    ];
+
+    for (const tc of allowedPayloads) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify(tc.payload),
+      });
+      expect(res.decision, `expected allow for: ${tc.label}`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${tc.label}`).toBe(0);
+    }
+  });
+
+  it('runHookPreTool enforces existing vs brand-new tests/e2e files via toolArgs', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const deniedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: 'toolArgs object existing e2e spec', payload: { toolName: 'edit_file', toolArgs: { path: 'tests/e2e/existing.spec.ts' } } },
+      { label: 'toolArgs string existing e2e spec', payload: { toolName: 'edit_file', toolArgs: JSON.stringify({ path: 'tests/e2e/existing.spec.ts' }) } },
+      { label: 'tool_args string existing e2e spec', payload: { tool_name: 'write_file', tool_args: JSON.stringify({ path: 'tests/e2e/existing.spec.ts' }) } },
+    ];
+
+    for (const tc of deniedPayloads) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify(tc.payload),
+      });
+      expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+    }
+
+    const allowedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: 'write_file new e2e spec via toolArgs object', payload: { toolName: 'write_file', toolArgs: { path: 'tests/e2e/new.spec.ts' } } },
+      { label: 'write_file new e2e spec via toolArgs string', payload: { toolName: 'write_file', toolArgs: JSON.stringify({ path: 'tests/e2e/new.spec.ts' }) } },
+      { label: 'write_file new e2e spec via tool_args string', payload: { tool_name: 'write_file', tool_args: JSON.stringify({ path: 'tests/e2e/new.spec.ts' }) } },
+    ];
+
+    for (const tc of allowedPayloads) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify(tc.payload),
+      });
+      expect(res.decision, `expected allow for: ${tc.label}`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${tc.label}`).toBe(0);
+    }
+  });
+
+  it('hook-pre-tool emits single-line deny reason on stderr and keeps stderr empty on allow', async () => {
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, 'README.md'), '# Demo\n', 'utf8');
+
+    // Unit-level stderr contract
+    const denied = await runHookPreTool({
+      cwd: repo,
+      stdinText: JSON.stringify({
+        toolName: 'bash',
+        toolArgs: JSON.stringify({ command: 'git push origin main' }),
+      }),
+    });
+    expect(denied.exitCode).toBe(2);
+    expect(denied.stderr).toBe(denied.output.permissionDecisionReason);
+    expect(denied.stderr.length).toBeGreaterThan(0);
+    expect(denied.stderr).not.toMatch(/[\r\n]/);
+
+    const allowed = await runHookPreTool({
+      cwd: repo,
+      stdinText: JSON.stringify({
+        toolName: 'read_file',
+        toolArgs: JSON.stringify({ path: 'README.md' }),
+      }),
+    });
+    expect(allowed.exitCode).toBe(0);
+    expect(allowed.stderr).toBe('');
+
+    // Embedded newlines, tabs, ANSI escapes, and control characters collapse cleanly
+    expect(formatPreToolDenyStderr('line1\r\nline2\nline3')).toBe('line1 line2 line3');
+    expect(formatPreToolDenyStderr(`${ESC}[31mline1${ESC}[0m\r\n\tline2\u0007line3`)).toBe(
+      'line1 line2 line3',
+    );
+
+    // CLI piped-stdin deny & allow
+    let stdout = '';
+    let stderr = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderr += String(chunk);
+      return true;
+    });
+
+    const originalStdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin');
+    const runWithStdin = async (payload: Record<string, unknown>): Promise<number> => {
+      const stream = Readable.from([JSON.stringify(payload)]);
+      Object.defineProperty(process, 'stdin', {
+        value: stream,
+        configurable: true,
+        enumerable: true,
+      });
+      try {
+        return await runCli(['node', 'copilot-deliver', 'hook-pre-tool', '--cwd', repo]);
+      } finally {
+        if (originalStdinDescriptor) {
+          Object.defineProperty(process, 'stdin', originalStdinDescriptor);
+        }
+      }
+    };
+
+    const denyExit = await runWithStdin({
+      toolName: 'bash',
+      toolArgs: JSON.stringify({ command: 'git push origin main' }),
+    });
+    expect(denyExit).toBe(2);
+    const denyParsed = JSON.parse(stdout) as {
+      permissionDecision: string;
+      permissionDecisionReason: string;
+    };
+    expect(denyParsed.permissionDecision).toBe('deny');
+    expect(stderr.endsWith('\n')).toBe(true);
+    expect(stderr.trimEnd().split('\n')).toHaveLength(1);
+    expect(stderr.trimEnd()).toContain(denyParsed.permissionDecisionReason);
+
+    stdout = '';
+    stderr = '';
+    const allowExit = await runWithStdin({
+      toolName: 'read_file',
+      toolArgs: JSON.stringify({ path: 'README.md' }),
+    });
+    expect(allowExit).toBe(0);
+    expect((JSON.parse(stdout) as { permissionDecision: string }).permissionDecision).toBe('allow');
+    expect(stderr).toBe('');
   });
 });

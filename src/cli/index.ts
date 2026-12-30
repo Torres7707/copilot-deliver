@@ -530,6 +530,9 @@ export function createProgram(): Command {
           command: opts.command,
         });
         writeJson(result.output);
+        if (result.decision === 'deny' && result.stderr.length > 0) {
+          process.stderr.write(`${result.stderr}\n`);
+        }
         setExitCode(result.exitCode);
       },
     );
