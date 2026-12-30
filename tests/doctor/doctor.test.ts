@@ -6,7 +6,12 @@ import { DEFAULT_CONFIG_FILENAME, createDefaultConfig, serializeConfig } from '.
 import type { CommandResult, CommandRunner } from '../../src/core/exec.js';
 import type { GitClient } from '../../src/core/git.js';
 import { MockGitHubClient } from '../../src/core/github-client.js';
-import { type DoctorCheckItem, type DoctorReport, runDoctor } from '../../src/doctor/index.js';
+import {
+  type DoctorCheckItem,
+  type DoctorReport,
+  isPlaceholderCodeowner,
+  runDoctor,
+} from '../../src/doctor/index.js';
 
 const tempDirs: string[] = [];
 
@@ -469,6 +474,39 @@ describe('runDoctor', () => {
       github: new MockGitHubClient({ authenticated: true }),
     });
     expect(findCheck(completeReport, 'codeowners').status).toBe('pass');
+
+    // Placeholder owners trigger warn with details.placeholderOwners
+    expect(isPlaceholderCodeowner('@your-org/maintainers')).toBe(true);
+    expect(isPlaceholderCodeowner('@your-handle')).toBe(true);
+    expect(isPlaceholderCodeowner('@your-username')).toBe(true);
+    expect(isPlaceholderCodeowner('@<org>/<team>')).toBe(true);
+    expect(isPlaceholderCodeowner('@placeholder-team')).toBe(true);
+    expect(isPlaceholderCodeowner('your-email@example.com')).toBe(true);
+    expect(isPlaceholderCodeowner('@org/maintainers')).toBe(false);
+    expect(isPlaceholderCodeowner('@acme/platform')).toBe(false);
+    expect(isPlaceholderCodeowner('eng@acme.io')).toBe(false);
+
+    const placeholderDir = await makeTempDir();
+    await mkdir(path.join(placeholderDir, '.github'), { recursive: true });
+    await writeFile(
+      path.join(placeholderDir, '.github', 'CODEOWNERS'),
+      '.github/ @your-org/maintainers\nscripts/verify.sh @your-handle\n.copilot-deliver.json @your-org/maintainers\n',
+      'utf8',
+    );
+    const placeholderReport = await runDoctor({
+      cwd: placeholderDir,
+      nodeVersion: 'v22.14.0',
+      commandRunner: makeFakeRunner(),
+      git: makeFakeGit(true),
+      github: new MockGitHubClient({ authenticated: true }),
+    });
+    const placeholderCheck = findCheck(placeholderReport, 'codeowners');
+    expect(placeholderCheck.status).toBe('warn');
+    expect(placeholderCheck.details?.placeholderOwners).toEqual([
+      '@your-org/maintainers',
+      '@your-handle',
+    ]);
+    expect(placeholderCheck.remediation).toMatch(/real GitHub team/i);
   });
 
   it('checks .copilot-deliver.json missing (warn), invalid JSON or schema (fail), and valid (pass)', async () => {

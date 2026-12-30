@@ -615,8 +615,17 @@ function formatScreenshotsCell(screenshots: EvidenceAcEntry['screenshots']): str
     .join('<br>');
 }
 
-function renderEvidenceMarkdownTable(entries: readonly EvidenceAcEntry[]): string {
+export function renderEvidenceMarkdownTable(entries: readonly EvidenceAcEntry[]): string {
+  const note =
+    entries.length === 0
+      ? '> **Note:** No acceptance criteria entries were found in the specification. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.'
+      : entries.every((entry) => entry.status === 'verified')
+        ? '> **Note:** Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is verified. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.'
+        : '> **Note:** Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is incomplete or failed for one or more acceptance criteria. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.';
+
   const lines: string[] = [
+    note,
+    '',
     '| AC | Requirement | Tests | Screenshots (Viewport & SHA-256) | Axe | Status | Verifier Visual Check |',
     '| --- | --- | --- | --- | --- | --- | --- |',
   ];

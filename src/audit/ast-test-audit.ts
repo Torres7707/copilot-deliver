@@ -1,7 +1,9 @@
 import ts from 'typescript';
 import type { DiffEntry } from '../core/git.js';
 import type { AuditFinding } from './index.js';
-import { normalizeRepoPath } from './protected-paths.js';
+import { isJsTsFile, isTestFile, matchesPathPattern } from './protected-paths.js';
+
+export { isJsTsFile, isTestFile };
 
 export interface TestFileMetrics {
   cases: number;
@@ -11,11 +13,9 @@ export interface TestFileMetrics {
   assertions: number;
 }
 
-const JS_TS_EXTENSION_PATTERN = /\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i;
-const TEST_FILENAME_PATTERN = /(?:\.test|\.spec)\.[cm]?[jt]sx?$/i;
-const TEST_DIR_PATTERN = /(?:^|\/)__tests__\//;
 const SUPPRESSION_COMMENT_PATTERN =
   /(?:\beslint-disable(?:-(?:next-)?line)?\b|@ts-(?:ignore|expect-error|nocheck)\b)/g;
+const SUPPRESSION_IGNORED_PATTERNS: readonly string[] = ['**/mockServiceWorker.js'];
 
 const CURRIED_MODIFIERS = new Set<string>(['each', 'for', 'skipIf', 'runIf']);
 const SKIP_MODIFIERS = new Set<string>(['skip', 'fixme', 'skipIf']);
@@ -29,18 +29,8 @@ const RUNNABLE_MODIFIERS = new Set<string>([
 ]);
 const ASSERTION_MODIFIERS = new Set<string>(['soft', 'poll']);
 
-export function isJsTsFile(filePath: string): boolean {
-  return JS_TS_EXTENSION_PATTERN.test(normalizeRepoPath(filePath));
-}
-
-export function isTestFile(filePath: string): boolean {
-  const normalized = normalizeRepoPath(filePath);
-  if (!isJsTsFile(normalized)) {
-    return false;
-  }
-  const slashIndex = normalized.lastIndexOf('/');
-  const baseName = slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
-  return TEST_FILENAME_PATTERN.test(baseName) || TEST_DIR_PATTERN.test(normalized);
+export function isSuppressionIgnoredFile(filePath: string): boolean {
+  return SUPPRESSION_IGNORED_PATTERNS.some((pattern) => matchesPathPattern(filePath, pattern));
 }
 
 function getScriptKind(filePath: string): ts.ScriptKind {
@@ -444,7 +434,7 @@ export function auditTestAndSuppressionEntry(input: TestAndSuppressionInput): Au
     );
   }
 
-  if (isJsTsFile(entry.path) && afterContent !== null) {
+  if (isJsTsFile(entry.path) && afterContent !== null && !isSuppressionIgnoredFile(entry.path)) {
     const beforeSuppressions =
       entry.status === 'A' || entry.status === 'C' || beforeContent === null || !isJsTsFile(sourcePath)
         ? 0

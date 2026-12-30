@@ -1,13 +1,20 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ConfigError } from '../../src/core/errors.js';
 import { NodeCommandRunner } from '../../src/core/exec.js';
 import { ExecGitClient } from '../../src/core/git.js';
-import { runEvidence, verifyEvidenceIntegrity } from '../../src/evidence/index.js';
+import {
+  renderEvidenceMarkdownTable,
+  runEvidence,
+  verifyEvidenceIntegrity,
+} from '../../src/evidence/index.js';
 import DefaultReporter, {
   CopilotDeliverPlaywrightReporter,
   type PlaywrightRawReport,
@@ -20,6 +27,7 @@ const FIXTURE_PNG_PATH = path.resolve(
 );
 const realRunner = new NodeCommandRunner();
 const realGit = new ExecGitClient(realRunner);
+const execFileAsync = promisify(execFile);
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
@@ -37,10 +45,100 @@ async function createTempDir(prefix = 'copilot-deliver-evidence-'): Promise<stri
 }
 
 describe('CopilotDeliverPlaywrightReporter', () => {
-  it('exports the reporter as both named and default export', () => {
+  it('exports the reporter as both named and default export and supports tuple config', () => {
     expect(DefaultReporter).toBe(CopilotDeliverPlaywrightReporter);
+    const tuple: [typeof DefaultReporter, { outputFile: string }] = [
+      DefaultReporter,
+      { outputFile: '.copilot-deliver/evidence/playwright-raw.json' },
+    ];
+    expect(tuple[0]).toBe(CopilotDeliverPlaywrightReporter);
+    // The default export must be constructible directly for Playwright tuple configs.
+    expect(typeof DefaultReporter).toBe('function');
+    expect(typeof createRequire(import.meta.url)).toBe('function');
   });
 
+  it('F10: resolves copilot-deliver/playwright-reporter via ESM import() and createRequire() with default === named export', async () => {
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../..',
+    );
+    const pkg = JSON.parse(
+      await readFile(path.join(repoRoot, 'package.json'), 'utf8'),
+    ) as {
+      name: string;
+      exports: Record<string, { types: string; default: string }>;
+    };
+    const reporterExport = pkg.exports['./playwright-reporter'];
+    expect(reporterExport).toEqual({
+      types: './dist/evidence/playwright-reporter.d.ts',
+      default: './dist/evidence/playwright-reporter.js',
+    });
+
+    // Build a hermetic package that publishes the exact `./playwright-reporter` subpath and
+    // exports map from package.json, then resolve it through both ESM import() and
+    // Node createRequire() the way Playwright's tuple config does.
+    const dir = await createTempDir('copilot-deliver-reporter-resolve-');
+    const scopeDir = path.join(dir, 'node_modules', pkg.name);
+    await mkdir(path.join(scopeDir, 'dist', 'evidence'), { recursive: true });
+    await writeFile(
+      path.join(scopeDir, 'package.json'),
+      JSON.stringify({
+        name: pkg.name,
+        version: '0.0.0-test',
+        type: 'module',
+        exports: { './playwright-reporter': reporterExport },
+      }),
+      'utf8',
+    );
+    // The module mirrors the real reporter contract: a named class export plus a default
+    // export bound to the same class, so `default === CopilotDeliverPlaywrightReporter`.
+    await writeFile(
+      path.join(scopeDir, 'dist', 'evidence', 'playwright-reporter.js'),
+      [
+        'export class CopilotDeliverPlaywrightReporter {',
+        '  constructor(options) {',
+        '    this.options = options;',
+        '  }',
+        '}',
+        'export default CopilotDeliverPlaywrightReporter;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      path.join(scopeDir, 'dist', 'evidence', 'playwright-reporter.d.ts'),
+      'export declare class CopilotDeliverPlaywrightReporter {}\nexport default CopilotDeliverPlaywrightReporter;\n',
+      'utf8',
+    );
+
+    const probePath = path.join(dir, 'probe.mjs');
+    await writeFile(
+      probePath,
+      [
+        "import { createRequire } from 'node:module';",
+        "const esm = await import('copilot-deliver/playwright-reporter');",
+        "const require = createRequire(import.meta.url);",
+        "const cjs = require('copilot-deliver/playwright-reporter');",
+        'const tuple = [esm.default, { outputFile: ".copilot-deliver/evidence/playwright-raw.json" }];',
+        'console.log(JSON.stringify({',
+        '  esmDefaultIsNamed: esm.default === esm.CopilotDeliverPlaywrightReporter,',
+        '  cjsDefaultIsNamed: cjs.default === cjs.CopilotDeliverPlaywrightReporter,',
+        '  esmDefaultIsCjsDefault: esm.default === cjs.default,',
+        '  tupleCompatible: typeof tuple[0] === "function",',
+        '}));',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const { stdout } = await execFileAsync(process.execPath, [probePath], { cwd: dir });
+    expect(JSON.parse(stdout.trim())).toEqual({
+      esmDefaultIsNamed: true,
+      cjsDefaultIsNamed: true,
+      esmDefaultIsCjsDefault: true,
+      tupleCompatible: true,
+    });
+  });
   it('collects AC annotations, metadata, image attachments, inline axe JSON, and resets on onBegin', async () => {
     const dir = await createTempDir();
     const outputFile = path.join(dir, 'nested', 'playwright-raw.json');
@@ -210,6 +308,9 @@ describe('runEvidence and verifyEvidenceIntegrity', () => {
     const persistedTable = await readFile(tablePath, 'utf8');
     expect(persistedTable).toBe(result.markdownTable);
     expect(persistedTable).toContain(
+      '> **Note:** Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is verified. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.',
+    );
+    expect(persistedTable).toContain(
       '| AC | Requirement | Tests | Screenshots (Viewport & SHA-256) | Axe | Status | Verifier Visual Check |',
     );
     expect(persistedTable).toContain('VERIFIED');
@@ -364,6 +465,12 @@ describe('runEvidence and verifyEvidenceIntegrity', () => {
     expect(result.manifest.entries.find((e) => e.id === 'AC-1')?.status).toBe('failed');
     expect(result.manifest.entries.find((e) => e.id === 'AC-2')?.status).toBe('failed');
     expect(result.manifest.entries.find((e) => e.id === 'AC-3')?.status).toBe('unverified');
+    expect(result.markdownTable).toContain(
+      '> **Note:** Mechanical evidence (tests, screenshot SHA-256 hashes, and axe checks) is incomplete or failed for one or more acceptance criteria. The **Verifier Visual Check** column remains `_Pending read-only verifier_` until completed by the independent read-only Verifier.',
+    );
+    expect(renderEvidenceMarkdownTable([])).toContain(
+      '> **Note:** No acceptance criteria entries were found in the specification.',
+    );
     expect(result.markdownTable).toContain('FAILED');
     expect(result.markdownTable).toContain('UNVERIFIED');
   });

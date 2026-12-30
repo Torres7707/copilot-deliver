@@ -27,6 +27,21 @@ import { checkProtectedPaths, matchesPathPattern, normalizeRepoPath } from './pr
 import { applyWaivers, computeAuditOk } from './waivers.js';
 
 export type AuditSeverity = 'error' | 'warn' | 'info';
+export type AuditFindingClass = 'anti-cheat' | 'governance';
+
+const GOVERNANCE_ONLY_RULES: ReadonlySet<string> = new Set([
+  'config-not-at-base-ref',
+  'protected-path-modified',
+]);
+
+export interface AuditFindingsByClass {
+  antiCheat: AuditFinding[];
+  governance: AuditFinding[];
+}
+
+export interface AuditGateOptions {
+  allowGovernanceOnly?: boolean;
+}
 
 export interface AuditOptions {
   cwd?: string;
@@ -34,6 +49,7 @@ export interface AuditOptions {
   head?: string;
   includeWorkingTree?: boolean;
   mode?: DeliverMode;
+  bootstrap?: boolean;
   configPath?: string;
   git?: GitClient;
   now?: Date;
@@ -42,6 +58,7 @@ export interface AuditOptions {
 export interface AuditFinding {
   rule: string;
   severity: AuditSeverity;
+  findingClass?: AuditFindingClass;
   message: string;
   path?: string;
   oldPath?: string;
@@ -52,6 +69,9 @@ export interface AuditFinding {
 
 export interface AuditReport {
   ok: boolean;
+  antiCheatOk: boolean;
+  governanceOk: boolean;
+  bootstrap: boolean;
   mode: DeliverMode;
   baseRef: string;
   headRef: string;
@@ -60,7 +80,47 @@ export interface AuditReport {
   activeWaivers: Waiver[];
   expiredWaivers: Waiver[];
   findings: AuditFinding[];
+  findingsByClass: AuditFindingsByClass;
   touchedPackages?: string[];
+}
+
+export function classifyAuditFinding(finding: Pick<AuditFinding, 'rule'>): AuditFindingClass {
+  return GOVERNANCE_ONLY_RULES.has(finding.rule) ? 'governance' : 'anti-cheat';
+}
+
+export function classifyAuditFindings(findings: readonly AuditFinding[]): AuditFindingsByClass {
+  const antiCheat: AuditFinding[] = [];
+  const governance: AuditFinding[] = [];
+  for (const finding of findings) {
+    if (classifyAuditFinding(finding) === 'governance') {
+      governance.push(finding);
+    } else {
+      antiCheat.push(finding);
+    }
+  }
+  return { antiCheat, governance };
+}
+
+export function evaluateAuditGate(
+  report: Pick<AuditReport, 'ok' | 'findings' | 'antiCheatOk'>,
+  options?: AuditGateOptions,
+): boolean {
+  if (report.ok === true) {
+    return true;
+  }
+  if (!options?.allowGovernanceOnly) {
+    return false;
+  }
+  if (report.antiCheatOk !== true) {
+    return false;
+  }
+  const unwaivedErrors = report.findings.filter(
+    (finding) => finding.severity === 'error' && !finding.waived,
+  );
+  if (unwaivedErrors.length === 0) {
+    return false;
+  }
+  return unwaivedErrors.every((finding) => classifyAuditFinding(finding) === 'governance');
 }
 
 async function resolveBaseRef(
@@ -299,18 +359,28 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
     diffEntries,
   });
 
+  const bootstrapActive = options?.bootstrap === true && configSource !== 'base-ref';
+
   const rawFindings: AuditFinding[] = loaded.findings.map((finding) => {
     if (finding.rule === 'config-not-at-base-ref') {
+      const downgraded = mode === 'observe' || bootstrapActive;
       return {
         ...finding,
-        severity: mode === 'observe' ? 'warn' : 'error',
+        severity: downgraded ? 'warn' : 'error',
+        ...(bootstrapActive
+          ? { details: { ...finding.details, bootstrapDowngraded: true } }
+          : {}),
       };
     }
     return finding;
   });
 
   // Check 1: Protected paths (always checked across root and all diff entries).
-  rawFindings.push(...checkProtectedPaths(diffEntries, effectiveProtectedPaths));
+  rawFindings.push(
+    ...checkProtectedPaths(diffEntries, effectiveProtectedPaths, {
+      bootstrapNewGovernance: bootstrapActive,
+    }),
+  );
 
   // Checks 2 & 3: AST test delta, suppression comments, and direction-aware config diffs.
   for (const entry of diffEntries) {
@@ -374,10 +444,34 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
 
   // Check 6: Protected waivers and enforce/observe mode resolution.
   const waivedResult = applyWaivers(rawFindings, effectiveWaivers, now);
-  const ok = computeAuditOk(waivedResult.findings, mode);
+  const annotatedFindings: AuditFinding[] = waivedResult.findings.map((finding) => ({
+    ...finding,
+    findingClass: classifyAuditFinding(finding),
+  }));
+  const findingsByClass = classifyAuditFindings(annotatedFindings);
+  const ok = computeAuditOk(annotatedFindings, mode);
+
+  const hasUnwaivedAntiCheatError = annotatedFindings.some(
+    (finding) =>
+      finding.severity === 'error' &&
+      !finding.waived &&
+      classifyAuditFinding(finding) === 'anti-cheat',
+  );
+  const hasUnwaivedGovernanceError = annotatedFindings.some(
+    (finding) =>
+      finding.severity === 'error' &&
+      !finding.waived &&
+      classifyAuditFinding(finding) === 'governance',
+  );
+  const hasAnyUnwaivedError = hasUnwaivedAntiCheatError || hasUnwaivedGovernanceError;
+  const antiCheatOk = !hasUnwaivedAntiCheatError && (ok || hasAnyUnwaivedError);
+  const governanceOk = !hasUnwaivedGovernanceError && (ok || hasAnyUnwaivedError);
 
   const report: AuditReport = {
     ok,
+    antiCheatOk,
+    governanceOk,
+    bootstrap: bootstrapActive,
     mode,
     baseRef,
     headRef,
@@ -385,7 +479,8 @@ export async function runAudit(options?: AuditOptions): Promise<AuditReport> {
     configSource,
     activeWaivers: waivedResult.activeWaivers,
     expiredWaivers: waivedResult.expiredWaivers,
-    findings: waivedResult.findings,
+    findings: annotatedFindings,
+    findingsByClass,
   };
 
   if (monorepoScope.isMonorepo) {

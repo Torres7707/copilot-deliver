@@ -34,12 +34,15 @@ spec / issue
 | --- | --- | --- | --- |
 | `vscode-agent` | **Yes** (`runner.driver`) | Opens worktree via `code -r/-n`, sends prompt via `code chat -m <mode> -a <file> -` stdin, awaits `.copilot-deliver/stages/` checkpoint or `.copilot-deliver/signals/` stop hook | VS Code CLI (`code chat --mode`) + `.github/hooks/hooks.json` |
 | `copilot-cli` | Optional (`--driver copilot-cli`, alias `cli`) | Headless `copilot -p <prompt> -s --agent --model --allow-tool --deny-tool --resume=<id>` | Optional `copilot` binary (`doctor` reports `skip` if absent, never fails) |
-| `mock` | Offline tests (`--driver mock`) | `MockCopilotDriver` / `MockAgentDriver` | None |
+| `mock` | Offline tests (`--driver mock`) | Built-in Stage 0–3 responses in `MockCopilotDriver` / `MockAgentDriver`, simulated verify/evidence, real `audit`, no GitHub/push calls | None |
+
+> Offline simulation (`MockGitHubClient`, simulated `verify`/`evidence`) activates only for the CLI-equivalent path where no programmatic `copilotDriver` is supplied. Programmatic callers that pass their own `copilotDriver` together with `driver: 'mock'` still run the real `verify`, `evidence`, and `GhCliGitHubClient` unless they also inject `runVerifyFn` / `runEvidenceFn` / `github`.
 
 ## Trust Boundaries
 
-- **Base-ref governance**: `audit` and `verify` (both locally and in CI) load `.copilot-deliver.json` and time-bounded `waivers` from the trusted base ref (`origin/main` or merge-base). Under `enforce`, `audit` audits uncommitted working-tree edits by default and refuses working-tree-only self-waivers or `mode: observe` overrides.
-- **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` (exit `2` on deny, failing closed on malformed stdin) to enforce a strict read-only allow-list: non-read tools touching protected paths (including `apply_patch`, `uri`, `..` traversals, and `file://` URIs), `.env*` reads/searches (allowing `.env.example`), dangerous `git` commands (`push`, `reset --hard`, `branch -f/-D`, `apply`, `stash pop/drop/clear`), protected ancestor `rm`, and shell commands/interpreters touching protected paths are blocked.
+- **Base-ref governance & bootstrap**: `audit` and `verify` (both locally and in CI) load `.copilot-deliver.json` and time-bounded `waivers` from the trusted base ref (`origin/main` or merge-base). Under `enforce`, `audit` audits uncommitted working-tree edits by default and refuses working-tree-only self-waivers or `mode: observe` overrides. For a repository's first delivery PR before `.copilot-deliver.json` exists on the base ref, pass `audit --bootstrap` (alias `--allow-missing-base-config`) to downgrade `config-not-at-base-ref` and newly added (`A`) governance files to warnings while keeping every anti-cheat rule fatal; once `.copilot-deliver.json` exists at the base ref, `--bootstrap` is a no-op. Consumers can inspect `antiCheatOk`, `governanceOk`, `findingsByClass` (`antiCheat` / `governance`), or call `evaluateAuditGate(report, { allowGovernanceOnly })` (fail-closed on non-finding failures).
+- **New `tests/e2e/**` test exemption & MSW ignore**: Newly added test files under `tests/e2e/**` are exempt from `protected-path-modified` in `audit` and `hook-pre-tool` (while existing-file edits/deletes/renames, non-test files, and redline governance paths remain blocked, and AST 5-metric checks still catch `.skip`, `.only`, `.todo`, and suppressions inside new E2E tests). Generated `**/mockServiceWorker.js` files are excluded from `suppression-comments-increased`. The exemption is deliberately fail-closed: it only applies when **every** configured `protectedPaths` pattern matching the new file is an e2e directory pattern (`tests/e2e` / `tests/e2e/**`); if you additionally protect a broader directory such as `tests/`, newly added e2e test files remain blocked by design.
+- **IDE `preToolUse` hook**: `.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` via local-first binary resolution (`./node_modules/.bin/copilot-deliver`, `pnpm exec`, `npx --no-install`, then global `copilot-deliver`; stdin-safe probes redirect `</dev/null >/dev/null 2>&1`) returning exit `2` on deny and failing closed on malformed stdin. It enforces a strict read-only allow-list: non-read tools touching protected paths (including `apply_patch`, `uri`, `..` traversals, and `file://` URIs), `.env*` reads/searches (allowing `.env.example`), dangerous `git` commands (`push`, `reset --hard`, `branch -f/-D`, `apply`, `stash pop/drop/clear`), protected ancestor `rm`, and shell commands/interpreters touching protected paths are blocked.
 - **Authorized issue replies**: `watch` auto-resumes clarified issue runs only from `runner.allowedAnswerAuthors` (when configured) or the issue author, ignoring untrusted third-party comments.
 - **Single-repo limits vs GitHub Rulesets**: Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
 - **Pre-flight Verifier profile, explicit verdict & clean-tree check**: `verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, `model-policy: required`, read-only `tools`, and distinct `model`. Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
@@ -61,15 +64,19 @@ All bundled instructions, agents, prompts, hooks, and skills (`deliver-spec-seam
 
 ## Quickstart
 
-### Prerequisites & Build (from source)
+### Install & Build
+
+`copilot-deliver` defines a package-manager-neutral `prepare` script (`tsc -p tsconfig.build.json`) and conditional exports (including `copilot-deliver/playwright-reporter` with named and default exports for Playwright tuple configs like `['copilot-deliver/playwright-reporter', { outputFile: '.copilot-deliver/evidence/playwright-raw.json' }]`), so it can be installed directly as a `devDependency` from GitHub or npm:
 
 ```sh
+pnpm add -D github:Torres7707/copilot-deliver
+# or build from source:
 pnpm install --frozen-lockfile
 pnpm build
 node dist/bin/copilot-deliver.js doctor
 ```
 
-`doctor` reports tiered readiness for all three modes: `vscode-ui`, `vscode-agent`, and `copilot-cli`. Missing `code` emits a warning (keeping `vscode-ui` ready and `ok: true`); missing `copilot` is reported as `skip` and never fails `doctor`.
+`doctor` reports tiered readiness for all three modes: `vscode-ui`, `vscode-agent`, and `copilot-cli`. Missing `code` emits a warning (keeping `vscode-ui` ready and `ok: true`); missing `copilot` is reported as `skip` and never fails `doctor`. `doctor` also warns when `.github/CODEOWNERS` still contains placeholder owners such as `@your-org/maintainers`.
 
 ### Initialize a Target Repository
 
@@ -109,7 +116,7 @@ copilot-deliver watch --once --label ready-for-ai
 | --- | --- | --- |
 | `doctor` | Tiered readiness report for `vscode-ui`, `vscode-agent`, and `copilot-cli` | `--cwd`, `--json` (`0` ok / `1` required check failed) |
 | `init` | Plan and scaffold config, `.github/` assets, hooks, and safe `.vscode/settings*.json` | `--cwd`, `--yes`, `--dry-run`, `--force`, `--contract`, `--json` |
-| `audit` | Zero-config L0 anti-cheat diff audit against base ref | `--cwd`, `--base`, `--head`, `--mode`, `--config`, `--json` |
+| `audit` | Zero-config L0 anti-cheat diff audit against base ref | `--cwd`, `--base`, `--head`, `--mode`, `--bootstrap`, `--allow-missing-base-config`, `--config`, `--json` |
 | `verify` | Run frozen checks with anti-skip guards and optional negative canary | `--cwd`, `--canary`, `--canary-file`, `--config`, `--json` |
 | `evidence` | Build `evidence.json` and PR traceability table binding `AC-*` to tests/screenshots/axe | `--cwd`, `--spec`, `--playwright-report`, `--axe-report`, `--output`, `--commit-sha`, `--json` |
 | `run <spec-or-issue>` | Execute the 4-stage pipeline in an isolated git worktree | `--cwd`, `--resume`, `--answer`, `--driver`, `--config`, `--dry-run`, `--json` |
@@ -140,7 +147,7 @@ copilot-deliver watch --once --label ready-for-ai
     deliver-implement-guard/SKILL.md               # Original MIT outer/inner TDD + breaker skill
     deliver-pr-verifier/SKILL.md                   # Original MIT read-only PR verifier skill
   workflows/
-    copilot-deliver-ci.yml                         # Pinned CI workflow template with Rulesets notice
+    copilot-deliver-ci.yml                         # Local-first CI workflow template with Rulesets notice
 .vscode/
   settings.json                                    # Safe autoApprove defaults (or .recommended.json if existing)
 docs/

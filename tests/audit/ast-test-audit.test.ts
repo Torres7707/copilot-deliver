@@ -4,6 +4,7 @@ import {
   auditTestAndSuppressionEntry,
   countSuppressionComments,
   diffTestFileMetrics,
+  isSuppressionIgnoredFile,
   isTestFile,
 } from '../../src/audit/ast-test-audit.js';
 
@@ -168,12 +169,25 @@ describe('ast-test-audit', () => {
     expect(renamedOut.map((f) => f.rule)).toEqual(['test-file-deleted']);
   });
 
-  it('flags increased suppression comments on source files', () => {
+  it('flags increased suppression comments on source files and ignores **/mockServiceWorker.js', () => {
     const findings = auditTestAndSuppressionEntry({
       entry: { status: 'M', path: 'src/feature.ts' },
       beforeContent: 'export const x = 1;\n',
       afterContent: '// @ts-ignore\nexport const x = 1;\n',
     });
     expect(findings.map((f) => f.rule)).toEqual(['suppression-comments-increased']);
+
+    expect(isSuppressionIgnoredFile('mockServiceWorker.js')).toBe(true);
+    expect(isSuppressionIgnoredFile('public/mockServiceWorker.js')).toBe(true);
+    expect(isSuppressionIgnoredFile('apps/web/public/mockServiceWorker.js')).toBe(true);
+    expect(isSuppressionIgnoredFile('src/worker.js')).toBe(false);
+
+    expect(
+      auditTestAndSuppressionEntry({
+        entry: { status: 'A', path: 'public/mockServiceWorker.js' },
+        beforeContent: null,
+        afterContent: '/* eslint-disable */\n// @ts-nocheck\nexport {};\n',
+      }),
+    ).toEqual([]);
   });
 });

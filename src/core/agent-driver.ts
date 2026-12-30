@@ -540,6 +540,135 @@ export interface MockCopilotDriverOptions {
   available?: boolean;
   handler?: MockCopilotHandler;
   responses?: MockCopilotResponse[];
+  defaultResponses?: boolean;
+}
+
+const VERIFIER_AGENT_NAME = 'deliver-verifier';
+const VERIFIER_PROMPT_MARKER = 'independent `deliver-verifier` agent';
+const STAGE0_SKILL_NAME = 'deliver-spec-seams';
+
+/**
+ * Infer the stage for built-in mock responses when programmatic callers omit `options.stage`.
+ * The CLI runner always passes an explicit `stage`, so this only affects direct API usage.
+ * Order matters: explicit stage wins, then verifier identity (agent/mode/prompt marker), then Stage 0.
+ * The verifier prompt marker is intentionally narrow so spec bodies mentioning `deliver-verifier`
+ * in Stage 0/1/2 prompts cannot mis-route a mock response to Stage 3.
+ */
+export function inferMockStage(options: AgentInvocationOptions): StageNumber | undefined {
+  if (options.stage !== undefined) {
+    return options.stage;
+  }
+  const prompt = options.prompt ?? '';
+  if (
+    options.agent === VERIFIER_AGENT_NAME ||
+    options.mode === VERIFIER_AGENT_NAME ||
+    prompt.includes(VERIFIER_PROMPT_MARKER)
+  ) {
+    return 3;
+  }
+  if (prompt.includes(STAGE0_SKILL_NAME)) {
+    return 0;
+  }
+  return undefined;
+}
+
+function buildDefaultMockResponse(options: AgentInvocationOptions): MockCopilotResponse {
+  const runId = options.runId ?? 'mock-run';
+  const sessionId = options.resumeSessionId ?? `mock-session-${runId}`;
+  const createdAt = new Date().toISOString();
+  const stage = inferMockStage(options);
+
+  if (stage === 0) {
+    const verdict = {
+      status: 'clear' as const,
+      summary: 'Mock driver Stage 0 check clear.',
+      blindspots: [],
+      risks: [],
+    };
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify(verdict),
+      stderr: '',
+      sessionId,
+      signalSource: 'checkpoint',
+      checkpoint: {
+        version: 1,
+        runId,
+        stage: 0,
+        status: 'clear',
+        summary: verdict.summary,
+        blindspots: [],
+        risks: [],
+        createdAt,
+      },
+    };
+  }
+
+  if (stage === 1) {
+    const summary = 'Mock driver Stage 1 acceptance tests simulated.';
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ status: 'done', stage: 1, summary }),
+      stderr: '',
+      sessionId,
+      signalSource: 'checkpoint',
+      checkpoint: {
+        version: 1,
+        runId,
+        stage: 1,
+        status: 'done',
+        summary,
+        createdAt,
+      },
+    };
+  }
+
+  if (stage === 2) {
+    const summary = 'Mock driver Stage 2 implementation simulated.';
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ status: 'done', stage: 2, summary }),
+      stderr: '',
+      sessionId,
+      signalSource: 'checkpoint',
+      checkpoint: {
+        version: 1,
+        runId,
+        stage: 2,
+        status: 'done',
+        summary,
+        createdAt,
+      },
+    };
+  }
+
+  if (stage === 3) {
+    const verifierSummary =
+      'Mock driver Stage 3 read-only review completed (simulated offline run).\nVerdict: APPROVE';
+    return {
+      exitCode: 0,
+      stdout: verifierSummary,
+      stderr: '',
+      sessionId,
+      signalSource: 'checkpoint',
+      checkpoint: {
+        version: 1,
+        runId,
+        stage: 3,
+        status: 'done',
+        summary: 'Mock driver Stage 3 review approved.',
+        verifierSummary,
+        createdAt,
+      },
+    };
+  }
+
+  return {
+    exitCode: 0,
+    stdout: JSON.stringify({ status: 'ok', summary: 'Mock driver completed.' }),
+    stderr: '',
+    sessionId,
+  };
 }
 
 export class MockCopilotDriver implements AgentDriver {
@@ -548,11 +677,14 @@ export class MockCopilotDriver implements AgentDriver {
   available: boolean;
   private readonly handler?: MockCopilotHandler;
   private readonly queue: MockCopilotResponse[];
+  private readonly useDefaultResponses: boolean;
 
   constructor(options: MockCopilotDriverOptions = {}) {
     this.available = options.available ?? true;
     this.handler = options.handler;
     this.queue = options.responses ? [...options.responses] : [];
+    this.useDefaultResponses =
+      options.defaultResponses ?? (options.handler === undefined && options.responses === undefined);
   }
 
   enqueue(...responses: MockCopilotResponse[]): void {
@@ -569,6 +701,8 @@ export class MockCopilotDriver implements AgentDriver {
       response = await this.handler(options, callIndex);
     } else if (this.queue.length > 0) {
       response = this.queue.shift();
+    } else if (this.useDefaultResponses) {
+      response = buildDefaultMockResponse(options);
     }
 
     return {

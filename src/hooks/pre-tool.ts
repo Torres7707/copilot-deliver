@@ -1,7 +1,12 @@
-import { access, realpath } from 'node:fs/promises';
+import { access, lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { matchesPathPattern, normalizeRepoPath } from '../audit/protected-paths.js';
+import {
+  isE2eDirectoryPattern,
+  isTestFile,
+  matchesPathPattern,
+  normalizeRepoPath,
+} from '../audit/protected-paths.js';
 import {
   DEFAULT_CONFIG_FILENAME,
   DEFAULT_PROTECTED_PATHS,
@@ -221,6 +226,15 @@ async function resolveWithExistingParent(targetPath: string): Promise<string> {
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function entryExistsOnDisk(targetPath: string): Promise<boolean> {
+  try {
+    await lstat(targetPath);
     return true;
   } catch {
     return false;
@@ -889,6 +903,142 @@ function extractPatchPaths(text: string): string[] {
   return paths;
 }
 
+function extractNonAddPatchPaths(
+  input: Record<string, unknown>,
+  normalizedTool: string,
+): string[] {
+  const texts: string[] = [];
+  for (const patchKey of ['patch', 'diff']) {
+    const raw = input[patchKey];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      texts.push(raw);
+    }
+  }
+  if (/patch|diff/.test(normalizedTool)) {
+    for (const key of ['input', 'text', 'rawPatch', 'content']) {
+      const raw = input[key];
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        texts.push(raw);
+      }
+    }
+  }
+
+  const paths: string[] = [];
+  for (const text of texts) {
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const codexMatch = /^\*\*\*\s+(?:Update|Delete)\s+File:\s*(.+)$/i.exec(line);
+      if (codexMatch && codexMatch[1]) {
+        paths.push(codexMatch[1].trim());
+        continue;
+      }
+      const moveMatch = /^\*\*\*\s+Move to:\s*(.+)$/i.exec(line);
+      if (moveMatch && moveMatch[1]) {
+        paths.push(moveMatch[1].trim());
+        continue;
+      }
+      const minusMatch = /^---\s+a\/(.+)$/.exec(line);
+      if (minusMatch && minusMatch[1]) {
+        const target = minusMatch[1].trim().split('\t')[0]?.trim() ?? '';
+        if (target.length > 0 && target !== '/dev/null') {
+          paths.push(target);
+        }
+      }
+    }
+  }
+  return paths;
+}
+
+async function isAllowedNewE2eTestCreation(params: {
+  realCwd: string;
+  realRepoRoot: string;
+  target: string;
+  normalizedTool: string;
+  toolInput: Record<string, unknown>;
+  protectedPaths: readonly string[];
+  nonAddPatchRelPaths: Set<string>;
+}): Promise<boolean> {
+  const {
+    realCwd,
+    realRepoRoot,
+    target,
+    normalizedTool,
+    protectedPaths,
+    nonAddPatchRelPaths,
+  } = params;
+
+  // 1. Disallow delete/remove/unlink tools.
+  if (/delete|remove|unlink/i.test(normalizedTool)) {
+    return false;
+  }
+
+  // 2. Resolve strictly inside realRepoRoot.
+  const decoded = decodeCandidatePath(target);
+  if (decoded.length === 0) {
+    return false;
+  }
+  const abs = path.isAbsolute(decoded)
+    ? path.resolve(decoded)
+    : path.resolve(realCwd, decoded);
+  const resolvedAbsPath = await resolveWithExistingParent(abs);
+  const relRaw = path.relative(realRepoRoot, resolvedAbsPath).replaceAll('\\', '/');
+  if (
+    relRaw.length === 0 ||
+    relRaw === '..' ||
+    relRaw.startsWith('../') ||
+    path.isAbsolute(relRaw)
+  ) {
+    return false;
+  }
+  const relPath = normalizeRepoPath(relRaw);
+  if (relPath.length === 0) {
+    return false;
+  }
+
+  // Also block if patch/diff input updates, deletes, or moves this path.
+  if (nonAddPatchRelPaths.has(relPath)) {
+    return false;
+  }
+
+  // 3. Path must be a test file under tests/e2e/.
+  if (!matchesPathPattern(relPath, 'tests/e2e/') || !isTestFile(relPath)) {
+    return false;
+  }
+
+  // 4. Every matching pattern in protectedPaths (and raw candidate paths) must be an e2e dir pattern.
+  const matchedPatterns = protectedPaths.filter((pattern) =>
+    matchesPathPattern(relPath, pattern),
+  );
+  if (matchedPatterns.length === 0 || !matchedPatterns.every((p) => isE2eDirectoryPattern(p))) {
+    return false;
+  }
+  const rawCandidates = await toRepoRelativeCandidates(realCwd, realRepoRoot, target);
+  for (const candidate of rawCandidates) {
+    for (const pattern of protectedPaths) {
+      if (matchesPathPattern(candidate, pattern) && !isE2eDirectoryPattern(pattern)) {
+        return false;
+      }
+    }
+  }
+
+  // 5. Must not exist on disk (including dangling symlinks) or at HEAD in git.
+  if (await entryExistsOnDisk(resolvedAbsPath)) {
+    return false;
+  }
+  const git = new ExecGitClient();
+  if (await git.isGitRepo(realRepoRoot)) {
+    const headSha = await git.resolveRef(realRepoRoot, 'HEAD');
+    if (headSha !== null) {
+      const existingAtHead = await git.getFileAtRef(realRepoRoot, 'HEAD', relPath);
+      if (existingAtHead !== null) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 function collectNestedPaths(value: unknown, out: string[]): void {
   if (typeof value === 'string') {
     if (value.trim().length > 0) {
@@ -1082,6 +1232,32 @@ export async function runHookPreTool(
   }
 
   // 4. Every non-read-only tool (including unknown/custom tools & patch tools) with any path is checked.
+  const nonAddPatchPaths = extractNonAddPatchPaths(toolInput, normalizedTool);
+  const nonAddPatchRelPaths = new Set<string>();
+  for (const patchPath of nonAddPatchPaths) {
+    const decodedPatch = decodeCandidatePath(patchPath);
+    if (decodedPatch.length === 0) {
+      continue;
+    }
+    const absPatch = path.isAbsolute(decodedPatch)
+      ? path.resolve(decodedPatch)
+      : path.resolve(realCwd, decodedPatch);
+    const resolvedPatch = await resolveWithExistingParent(absPatch);
+    const relPatchRaw = path.relative(realRepoRoot, resolvedPatch).replaceAll('\\', '/');
+    if (
+      relPatchRaw.length > 0 &&
+      relPatchRaw !== '..' &&
+      !relPatchRaw.startsWith('../') &&
+      !path.isAbsolute(relPatchRaw)
+    ) {
+      nonAddPatchRelPaths.add(normalizeRepoPath(relPatchRaw));
+    }
+    const normalizedPatch = normalizeRepoPath(decodedPatch);
+    if (normalizedPatch.length > 0) {
+      nonAddPatchRelPaths.add(normalizedPatch);
+    }
+  }
+
   for (const target of candidatePaths) {
     const matched = await matchesAnyProtectedPath(
       realCwd,
@@ -1090,6 +1266,18 @@ export async function runHookPreTool(
       protectedPaths,
     );
     if (matched) {
+      const allowedNewE2e = await isAllowedNewE2eTestCreation({
+        realCwd,
+        realRepoRoot,
+        target,
+        normalizedTool,
+        toolInput,
+        protectedPaths,
+        nonAddPatchRelPaths,
+      });
+      if (allowedNewE2e) {
+        continue;
+      }
       return toResult(
         'deny',
         `Blocked mutation of protected path "${target}" (matched "${matched}").`,
