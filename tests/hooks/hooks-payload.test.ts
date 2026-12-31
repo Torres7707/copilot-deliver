@@ -537,6 +537,96 @@ describe('hooks', () => {
     expect(allowedUpdate.stderr).toBe('');
   }, 20000);
 
+  it('runHookPreTool fails closed on malformed quoted patch headers and allows valid quoted headers with timestamps', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing test.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+    await runner.run('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+
+    await writeFile(
+      path.join(repo, 'tests', 'e2e', 'new test.spec.ts'),
+      'export {};\n',
+      'utf8',
+    );
+
+    const unclosedDeleteDiff =
+      '--- "a/tests/e2e/new test.spec.ts\n+++ /dev/null';
+
+    const deniedCalls: Array<{
+      label: string;
+      options: Parameters<typeof runHookPreTool>[0];
+    }> = [
+      {
+        label: 'unclosed quoted delete diff without explicit path',
+        options: { cwd: repo, tool: 'apply_patch', input: { diff: unclosedDeleteDiff } },
+      },
+      {
+        label: 'unclosed quoted delete diff with explicit path',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          path: 'tests/e2e/new test.spec.ts',
+          input: { diff: unclosedDeleteDiff },
+        },
+      },
+      {
+        label: 'unclosed quoted update diff',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            diff:
+              '--- "a/tests/e2e/new test.spec.ts\n+++ "b/tests/e2e/new test.spec.ts\n@@ -1 +1 @@\n-a\n+b',
+          },
+        },
+      },
+      {
+        label: 'malformed diff --git header',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            diff:
+              'diff --git "a/tests/e2e/new test.spec.ts "b/tests/e2e/new test.spec.ts"\n--- "a/tests/e2e/new test.spec.ts"\n+++ "b/tests/e2e/new test.spec.ts"',
+          },
+        },
+      },
+    ];
+
+    for (const tc of deniedCalls) {
+      const res = await runHookPreTool(tc.options);
+      expect(res.decision, `expected deny for: ${tc.label} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${tc.label}`).toBeGreaterThan(0);
+    }
+
+    const validTimestamps = await runHookPreTool({
+      cwd: repo,
+      tool: 'apply_patch',
+      input: {
+        diff:
+          '--- "a/tests/e2e/new test.spec.ts"\t2026-12-31 12:00:00\n+++ "b/tests/e2e/new test.spec.ts"\t2026-12-31 12:00:01',
+      },
+    });
+    expect(
+      validTimestamps.decision,
+      `expected allow for valid quoted header with timestamps (reason: ${validTimestamps.reason})`,
+    ).toBe('allow');
+    expect(validTimestamps.exitCode).toBe(0);
+    expect(validTimestamps.stderr).toBe('');
+  }, 20000);
+
   it('runHookPreTool parses toolArgs/tool_args and fails closed on invalid or conflicting payloads', async () => {
     const { mkdir } = await import('node:fs/promises');
     const repo = await makeTempDir();

@@ -56,12 +56,7 @@ function extractLeadingQuotedToken(raw: string): string | null {
   return null;
 }
 
-export function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
-    return trimmed;
-  }
-  const inner = trimmed.slice(1, -1);
+function decodeGitEscapes(inner: string): string {
   const bytes: number[] = [];
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
@@ -138,23 +133,65 @@ export function unquoteGitPath(raw: string): string {
   return Buffer.from(bytes).toString('utf8');
 }
 
+export function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
+    return trimmed;
+  }
+  return decodeGitEscapes(trimmed.slice(1, -1));
+}
+
 export function parseDiffHeaderPath(rawPath: string, prefix: 'a/' | 'b/'): string {
   const trimmed = rawPath.trim();
   if (trimmed.length === 0) {
     return '';
   }
-  let token: string;
+  let unquoted: string;
   if (trimmed.startsWith('"')) {
     const quoted = extractLeadingQuotedToken(trimmed);
-    token = quoted ?? trimmed;
+    if (quoted !== null) {
+      unquoted = unquoteGitPath(quoted);
+    } else {
+      const inner = trimmed.slice(1).split('\t')[0]?.trim() ?? '';
+      unquoted = decodeGitEscapes(inner);
+    }
   } else {
-    token = trimmed.split('\t')[0]?.trim() ?? '';
+    const token = trimmed.split('\t')[0]?.trim() ?? '';
+    unquoted = unquoteGitPath(token);
   }
-  const unquoted = unquoteGitPath(token);
   if (unquoted === '/dev/null') {
     return '/dev/null';
   }
   return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
+}
+
+function isMalformedQuotedHeaderValue(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  if (!trimmed.startsWith('"')) {
+    return false;
+  }
+  const quoted = extractLeadingQuotedToken(trimmed);
+  if (quoted === null) {
+    return true;
+  }
+  const trailing = trimmed.slice(quoted.length);
+  if (trailing.length > 0 && !trailing.startsWith('\t') && trailing.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function unquoteHeaderValueWithMalformedFallback(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  if (!trimmed.startsWith('"')) {
+    return unquoteGitPath(trimmed);
+  }
+  const quoted = extractLeadingQuotedToken(trimmed);
+  if (quoted !== null) {
+    return unquoteGitPath(quoted);
+  }
+  const inner = trimmed.slice(1).split('\t')[0]?.trim() ?? '';
+  return decodeGitEscapes(inner);
 }
 
 export function parseDiffGitHeader(line: string): { p1: string; p2: string } | null {
@@ -315,7 +352,7 @@ function extractPatchPaths(text: string): string[] {
     const line = rawLine.trim();
     const codexMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/i.exec(line);
     if (codexMatch && codexMatch[1]) {
-      const target = unquoteGitPath(codexMatch[1]);
+      const target = unquoteHeaderValueWithMalformedFallback(codexMatch[1]);
       if (target.length > 0) {
         paths.push(target);
       }
@@ -323,7 +360,7 @@ function extractPatchPaths(text: string): string[] {
     }
     const moveMatch = /^\*\*\*\s+Move to:\s*(.+)$/i.exec(line);
     if (moveMatch && moveMatch[1]) {
-      const target = unquoteGitPath(moveMatch[1]);
+      const target = unquoteHeaderValueWithMalformedFallback(moveMatch[1]);
       if (target.length > 0) {
         paths.push(target);
       }
@@ -331,7 +368,7 @@ function extractPatchPaths(text: string): string[] {
     }
     const renameMatch = /^(?:rename from|rename to)[ \t]+(.+)$/i.exec(line);
     if (renameMatch && renameMatch[1]) {
-      const target = unquoteGitPath(renameMatch[1]);
+      const target = unquoteHeaderValueWithMalformedFallback(renameMatch[1]);
       if (target.length > 0) {
         paths.push(target);
       }
@@ -373,7 +410,7 @@ function extractPatchPaths(text: string): string[] {
 function extractDeleteOrMovePatchPaths(
   input: Record<string, unknown>,
   normalizedTool: string,
-): string[] {
+): { paths: string[]; hasMalformedHeader: boolean } {
   const texts: string[] = [];
   for (const patchKey of ['patch', 'diff']) {
     const raw = input[patchKey];
@@ -391,6 +428,7 @@ function extractDeleteOrMovePatchPaths(
   }
 
   const paths: string[] = [];
+  let hasMalformedHeader = false;
   for (const text of texts) {
     let currentUpdatePath: string | null = null;
     let pendingMinusPath: string | null = null;
@@ -421,6 +459,7 @@ function extractDeleteOrMovePatchPaths(
             paths.push(p2);
           }
         } else {
+          hasMalformedHeader = true;
           for (const candidate of extractDiffHeaderFallbackPaths(line)) {
             currentDiffPaths.push(candidate);
             paths.push(candidate);
@@ -431,13 +470,13 @@ function extractDeleteOrMovePatchPaths(
       }
       const codexUpdateMatch = /^\*\*\*\s+Update\s+File:\s*(.+)$/i.exec(line);
       if (codexUpdateMatch && codexUpdateMatch[1]) {
-        const updatePath = unquoteGitPath(codexUpdateMatch[1]);
+        const updatePath = unquoteHeaderValueWithMalformedFallback(codexUpdateMatch[1]);
         currentUpdatePath = updatePath.length > 0 ? updatePath : null;
         continue;
       }
       const codexDeleteMatch = /^\*\*\*\s+Delete\s+File:\s*(.+)$/i.exec(line);
       if (codexDeleteMatch && codexDeleteMatch[1]) {
-        const deletePath = unquoteGitPath(codexDeleteMatch[1]);
+        const deletePath = unquoteHeaderValueWithMalformedFallback(codexDeleteMatch[1]);
         if (deletePath.length > 0) {
           paths.push(deletePath);
         }
@@ -451,7 +490,7 @@ function extractDeleteOrMovePatchPaths(
       }
       const moveMatch = /^\*\*\*\s+Move to:\s*(.+)$/i.exec(line);
       if (moveMatch && moveMatch[1]) {
-        const movePath = unquoteGitPath(moveMatch[1]);
+        const movePath = unquoteHeaderValueWithMalformedFallback(moveMatch[1]);
         if (movePath.length > 0) {
           paths.push(movePath);
         }
@@ -463,7 +502,10 @@ function extractDeleteOrMovePatchPaths(
       }
       const renameMatch = /^(?:rename from|rename to)[ \t]+(.+)$/i.exec(line);
       if (renameMatch && renameMatch[1]) {
-        const renamePath = unquoteGitPath(renameMatch[1]);
+        if (isMalformedQuotedHeaderValue(renameMatch[1])) {
+          hasMalformedHeader = true;
+        }
+        const renamePath = unquoteHeaderValueWithMalformedFallback(renameMatch[1]);
         if (renamePath.length > 0) {
           paths.push(renamePath);
         }
@@ -478,8 +520,15 @@ function extractDeleteOrMovePatchPaths(
       const minusMatch = /^---[ \t]+(.+)$/.exec(line);
       if (minusMatch && minusMatch[1]) {
         flushPendingMinus();
+        const malformed = isMalformedQuotedHeaderValue(minusMatch[1]);
+        if (malformed) {
+          hasMalformedHeader = true;
+        }
         const minusPath = parseDiffHeaderPath(minusMatch[1], 'a/');
         if (minusPath.length > 0 && minusPath !== '/dev/null') {
+          if (malformed) {
+            paths.push(minusPath);
+          }
           pendingMinusPath = minusPath;
         }
         continue;
@@ -487,6 +536,12 @@ function extractDeleteOrMovePatchPaths(
       const plusMatch = /^\+\+\+[ \t]+(.+)$/.exec(line);
       if (plusMatch && plusMatch[1]) {
         const plusPath = parseDiffHeaderPath(plusMatch[1], 'b/');
+        if (isMalformedQuotedHeaderValue(plusMatch[1])) {
+          hasMalformedHeader = true;
+          if (plusPath.length > 0 && plusPath !== '/dev/null') {
+            paths.push(plusPath);
+          }
+        }
         if (plusPath === '/dev/null') {
           if (pendingMinusPath !== null) {
             paths.push(pendingMinusPath);
@@ -506,7 +561,7 @@ function extractDeleteOrMovePatchPaths(
     }
     flushPendingMinus();
   }
-  return paths;
+  return { paths, hasMalformedHeader };
 }
 
 async function isAllowedNewE2eTestMutation(params: {
@@ -516,6 +571,7 @@ async function isAllowedNewE2eTestMutation(params: {
   normalizedTool: string;
   protectedPaths: readonly string[];
   deleteOrMovePatchRelPaths: Set<string>;
+  hasMalformedPatchHeader: boolean;
 }): Promise<boolean> {
   const {
     realCwd,
@@ -524,7 +580,12 @@ async function isAllowedNewE2eTestMutation(params: {
     normalizedTool,
     protectedPaths,
     deleteOrMovePatchRelPaths,
+    hasMalformedPatchHeader,
   } = params;
+
+  if (hasMalformedPatchHeader) {
+    return false;
+  }
 
   // 1. Disallow delete/remove/unlink tools.
   if (/delete|remove|unlink/i.test(normalizedTool)) {
@@ -1004,8 +1065,13 @@ export async function runHookPreTool(
 
   // 4. Every non-read-only tool (including unknown/custom tools & patch tools) with any path is checked.
   const deleteOrMovePatchPaths: string[] = [];
+  let hasMalformedPatchHeader = false;
   for (const input of toolInputs) {
-    deleteOrMovePatchPaths.push(...extractDeleteOrMovePatchPaths(input, normalizedTool));
+    const extracted = extractDeleteOrMovePatchPaths(input, normalizedTool);
+    deleteOrMovePatchPaths.push(...extracted.paths);
+    if (extracted.hasMalformedHeader) {
+      hasMalformedPatchHeader = true;
+    }
   }
   const deleteOrMovePatchRelPaths = new Set<string>();
   for (const patchPath of deleteOrMovePatchPaths) {
@@ -1047,6 +1113,7 @@ export async function runHookPreTool(
         normalizedTool,
         protectedPaths,
         deleteOrMovePatchRelPaths,
+        hasMalformedPatchHeader,
       });
       if (allowedNewE2e) {
         continue;
