@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   AWK_ALLOWED_LONG_FLAGS,
   AWK_ALLOWED_SHORT_FLAGS,
@@ -407,12 +408,33 @@ const JQ_ASSIGNMENT_PUNCTUATION: ReadonlySet<string> = new Set([
   '//=',
 ]);
 
-const JQ_STDIN_INPUT_OPERANDS: ReadonlySet<string> = new Set([
-  '-',
-  '/dev/stdin',
-  '/dev/fd/0',
-  '/proc/self/fd/0',
-]);
+function normalizeJqPathArgument(arg: string): string {
+  let normalized = path.posix.normalize(arg);
+  normalized = normalized.replace(/^\/+/, '/');
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return normalized;
+}
+
+function isJqStdinInputOperand(arg: string): boolean {
+  if (arg === '-') {
+    return true;
+  }
+  if (!arg.includes('/')) {
+    return false;
+  }
+  const normalized = normalizeJqPathArgument(arg);
+  if (normalized === '/dev/stdin') {
+    return true;
+  }
+  if (normalized.startsWith('/dev/fd/')) {
+    const fd = normalized.slice('/dev/fd/'.length);
+    return /^\d+$/.test(fd) && Number(fd) === 0;
+  }
+  const procFd = /^\/proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/.exec(normalized);
+  return procFd !== null && procFd[1] !== undefined && Number(procFd[1]) === 0;
+}
 
 const JQ_MULTI_CHAR_PUNCTUATION: readonly string[] = [
   '//=',
@@ -667,20 +689,27 @@ export function isSafeJqProgram(program: string): boolean {
   return areSafeJqTokens(scanned.tokens);
 }
 
-export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
+export interface ReadOnlyJqInvocationAnalysis {
+  operands: string[];
+}
+
+export function analyzeReadOnlyJqInvocation(
+  tokens: readonly string[],
+): ReadOnlyJqInvocationAnalysis | null {
   const args = tokens.slice(1);
   if (args.length === 0) {
-    return false;
+    return null;
   }
   let program: string | null = null;
   let optionsEnded = false;
+  const operands: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === undefined) {
       continue;
     }
-    if (JQ_STDIN_INPUT_OPERANDS.has(arg)) {
-      return false;
+    if (isJqStdinInputOperand(arg)) {
+      return null;
     }
     if (program === null) {
       if (!optionsEnded && arg === '--') {
@@ -695,17 +724,17 @@ export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
           if (raw === undefined) {
             raw = args[i + 1];
             if (raw === undefined) {
-              return false;
+              return null;
             }
             i += 1;
           }
           if (!/^[0-7]$/.test(raw)) {
-            return false;
+            return null;
           }
           continue;
         }
         if (eqIdx !== -1 || !JQ_ALLOWED_LONG_FLAGS.has(flag)) {
-          return false;
+          return null;
         }
         continue;
       }
@@ -713,7 +742,7 @@ export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
         const cluster = arg.slice(1);
         for (const flag of cluster) {
           if (!JQ_ALLOWED_SHORT_FLAGS.has(flag)) {
-            return false;
+            return null;
           }
         }
         continue;
@@ -722,13 +751,21 @@ export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
       continue;
     }
     if (arg.startsWith('-')) {
-      return false;
+      return null;
     }
+    operands.push(arg);
   }
   if (program === null || program.trim().length === 0) {
-    return false;
+    return null;
   }
-  return isSafeJqProgram(program);
+  if (!isSafeJqProgram(program)) {
+    return null;
+  }
+  return { operands };
+}
+
+export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
+  return analyzeReadOnlyJqInvocation(tokens) !== null;
 }
 
 export function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
