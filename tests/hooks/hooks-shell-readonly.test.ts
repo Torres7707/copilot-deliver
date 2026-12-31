@@ -302,4 +302,128 @@ describe('hooks', () => {
       expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
     }
   });
+
+  it('runHookPreTool allows provably read-only inline node -e/-p/--print reading out-of-repo files and denies unsafe or protected reads', async () => {
+    const { mkdir, symlink } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export\n', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const outsideDir = await makeTempDir();
+    const outsideTestsFile = path.join(outsideDir, 'tests', 'evidence-out.json');
+    await mkdir(path.dirname(outsideTestsFile), { recursive: true });
+    await writeFile(outsideTestsFile, '{"ok":true}\n', 'utf8');
+    const symlinkToRepoTests = path.join(outsideDir, 'repo-tests-link');
+    await symlink(path.join(repo, 'tests'), symlinkToRepoTests);
+
+    const allowedCommands = [
+      // Exact real-world evidence -> /tmp -> node -e JSON summary commands (sanitized)
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; echo "exit=$?"; node -e "const r=JSON.parse(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\')); console.log(JSON.stringify({ok:r.ok, summary:r.manifest.summary, commitSha:r.manifest.commitSha}))"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; echo "exit=$?"; node -e "const r=JSON.parse(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\')); console.log(JSON.stringify({ok:r.ok, summary:r.manifest.summary, commitSha:r.manifest.commitSha, tests:r.manifest.tests}))"',
+      // Object keys & property chains matching protected ancestor names must not false-positive
+      'node -e "const r=JSON.parse(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\')); console.log({tests: r.manifest.acs.map(a => a.evidence.tests), scripts: r.scripts, docs: r.docs})"',
+      // Alternate read-only forms: node:fs, fs/promises, callback readFile, stdout.write, -p, --print, --eval=
+      'node -e "const fs = require(\'node:fs\'); console.log(JSON.parse(fs.readFileSync(\'/tmp/evidence-out.json\', \'utf8\')).manifest.tests)"',
+      'node -e "require(\'fs/promises\').readFile(\'/tmp/evidence-out.json\', \'utf8\').then(s => console.log(JSON.parse(s).ok))"',
+      'node -e "require(\'node:fs/promises\').readFile(\'/tmp/evidence-out.json\', { encoding: \'utf8\' }).then(s => process.stdout.write(JSON.stringify({ ok: JSON.parse(s).ok })))"',
+      'node -e "require(\'fs\').readFile(\'/tmp/evidence-out.json\', \'utf8\', (err, data) => console.log(err ? \'err\' : JSON.parse(data).ok))"',
+      'node -p "JSON.parse(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\')).manifest.summary"',
+      'node --print "JSON.parse(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\')).manifest.tests?.[0]?.name ?? \'none\'"',
+      'node --eval="console.log(JSON.parse(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\')).ok)"',
+      // Out-of-repo absolute path sharing a protected ancestor segment name ("tests")
+      `node -e "console.log(JSON.parse(require('fs').readFileSync('${outsideTestsFile}','utf8')).ok)"`,
+    ];
+
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected allow for: ' + command + ' (reason: ' + res.reason + ')').toBe('allow');
+      expect(res.exitCode, 'expected exit 0 for: ' + command).toBe(0);
+      expect(res.stderr, 'expected empty stderr for: ' + command).toBe('');
+    }
+
+    const deniedCommands = [
+      // Write / spawn / network inside evidence chain
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "require(\'fs\').writeFileSync(\'/tmp/evidence-out.json\',\'x\')"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "require(\'child_process\').execSync(\'echo hi\')"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "fetch(\'https://example.com\')"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "require(\'https\').get(\'https://example.com\')"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "require(\'http\').request(\'http://example.com\')"',
+      // Write / spawn / network touching protected path or protected ancestor
+      'node -e "require(\'fs\').writeFileSync(\'tests/e2e/orders-console.spec.ts\',\'x\')"',
+      'node -e "require(\'fs\').rmSync(\'tests\')"',
+      'node -e "require(\'child_process\').execSync(\'ls tests\')"',
+      // Reading protected paths or protected ancestors directly
+      'node -e "console.log(require(\'fs\').readFileSync(\'tests/e2e/orders-console.spec.ts\',\'utf8\'))"',
+      'node -e "console.log(require(\'fs\').readFileSync(\'docs/specs/order-export.md\',\'utf8\'))"',
+      'node -e "console.log(require(\'fs\').readFileSync(\'.copilot-deliver.json\',\'utf8\'))"',
+      'node -e "console.log(require(\'fs\').readFileSync(\'scripts/verify.sh\',\'utf8\'))"',
+      'node -e "console.log(require(\'fs\').readdirSync(\'tests\'))"',
+      'node -e "console.log(require(\'fs\').existsSync(\'scripts\'))"',
+      `node -e "console.log(require('fs').readdirSync('${symlinkToRepoTests}'))"`,
+      // Secret .env* read
+      'node -e "console.log(require(\'fs\').readFileSync(\'.env\',\'utf8\'))"',
+      // Obfuscation / escape / flag injection attempts (must fail closed)
+      'node -e "const fs=require(\'fs\'); fs[\'write\'+\'FileSync\'](\'tests/e2e/x.spec.ts\',\'y\')"',
+      'node -e "const req=require; req(\'child_process\').execSync(\'ls tests\')"',
+      'node -e "console.log(({}).constructor.constructor(\'return process\')().version, \'tests\')"',
+      'node -e "console.log(process.env, \'tests\')"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "process.exit(1)"',
+      'node -e "import(\'fs\').then(m => console.log(m.readdirSync(\'tests\')))"',
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "const p=\'te\'+\'sts\'; console.log(require(\'fs\').readdirSync(p))"',
+      'node -e "console.log(require(\'fs\').readdirSync(`tests`))"',
+      'node -e "JSON.parse(\'{}\', () => \'tests\')"',
+      'node -e "JSON.stringify({}, () => \'tests\')"',
+      'node -r /tmp/evil.js -e "console.log(\'tests\')"',
+      'node -p "1" docs/specs/order-export.md',
+      'node -e "/* tests */ console.log(1)"',
+      // Piping protected path output into node -e remains tainted & denied
+      'cat docs/specs/order-export.md | node -e "console.log(1)"',
+      // Repo-write redirect on read-only node -e inside evidence chain remains denied
+      './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "console.log(require(\'fs\').readFileSync(\'/tmp/evidence-out.json\',\'utf8\'))" > src/out.json',
+    ];
+
+    for (const command of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected deny for: ' + command + ' (reason: ' + res.reason + ')').toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+      expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
+    }
+
+    // Deny reason for non-read-only node -e gives actionable guidance.
+    const guidedDeny = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command:
+        './node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "require(\'fs\').writeFileSync(\'/tmp/x\',\'y\')"',
+    });
+    expect(guidedDeny.decision).toBe('deny');
+    expect(guidedDeny.reason).toContain('node -e');
+    expect(guidedDeny.reason).toContain('copilot-deliver logs --json');
+
+    const ancestorGuidedDeny = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command: 'node -e "console.log(require(\'fs\').readdirSync(\'tests\'))"',
+    });
+    expect(ancestorGuidedDeny.decision).toBe('deny');
+    expect(ancestorGuidedDeny.reason).toContain('node -e');
+    expect(ancestorGuidedDeny.reason).toContain('copilot-deliver logs --json');
+  });
 });
