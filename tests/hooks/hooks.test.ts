@@ -1764,6 +1764,13 @@ describe('hooks', () => {
       // read-only forms of otherwise mutating git subcommands
       'git tag -l',
       'git worktree list',
+      // read-only forms re-verified after the strict validators
+      "awk -F: '{print $1}' " + spec,
+      "awk 'NR>1' " + spec,
+      "sed -n '2{s/a/b/;p}' " + spec,
+      "cat " + spec + " | python3 -c 'print(1 + 1)'",
+      "sed -n '/export/{s/a/b/;p}' " + spec,
+      'cat ' + spec + ' && cp /tmp/a /tmp/b',
     ];
 
     for (const command of allowedCommands) {
@@ -1816,6 +1823,19 @@ describe('hooks', () => {
       'cat ' + spec + ' | less -o /tmp/log',
       'git -C docs show HEAD:specs/order-export.md > src/x.ts',
       'git show HEAD:' + spec + ' > /tmp/a && timeout 5 tee src/x.ts',
+      // Codex review round 2 + 3 regressions (must stay denied)
+      'git show HEAD:' + spec + ' | xxd -p | xxd -r -p - src/csv.ts',
+      'cat ' + spec + ' | base64 -d -o src/newfile.txt',
+      "cat " + spec + " && bash -c 'echo x > src/csv.ts'",
+      'git show HEAD:' + spec + ' && node -e \'require("fs").writeFileSync("src/csv.ts","x")\'',
+      'git stash list drop',
+      'git worktree list add /tmp/wt',
+      'gawk \'@include "/tmp/e.awk"\' ' + spec,
+      'git show ' + ref + ' | gawk \'@load "/tmp/evil.so"\'',
+      "cat " + spec + " > /tmp/a && sh -c 'cp /tmp/a src/y.ts'",
+      'cat ' + spec + ' > /tmp/a && find /tmp -name a -exec cp {} src/y.ts ;',
+      "LESSOPEN='|/tmp/evil %s' less " + spec,
+      'cat ' + spec + ' | sort --compress-program=/tmp/evil',
     ];
 
     for (const command of deniedCommands) {

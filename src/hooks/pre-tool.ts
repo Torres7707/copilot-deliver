@@ -196,6 +196,7 @@ const REPO_MUTATING_COMMANDS: ReadonlySet<string> = new Set([
   'cp',
   'mv',
   'tee',
+  'base64',
   'rm',
   'chmod',
   'chown',
@@ -237,7 +238,6 @@ const READ_ONLY_FILTER_BASES: ReadonlySet<string> = new Set([
   'stat',
   'md5sum',
   'sha256sum',
-  'base64',
   'tac',
   'rev',
   'fold',
@@ -276,7 +276,7 @@ const SED_SAFE_COMMAND_LETTERS: ReadonlySet<string> = new Set([
 ]);
 
 const SED_ADDRESS_REGEX =
-  /^(?:\s*(?:\d+|\$|\/(?:\\.|[^\\/])*\/|\\(?:\\.|[^\\])*\\)(?:\s*[,+~]\s*(?:\d+|\$|\/(?:\\.|[^\\/])*\/|\\(?:\\.|[^\\])*\\))?\s*!?\s*)+/;
+  /^(?:\s*(?:\d+|\$|\/(?:\\.|[^\\/])*\/|\\(?:\\.|[^\\])*\\)(?:\s*[,+~]\s*(?:[+-]?\d+|\$|\/(?:\\.|[^\\/])*\/|\\(?:\\.|[^\\])*\\))?\s*!?\s*)+/;
 
 const AWK_ALLOWED_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--field-separator',
@@ -291,10 +291,8 @@ const AWK_ALLOWED_LONG_FLAGS: ReadonlySet<string> = new Set([
 
 const AWK_ALLOWED_SHORT_FLAGS: ReadonlySet<string> = new Set(['F', 'v']);
 
-const AWK_UNSAFE_PROGRAM_REGEX = /system|getline|close|fflush|[|><]/;
-
-const PYTHON_PRINT_ONLY_REGEX =
-  /^print\(\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\d+(?:\.\d+)?)\s*(?:,\s*)?)+\)$/;
+const AWK_UNSAFE_PROGRAM_REGEX =
+  /@|system|getline|close\s*\(|fflush|>>?\s*["'$]|\|\s*["'$]|<\s*["'$]/;
 
 function isSafeSedScript(script: string): boolean {
   if (script.trim().length === 0) {
@@ -317,7 +315,8 @@ function isSafeSedScript(script: string): boolean {
       rest = rest.slice(addr[0].length).trim();
     }
     if (rest.length === 0) {
-      return false;
+      // Address-only fragment produced by splitting a `{ ... }` block opener.
+      continue;
     }
     const cmd = rest.charAt(0);
     if (cmd === 's' || cmd === 'y') {
@@ -375,13 +374,23 @@ function isReadOnlyGitSubcommandForm(subcommand: string, args: readonly string[]
     );
   }
   if (subcommand === 'worktree') {
-    return args[0] === 'list';
+    return args.length === 1 && args[0] === 'list';
   }
   if (subcommand === 'prune') {
-    return args.includes('--dry-run') || args.includes('-n');
+    const hasDryRun = args.includes('--dry-run') || args.includes('-n');
+    const onlySafeFlags = args.every(
+      (arg) =>
+        arg === '--dry-run' ||
+        arg === '-n' ||
+        arg === '--verbose' ||
+        arg === '-v' ||
+        arg === '--progress' ||
+        arg === '--no-progress',
+    );
+    return hasDryRun && onlySafeFlags;
   }
   if (subcommand === 'stash') {
-    return args[0] === 'list' || args[0] === 'show';
+    return args.length === 1 && (args[0] === 'list' || args[0] === 'show');
   }
   return false;
 }
@@ -449,6 +458,13 @@ const SHELL_MUTATORS_OR_INTERPRETERS: ReadonlySet<string> = new Set([
 
 const DANGEROUS_ENV_VAR_NAMES: ReadonlySet<string> = new Set([
   'PATH',
+  'LESSOPEN',
+  'LESSCLOSE',
+  'LESS',
+  'LESSEDIT',
+  'LESSKEY',
+  'AWKLIBPATH',
+  'AWKPATH',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
   'DYLD_INSERT_LIBRARIES',
@@ -2593,14 +2609,18 @@ function isReadOnlyAwkInvocation(tokens: readonly string[]): boolean {
     }
     if (arg.startsWith('-') && arg.length > 1) {
       const cluster = arg.slice(1);
+      const first = cluster.charAt(0);
+      if (first === 'F' || first === 'v') {
+        // -F: / -v x=1: the remainder is an attached value, otherwise the next arg is.
+        if (cluster.length === 1) {
+          i += 1;
+        }
+        continue;
+      }
       for (const ch of cluster) {
         if (!AWK_ALLOWED_SHORT_FLAGS.has(ch)) {
           return false;
         }
-      }
-      const last = cluster.charAt(cluster.length - 1);
-      if ((last === 'F' || last === 'v') && cluster.length === 1) {
-        i += 1;
       }
       continue;
     }
@@ -2614,6 +2634,73 @@ function isReadOnlyAwkInvocation(tokens: readonly string[]): boolean {
     programs.push(first);
   }
   return programs.every((program) => !AWK_UNSAFE_PROGRAM_REGEX.test(program));
+}
+
+const INLINE_COMMAND_INTERPRETERS: ReadonlySet<string> = new Set([
+  'node',
+  'perl',
+  'ruby',
+  'deno',
+  'bun',
+  'php',
+  'lua',
+]);
+
+const PYTHON_STRING_LITERAL_REGEX = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g;
+
+function isSafePythonPrintStatement(statement: string): boolean {
+  const match = /^print\s*\(([\s\S]*)\)$/.exec(statement.trim());
+  if (!match) {
+    return false;
+  }
+  const rest = (match[1] ?? '').replace(PYTHON_STRING_LITERAL_REGEX, '');
+  if (/[A-Za-z_]/.test(rest)) {
+    return false;
+  }
+  if (/[[\]{}<>=|$;:\\]/.test(rest)) {
+    return false;
+  }
+  return true;
+}
+
+function isReadOnlyXxdInvocation(tokens: readonly string[]): boolean {
+  const args = tokens.slice(1);
+  let positionals = 0;
+  for (const arg of args) {
+    if (arg === '--') {
+      continue;
+    }
+    if (arg === '-r' || arg === '--reverse' || /^-[a-zA-Z]*r/.test(arg)) {
+      return false;
+    }
+    if (arg.startsWith('-')) {
+      continue;
+    }
+    positionals += 1;
+  }
+  return positionals <= 1;
+}
+
+function hasInlineCommandFlag(base: string, tokens: readonly string[]): boolean {
+  const args = tokens.slice(1);
+  if (NESTED_POSIX_SHELLS.has(base) || NESTED_PWSH_SHELLS.has(base)) {
+    return args.some(
+      (arg) =>
+        /^-[a-zA-Z]*c$/.test(arg) ||
+        /^-[a-zA-Z]*c[^a-zA-Z]/.test(arg) ||
+        /^-(?:command|encodedcommand)$/i.test(arg),
+    );
+  }
+  if (INLINE_COMMAND_INTERPRETERS.has(base)) {
+    return args.some(
+      (arg) =>
+        /^-[a-zA-Z]*[ep]$/.test(arg) ||
+        arg === '--eval' ||
+        arg.startsWith('--eval=') ||
+        arg === '--execute',
+    );
+  }
+  return false;
 }
 
 function isReadOnlyPythonInvocation(tokens: readonly string[]): boolean {
@@ -2632,7 +2719,7 @@ function isReadOnlyPythonInvocation(tokens: readonly string[]): boolean {
   if (statements.length === 0) {
     return false;
   }
-  return statements.every((statement) => PYTHON_PRINT_ONLY_REGEX.test(statement));
+  return statements.every((statement) => isSafePythonPrintStatement(statement));
 }
 
 function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
@@ -2650,6 +2737,9 @@ function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
   if (base === 'python' || base === 'python3') {
     return isReadOnlyPythonInvocation(tokens);
   }
+  if (base === 'xxd') {
+    return isReadOnlyXxdInvocation(tokens);
+  }
   if (!READ_ONLY_FILTER_BASES.has(base)) {
     return false;
   }
@@ -2666,6 +2756,8 @@ function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
         arg === '-T' ||
         arg === '--temporary-directory' ||
         arg.startsWith('--temporary-directory=') ||
+        arg === '--compress-program' ||
+        arg.startsWith('--compress-program=') ||
         (/^-[a-zA-Z]*[oT]/.test(arg) && arg.length > 2),
     );
   }
@@ -2684,6 +2776,110 @@ function isSafePipeFilter(tokens: readonly string[]): boolean {
   return isReadOnlyFilterCommand(tokens);
 }
 
+const MUTATOR_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-o',
+  '-O',
+  '-t',
+  '-T',
+  '-d',
+  '-D',
+  '-b',
+  '-B',
+  '-i',
+  '-I',
+  '-p',
+  '-P',
+  '-r',
+  '-R',
+  '-f',
+  '-F',
+  '-s',
+  '-S',
+  '-u',
+  '-U',
+  '--output',
+  '--output-file',
+  '--target-directory',
+  '--directory',
+  '--backup',
+  '--backup-dir',
+  '--input',
+  '--reject-file',
+  '--prefix',
+  '--suffix',
+  '--log-file',
+]);
+
+const DESTINATION_LAST_COMMANDS: ReadonlySet<string> = new Set(['cp', 'mv', 'install', 'ln']);
+
+function requiresOutrightDeny(base: string, tokens: readonly string[]): boolean {
+  if (hasInlineCommandFlag(base, tokens)) {
+    return true;
+  }
+  if (base === 'xargs' || base === 'parallel' || base === 'eval' || base === 'source' || base === '.') {
+    return true;
+  }
+  if (base === 'find') {
+    return !isSafeFindInvocation(tokens);
+  }
+  return false;
+}
+
+function collectMutatorWriteTargets(base: string, tokens: readonly string[]): string[] {
+  const args = tokens.slice(1);
+  const targets: string[] = [];
+  const positionals: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === '--') {
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1) {
+        targets.push(arg.slice(eqIdx + 1));
+      } else if (MUTATOR_VALUE_FLAGS.has(arg)) {
+        const next = args[i + 1];
+        if (next !== undefined) {
+          targets.push(next);
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      if (base === 'dd' && arg.startsWith('of=')) {
+        targets.push(arg.slice(3));
+        continue;
+      }
+      if (MUTATOR_VALUE_FLAGS.has(arg)) {
+        const next = args[i + 1];
+        if (next !== undefined) {
+          targets.push(next);
+          i += 1;
+        }
+        continue;
+      }
+      if (arg.length > 2) {
+        targets.push(arg.slice(2));
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  if (DESTINATION_LAST_COMMANDS.has(base)) {
+    const last = positionals[positionals.length - 1];
+    if (last !== undefined) {
+      targets.push(last);
+    }
+    return targets;
+  }
+  return [...targets, ...positionals];
+}
+
 function isRepoMutatingInvocation(base: string, tokens: readonly string[]): boolean {
   if (REPO_MUTATING_COMMANDS.has(base)) {
     return true;
@@ -2693,6 +2889,12 @@ function isRepoMutatingInvocation(base: string, tokens: readonly string[]): bool
   }
   if (base === 'python' || base === 'python3') {
     return !isReadOnlyFilterCommand(tokens);
+  }
+  if (base === 'xxd') {
+    return !isReadOnlyXxdInvocation(tokens);
+  }
+  if (hasInlineCommandFlag(base, tokens)) {
+    return true;
   }
   return false;
 }
@@ -3903,12 +4105,23 @@ async function evaluateShellCommand(
       }
     }
 
-    // 7b. When the command reads a protected path, no segment may run a repo-mutating command.
+    // 7b. When the command reads a protected path, no segment may write into the repository.
     if (
       pendingRepoWriteDeny === null &&
-      isRepoMutatingInvocation(dangerBase, dangerTokens)
+      (isRepoMutatingInvocation(dangerBase, dangerTokens) ||
+        requiresOutrightDeny(dangerBase, dangerTokens))
     ) {
-      pendingRepoWriteDeny = `Blocked "${dangerBase}" inside a command that reads a protected path.`;
+      if (requiresOutrightDeny(dangerBase, dangerTokens)) {
+        pendingRepoWriteDeny = `Blocked "${dangerBase}" inside a command that reads a protected path.`;
+      } else {
+        for (const candidate of collectMutatorWriteTargets(dangerBase, dangerTokens)) {
+          const cleaned = stripShellPathPrefixes(candidate, segmentCwd);
+          if (await isPathInsideRepo(segmentCwd, realRepoRoot, cleaned)) {
+            pendingRepoWriteDeny = `Blocked "${dangerBase}" writing into repository path "${cleaned}" while the command reads a protected path.`;
+            break;
+          }
+        }
+      }
     }
 
     // 8. Check `echo`/`printf` or here-strings piped directly into a shell, eval, or source.
