@@ -4,6 +4,11 @@ import type { AuditOptions, AuditReport } from '../audit/index.js';
 import type { AgentDriver } from '../core/agent-driver.js';
 import type { Stage0Verdict } from '../core/checkpoint-schema.js';
 import type { DeliverConfig } from '../core/config.js';
+import {
+  type DiagnosticEventInput,
+  type DiagnosticLogLevel,
+  recordDiagnosticEvent,
+} from '../core/diagnostics.js';
 import { ExternalToolError, TrustBoundaryError } from '../core/errors.js';
 import type { CommandRunner } from '../core/exec.js';
 import type { GitClient } from '../core/git.js';
@@ -88,6 +93,25 @@ export interface Stage3Params {
   verdict: Stage0Verdict;
   lastVerifyReport: VerifyReport;
   lastAuditReport: AuditReport;
+}
+
+async function recordStageEvent(
+  ctx: { repoRoot: string; state: RunState },
+  level: DiagnosticLogLevel,
+  event: string,
+  extra: Omit<DiagnosticEventInput, 'root' | 'level' | 'event' | 'command' | 'runId' | 'stage' | 'branch'> = {},
+): Promise<void> {
+  await recordDiagnosticEvent({
+    root: ctx.repoRoot,
+    level,
+    event,
+    command: 'run',
+    argv: [],
+    runId: ctx.state.runId,
+    stage: ctx.state.stage,
+    ...(ctx.state.branch !== undefined ? { branch: ctx.state.branch } : {}),
+    ...extra,
+  });
 }
 
 export async function runDryRun(ctx: DeliveryRuntimeContext): Promise<RunResult> {
@@ -233,6 +257,7 @@ export async function runStage0(ctx: DeliveryWorkspaceContext): Promise<Stage0Ou
   // Stage 0: disambiguation (escalate only on blocker)
   state.stage = 'stage-0-disambiguate';
   await persistState();
+  await recordStageEvent(ctx, 'info', 'stage.start');
 
   const stage0ResumeSessionId =
     copilotDriver.kind === 'vscode-agent' ? undefined : state.sessionId;
@@ -258,6 +283,13 @@ export async function runStage0(ctx: DeliveryWorkspaceContext): Promise<Stage0Ou
 
   const stage0Conflict = detectConflictFromResult(stage0Result);
   if (stage0Conflict) {
+    const fingerprint = fingerprintError(stage0Conflict.reason);
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprint,
+      summary: stage0Conflict.reason,
+      error: stage0Conflict.rawMatch,
+      verdict: 'contract-conflict',
+    });
     return {
       kind: 'done',
       result: await escalateBlocker({
@@ -265,14 +297,20 @@ export async function runStage0(ctx: DeliveryWorkspaceContext): Promise<Stage0Ou
         problemType: 'contract-conflict',
         blockerReason: stage0Conflict.reason,
         errorOutput: stage0Conflict.rawMatch,
-        fingerprint: fingerprintError(stage0Conflict.reason),
+        fingerprint,
       }),
     };
   }
 
   if (stage0Result.exitCode !== 0) {
+    const message = `Stage 0 Copilot invocation failed: ${stage0Result.stderr.trim() || stage0Result.stdout.trim() || `exit ${stage0Result.exitCode}`}`;
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprintError(message),
+      summary: message,
+      error: message,
+    });
     throw new ExternalToolError(
-      `Stage 0 Copilot invocation failed: ${stage0Result.stderr.trim() || stage0Result.stdout.trim() || `exit ${stage0Result.exitCode}`}`,
+      message,
       { command: stage0Result.command, exitCode: stage0Result.exitCode, stderr: stage0Result.stderr },
     );
   }
@@ -305,6 +343,10 @@ export async function runStage0(ctx: DeliveryWorkspaceContext): Promise<Stage0Ou
     }
 
     await persistState();
+    await recordStageEvent(ctx, 'info', 'stage.complete', {
+      summary: verdict.summary,
+      verdict: verdict.status,
+    });
     return {
       kind: 'done',
       result: {
@@ -317,6 +359,10 @@ export async function runStage0(ctx: DeliveryWorkspaceContext): Promise<Stage0Ou
 
   state.questions = undefined;
   await persistState();
+  await recordStageEvent(ctx, 'info', 'stage.complete', {
+    summary: verdict.summary,
+    verdict: verdict.status,
+  });
   return { kind: 'continue', verdict };
 }
 
@@ -337,6 +383,7 @@ export async function runStage1(ctx: DeliveryWorkspaceContext): Promise<StageOut
   // Stage 1: contract check & failing annotated acceptance tests
   state.stage = 'stage-1-contract-tests';
   await persistState();
+  await recordStageEvent(ctx, 'info', 'stage.start');
 
   const apiGenCommand = config.commands.apiGen ?? config.contract.apiGenCommand;
   if (!offlineMockMode && apiGenCommand) {
@@ -346,6 +393,13 @@ export async function runStage1(ctx: DeliveryWorkspaceContext): Promise<StageOut
         apiGenResult.stderr.trim() ||
         apiGenResult.stdout.trim() ||
         `apiGen command exited with code ${apiGenResult.exitCode}`;
+      const fingerprint = fingerprintError(errorOutput);
+      await recordStageEvent(ctx, 'error', 'stage.failed', {
+        errorFingerprint: fingerprint,
+        summary: `Contract generation command failed: ${apiGenCommand}`,
+        error: errorOutput,
+        verdict: 'contract-conflict',
+      });
       return {
         kind: 'done',
         result: await escalateBlocker({
@@ -353,7 +407,7 @@ export async function runStage1(ctx: DeliveryWorkspaceContext): Promise<StageOut
           problemType: 'contract-conflict',
           blockerReason: `Contract generation command failed: ${apiGenCommand}`,
           errorOutput,
-          fingerprint: fingerprintError(errorOutput),
+          fingerprint,
         }),
       };
     }
@@ -372,6 +426,13 @@ export async function runStage1(ctx: DeliveryWorkspaceContext): Promise<StageOut
   });
   const stage1Conflict = detectConflictFromResult(stage1Result);
   if (stage1Conflict) {
+    const fingerprint = fingerprintError(stage1Conflict.reason);
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprint,
+      summary: stage1Conflict.reason,
+      error: stage1Conflict.rawMatch,
+      verdict: 'contract-conflict',
+    });
     return {
       kind: 'done',
       result: await escalateBlocker({
@@ -379,17 +440,26 @@ export async function runStage1(ctx: DeliveryWorkspaceContext): Promise<StageOut
         problemType: 'contract-conflict',
         blockerReason: stage1Conflict.reason,
         errorOutput: stage1Conflict.rawMatch,
-        fingerprint: fingerprintError(stage1Conflict.reason),
+        fingerprint,
       }),
     };
   }
   if (stage1Result.exitCode !== 0) {
+    const message = `Stage 1 Copilot invocation failed: ${stage1Result.stderr.trim() || stage1Result.stdout.trim() || `exit ${stage1Result.exitCode}`}`;
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprintError(message),
+      summary: message,
+      error: message,
+    });
     throw new ExternalToolError(
-      `Stage 1 Copilot invocation failed: ${stage1Result.stderr.trim() || stage1Result.stdout.trim() || `exit ${stage1Result.exitCode}`}`,
+      message,
       { command: stage1Result.command, exitCode: stage1Result.exitCode, stderr: stage1Result.stderr },
     );
   }
 
+  await recordStageEvent(ctx, 'info', 'stage.complete', {
+    summary: 'Stage 1 acceptance tests prepared.',
+  });
   return { kind: 'continue' };
 }
 
@@ -413,12 +483,14 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
   // Stage 2: guarded implementation & bounded repair loop
   state.stage = 'stage-2-implement';
   await persistState();
+  await recordStageEvent(ctx, 'info', 'stage.start');
 
   const maxConsecutive = config.runner.maxRepairRounds;
   const maxTotalRounds = maxConsecutive * 2;
   let lastVerifyReport: VerifyReport = createEmptyVerifyReport(worktree.path);
   let lastAuditReport: AuditReport = createEmptyAuditReport(worktree.baseRef);
   let lastFailureText: string | undefined;
+  let stage2Passed = false;
 
   for (let attempt = 0; attempt < maxTotalRounds; attempt += 1) {
     const stage2Prompt = buildStage2Prompt({
@@ -444,6 +516,14 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
 
     const stage2Conflict = detectConflictFromResult(stage2Result);
     if (stage2Conflict) {
+      const fingerprint = fingerprintError(stage2Conflict.reason);
+      await recordStageEvent(ctx, 'error', 'stage.failed', {
+        errorFingerprint: fingerprint,
+        round: state.repairRound,
+        summary: stage2Conflict.reason,
+        error: stage2Conflict.rawMatch,
+        verdict: 'contract-conflict',
+      });
       return {
         kind: 'done',
         result: await escalateBlocker({
@@ -451,13 +531,20 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
           problemType: 'contract-conflict',
           blockerReason: stage2Conflict.reason,
           errorOutput: stage2Conflict.rawMatch,
-          fingerprint: fingerprintError(stage2Conflict.reason),
+          fingerprint,
         }),
       };
     }
     if (stage2Result.exitCode !== 0) {
+      const message = `Stage 2 Copilot invocation failed: ${stage2Result.stderr.trim() || stage2Result.stdout.trim() || `exit ${stage2Result.exitCode}`}`;
+      await recordStageEvent(ctx, 'error', 'stage.failed', {
+        errorFingerprint: fingerprintError(message),
+        round: state.repairRound,
+        summary: message,
+        error: message,
+      });
       throw new ExternalToolError(
-        `Stage 2 Copilot invocation failed: ${stage2Result.stderr.trim() || stage2Result.stdout.trim() || `exit ${stage2Result.exitCode}`}`,
+        message,
         { command: stage2Result.command, exitCode: stage2Result.exitCode, stderr: stage2Result.stderr },
       );
     }
@@ -485,6 +572,7 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
     });
 
     if (lastVerifyReport.ok && lastAuditReport.ok) {
+      stage2Passed = true;
       break;
     }
 
@@ -492,6 +580,10 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
     const fingerprint = fingerprintError(lastFailureText);
     const sameErrorCount =
       fingerprint === state.lastErrorFingerprint ? (state.sameErrorCount ?? 0) + 1 : 1;
+    const failedGates = [
+      ...(lastVerifyReport.ok ? [] : ['verify']),
+      ...(lastAuditReport.ok ? [] : ['audit']),
+    ];
 
     state.lastErrorFingerprint = fingerprint;
     state.sameErrorCount = sameErrorCount;
@@ -506,11 +598,30 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
     ];
     await persistState();
 
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprint,
+      round: state.repairRound,
+      sameErrorCount,
+      failedGates,
+      summary: summarizeFailure(lastFailureText),
+      error: lastFailureText,
+      verdict: 'failed',
+    });
+
     if (sameErrorCount >= maxConsecutive || state.repairRound >= maxTotalRounds) {
       const reason =
         sameErrorCount >= maxConsecutive
           ? `Circuit breaker tripped after ${sameErrorCount} consecutive identical errors (${fingerprint}).`
           : `Circuit breaker tripped after reaching maximum total repair rounds (${state.repairRound}/${maxTotalRounds}).`;
+      await recordStageEvent(ctx, 'error', 'breaker.tripped', {
+        errorFingerprint: fingerprint,
+        round: state.repairRound,
+        sameErrorCount,
+        failedGates,
+        summary: reason,
+        error: lastFailureText,
+        verdict: 'blocked',
+      });
       return {
         kind: 'done',
         result: await escalateBlocker({
@@ -524,6 +635,13 @@ export async function runStage2(ctx: DeliveryWorkspaceContext): Promise<Stage2Ou
     }
   }
 
+  if (stage2Passed) {
+    await recordStageEvent(ctx, 'info', 'stage.complete', {
+      round: state.repairRound,
+      summary: 'Stage 2 verification passed.',
+      verdict: 'passed',
+    });
+  }
   return { kind: 'continue', lastVerifyReport, lastAuditReport };
 }
 
@@ -551,6 +669,7 @@ export async function runStage3(
   // Stage 3: deterministic evidence + single fresh cross-model read-only Verifier
   state.stage = 'stage-3-verify';
   await persistState();
+  await recordStageEvent(ctx, 'info', 'stage.start');
 
   const evidenceResult = options.runEvidenceFn
     ? await options.runEvidenceFn({
@@ -583,12 +702,20 @@ export async function runStage3(
         });
   if (!evidenceResult.ok) {
     const errorOutput = `Evidence verification failed: ${evidenceResult.manifest.summary.verified}/${evidenceResult.manifest.summary.total} verified, ${evidenceResult.manifest.summary.failed} failed, ${evidenceResult.manifest.summary.unverified} unverified.\n\n${evidenceResult.markdownTable}`;
+    const fingerprint = fingerprintError(errorOutput);
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprint,
+      failedGates: ['evidence'],
+      summary: 'Deterministic AC evidence check did not pass.',
+      error: errorOutput,
+      verdict: 'failed',
+    });
     return escalateBlocker({
       stage: 'stage-3-verify',
       problemType: 'verification-error',
       blockerReason: 'Deterministic AC evidence check did not pass.',
       errorOutput,
-      fingerprint: fingerprintError(errorOutput),
+      fingerprint,
     });
   }
 
@@ -628,13 +755,18 @@ export async function runStage3(
 
   const afterSnapshot = await snapshotWorktreeState(git, worktree.path);
   if (!snapshotsMatch(beforeSnapshot, afterSnapshot)) {
-    throw new TrustBoundaryError(
-      'Read-only Stage 3 verifier modified files in the worktree',
-      {
-        beforeStatus: beforeSnapshot.status,
-        afterStatus: afterSnapshot.status,
-      },
-    );
+    const message = 'Read-only Stage 3 verifier modified files in the worktree';
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprintError(message),
+      failedGates: ['verifier'],
+      summary: message,
+      error: message,
+      verdict: 'trust-boundary-violation',
+    });
+    throw new TrustBoundaryError(message, {
+      beforeStatus: beforeSnapshot.status,
+      afterStatus: afterSnapshot.status,
+    });
   }
 
   if (verifierResult.exitCode !== 0) {
@@ -642,26 +774,56 @@ export async function runStage3(
       verifierResult.stderr.trim() ||
       verifierResult.stdout.trim() ||
       `Verifier exited with code ${verifierResult.exitCode}`;
+    const fingerprint = fingerprintError(errorOutput);
+    await recordStageEvent(ctx, 'error', 'verifier.result', {
+      verdict: 'ERROR',
+      summary: errorOutput,
+      error: errorOutput,
+    });
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprint,
+      failedGates: ['verifier'],
+      summary: 'Stage 3 independent Verifier invocation failed.',
+      error: errorOutput,
+      verdict: 'failed',
+    });
     return escalateBlocker({
       stage: 'stage-3-verify',
       problemType: 'verification-error',
       blockerReason: 'Stage 3 independent Verifier invocation failed.',
       errorOutput,
-      fingerprint: fingerprintError(errorOutput),
+      fingerprint,
     });
   }
 
   const verifierSummary = extractVerifierSummaryFromOutput(verifierResult);
   const verifierVerdict = parseVerifierVerdict(verifierResult);
+  await recordStageEvent(
+    ctx,
+    verifierVerdict === 'CHANGES_REQUESTED' ? 'error' : 'info',
+    'verifier.result',
+    {
+      verdict: verifierVerdict,
+      summary: verifierSummary,
+    },
+  );
   if (verifierVerdict === 'CHANGES_REQUESTED') {
     const errorOutput =
       verifierSummary || 'Independent Stage 3 Verifier requested changes before merge.';
+    const fingerprint = fingerprintError(errorOutput);
+    await recordStageEvent(ctx, 'error', 'stage.failed', {
+      errorFingerprint: fingerprint,
+      failedGates: ['verifier'],
+      summary: 'Independent Stage 3 Verifier returned CHANGES_REQUESTED.',
+      error: errorOutput,
+      verdict: verifierVerdict,
+    });
     return escalateBlocker({
       stage: 'stage-3-verify',
       problemType: 'verification-error',
       blockerReason: 'Independent Stage 3 Verifier returned CHANGES_REQUESTED.',
       errorOutput,
-      fingerprint: fingerprintError(errorOutput),
+      fingerprint,
     });
   }
 
@@ -706,6 +868,10 @@ export async function runStage3(
   state.status = 'succeeded';
   state.prUrl = pr.url;
   await persistState();
+  await recordStageEvent(ctx, 'info', 'stage.complete', {
+    summary: verifierSummary,
+    verdict: verifierVerdict,
+  });
 
   return {
     ok: true,

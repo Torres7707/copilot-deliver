@@ -359,6 +359,14 @@ const DELIVERY_GUARDED_FLAGS: ReadonlyMap<string, ReadonlyMap<string, DeliveryGu
     ]),
   ],
   ['hook-stop', new Map<string, DeliveryGuardMode>([['--cwd', 'protected']])],
+  [
+    'logs',
+    new Map<string, DeliveryGuardMode>([
+      ['--output', 'protected'],
+      ['-o', 'protected'],
+      ['--cwd', 'protected'],
+    ]),
+  ],
 ]);
 
 /** Audited subcommands (the safe set minus the `--version` / `--help` style aliases). */
@@ -401,6 +409,14 @@ export async function checkCopilotDeliverArgs(
       flag = arg;
       target = args[i + 1];
       i += 1;
+    } else if (
+      arg.startsWith('-o') &&
+      arg.length > 2 &&
+      !arg.startsWith('--') &&
+      guardedFlags.has('-o')
+    ) {
+      flag = '-o';
+      target = arg.startsWith('-o=') ? arg.slice(3) : arg.slice(2);
     } else {
       const eqIdx = arg.indexOf('=');
       if (eqIdx !== -1) {

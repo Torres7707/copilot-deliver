@@ -85,6 +85,8 @@ describe('hooks', () => {
       'copilot-deliver --help',
       'copilot-deliver -v',
       'copilot-deliver -h',
+      'copilot-deliver logs',
+      './node_modules/.bin/copilot-deliver logs --json',
       // Read-only test / lint / typecheck / build runners
       'pnpm exec playwright test tests/e2e/orders-console.spec.ts',
       'pnpm test:e2e tests/e2e/orders-console.spec.ts',
@@ -177,6 +179,9 @@ describe('hooks', () => {
       bin + ' watch --once --label ready-for-ai',
       bin + ' watch --json',
       bin + ' hook-stop --run feat-20260101-demo',
+      bin + ' logs',
+      bin + ' logs --json',
+      bin + ' logs --export --output /tmp/diagnostic-report.md',
     ];
 
     for (const command of allowedCommands) {
@@ -201,6 +206,11 @@ describe('hooks', () => {
       bin + ' evidence --output .github/hooks/hooks.json',
       bin + ' evidence --manifest .github/hooks/hooks.json',
       bin + ' verify --canary-file docs/specs/order-export.md',
+      bin + ' logs --output .github/hooks/hooks.json',
+      bin + ' logs -o .github/hooks/hooks.json',
+      bin + ' logs -o.github/hooks/hooks.json',
+      bin + ' logs --cwd .github/hooks',
+      bin + ' logs --cwd=.git',
     ];
 
     for (const command of deniedCommands) {

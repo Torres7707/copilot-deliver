@@ -11,6 +11,7 @@ import {
   getStopSignalPath,
 } from '../core/checkpoint-schema.js';
 import { DEFAULT_CONFIG_FILENAME, DEFAULT_RUNNER_CONFIG, loadConfig } from '../core/config.js';
+import { markDiagnosticErrorRecorded, recordDiagnosticEvent } from '../core/diagnostics.js';
 import { type RunStage, listRunStates } from '../core/run-state.js';
 import { readOptionalStdin } from './stdin.js';
 
@@ -215,7 +216,16 @@ export async function runHookStop(options: HookStopOptions = {}): Promise<HookSt
   let session: ResolvedActiveSession | null;
   try {
     session = await resolveActiveSession(cwd, options.runId, env);
-  } catch {
+  } catch (err) {
+    await recordDiagnosticEvent({
+      cwd,
+      level: 'error',
+      event: 'hook-stop.error',
+      command: 'hook-stop',
+      argv: ['hook-stop'],
+      error: err,
+      summary: 'Unable to resolve active runId; skipped stop signal.',
+    });
     return {
       ok: true,
       skipped: true,
@@ -248,13 +258,24 @@ export async function runHookStop(options: HookStopOptions = {}): Promise<HookSt
 
   const targetPath = getStopSignalPath(session.targetCwd, session.runId);
   const dir = path.dirname(targetPath);
-  await mkdir(dir, { recursive: true });
   const tmpPath = path.join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);
   try {
+    await mkdir(dir, { recursive: true });
     await writeFile(tmpPath, `${JSON.stringify(signal, null, 2)}\n`, 'utf8');
     await rename(tmpPath, targetPath);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => undefined);
+    await recordDiagnosticEvent({
+      cwd,
+      level: 'error',
+      event: 'hook-stop.error',
+      command: 'hook-stop',
+      argv: ['hook-stop'],
+      runId: session.runId,
+      error: err,
+      summary: 'Failed to write stop signal.',
+    });
+    markDiagnosticErrorRecorded(err);
     throw err;
   }
 

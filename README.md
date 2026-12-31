@@ -226,7 +226,7 @@ copilot-deliver run #42 --driver copilot-cli
 copilot-deliver watch --once --label ready-for-ai
 ```
 
-## CLI Command Reference (10 Commands)
+## CLI Command Reference (11 Commands)
 
 | Command | Description | Key Options / Exit Codes |
 | --- | --- | --- |
@@ -240,6 +240,26 @@ copilot-deliver watch --once --label ready-for-ai
 | `hook-stop` | Write `.copilot-deliver/signals/<runId>.stop.json` if a runner is active; silent skip otherwise | `--cwd`, `--run`, `--json` (**always exits `0`**) |
 | `hook-pre-tool` | Enforce VS Code `PreToolUse` policy for protected paths, `.env*`, and shell mutations | `--cwd`, `--tool`, `--path`, `--command`, `--json` (`0` allow / `2` deny) |
 | `checkpoint` | Record stage receipt and enforce standalone 3-round identical-error circuit breaker | `--run`, `--stage`, `--status`, `--summary`, `--error`, `--error-file`, `--reason`, `--spec`, `--branch`, `--max-rounds`, `--cwd`, `--json` (`0` ok / `3` breaker tripped) |
+| `logs` | Show redacted CLI, error, or hook log entries, or export a GitHub-Issue-ready diagnostic report | `--cwd`, `--errors`, `--hooks`, `--limit`, `--json`, `--export`, `-o, --output` |
+
+## Diagnostic Logging
+
+`copilot-deliver` writes local, redacted JSONL diagnostics under `.copilot-deliver/`:
+
+```text
+.copilot-deliver/
+  logs/
+    cli.jsonl          # CLI lifecycle, runner stages, checkpoint, and hook-stop events
+    errors.jsonl       # Error-only mirror (also rotated as errors.jsonl.1)
+  hooks/
+    pre-tool.jsonl     # Sanitized preToolUse audit decisions (also rotated as pre-tool.jsonl.1)
+```
+
+Logging is enabled automatically when `.copilot-deliver.json` or a `.copilot-deliver/` directory exists. Set `COPILOT_DELIVER_LOG=1` (or `true`) to opt in without a marker, or `COPILOT_DELIVER_LOG=0` (or `false`) to disable diagnostic logging completely. Every log file rotates at 5 MB by renaming `<file>.jsonl` to `<file>.jsonl.1` and replacing the previous backup.
+
+All diagnostic entries redact secret `.env*` references (while keeping `.env.example`), inline secret assignments, `Bearer`/`Basic` credentials, webhook URLs, and runtime values of `COPILOT_DELIVER_DENY_WEBHOOK`, `GITHUB_TOKEN`, `GH_TOKEN`, and `NPM_TOKEN`; patch bodies and raw tool arguments are dropped. Logging is best-effort and silently ignores filesystem failures, so it never changes command exit codes, `stdout`, or `stderr` (except for a single diagnostic hint line on non-JSON failures).
+
+Use `copilot-deliver logs` to inspect the latest CLI timeline, `--errors` for error entries, or `--hooks` for pre-tool hook interceptions (denials are highlighted). `copilot-deliver logs --export` generates a GitHub-Issue-ready Markdown report with environment metadata, a redacted `.copilot-deliver.json` summary, recent errors, CLI timeline, and hook interceptions, with home directories anonymized to `~/...`; pass `-o <path>` to write the report (or JSON/text output) to a file.
 
 ## Scaffolded Layout (17 Managed Files)
 

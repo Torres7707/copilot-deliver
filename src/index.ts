@@ -15,6 +15,8 @@ export * from './core/runtime-adapter.js';
 export * from './core/github-client.js';
 export * from './core/blocked.js';
 export * from './core/run-state.js';
+export * from './core/redaction.js';
+export * from './core/diagnostics.js';
 
 export * from './doctor/index.js';
 export * from './init/index.js';
@@ -74,4 +76,5 @@ export {
   type DraftBlockedPrBodyInput,
   type PrBodyInput,
 } from './runner/index.js';
+export * from './logs/index.js';
 export { createProgram, runCli } from './cli/index.js';

@@ -17,6 +17,7 @@ import {
   type DriverType,
   DriverTypeSchema,
 } from '../core/config.js';
+import { DIAGNOSTIC_ERROR_HINT, isDiagnosticErrorRecorded, recordDiagnosticEvent } from '../core/diagnostics.js';
 import { ConfigError, CopilotDeliverError } from '../core/errors.js';
 import { runDoctor } from '../doctor/index.js';
 import {
@@ -26,6 +27,7 @@ import {
 } from '../evidence/index.js';
 import { runCheckpoint, runHookPreTool, runHookStop } from '../hooks/index.js';
 import { runInit } from '../init/index.js';
+import { formatLogsText, runLogs } from '../logs/index.js';
 import { runDelivery, runWatch } from '../runner/index.js';
 import { runVerify } from '../verify/index.js';
 import { z } from 'zod';
@@ -135,6 +137,131 @@ function writeError(err: unknown, asJson: boolean): void {
 
 function hasJsonFlag(argv: readonly string[]): boolean {
   return argv.includes('--json');
+}
+
+const TRACKED_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'init',
+  'doctor',
+  'verify',
+  'audit',
+  'evidence',
+  'checkpoint',
+  'run',
+  'watch',
+  'hook-stop',
+  'logs',
+]);
+
+const CLI_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--config',
+  '--base',
+  '--head',
+  '--mode',
+  '--canary-file',
+  '--spec',
+  '--playwright-report',
+  '--axe-report',
+  '--test-report',
+  '--vitest-report',
+  '--coverage-report',
+  '--output',
+  '-o',
+  '--commit-sha',
+  '--manifest',
+  '--resume',
+  '--answer',
+  '--driver',
+  '--interval',
+  '--label',
+  '--specs-dir',
+  '--run',
+  '--stage',
+  '--status',
+  '--summary',
+  '--questions-json',
+  '--questions-file',
+  '--reason',
+  '--verifier-summary',
+  '--error',
+  '--error-file',
+  '--branch',
+  '--max-rounds',
+  '--limit',
+  '--tool',
+  '--path',
+  '--command',
+  '--contract',
+]);
+
+function stripLeadingNodeEntries(argv: readonly string[]): string[] {
+  if (argv.length >= 2) {
+    const first = argv[0] ?? '';
+    const second = argv[1] ?? '';
+    const basename = first.replaceAll('\\', '/').split('/').pop()?.toLowerCase() ?? '';
+    const isNode =
+      basename === 'node' || basename === 'node.exe' || first === process.execPath;
+    if (isNode && second.length > 0 && !second.startsWith('-')) {
+      return argv.slice(2);
+    }
+  }
+  return [...argv];
+}
+
+export interface CliInvocationInfo {
+  subcommand?: string;
+  cwd?: string;
+  helpOrVersion: boolean;
+}
+
+export function extractCliInvocation(argv: readonly string[]): CliInvocationInfo {
+  const args = stripLeadingNodeEntries(argv);
+  let subcommand: string | undefined;
+  let cwd: string | undefined;
+  let helpOrVersion = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index];
+    if (token === undefined) {
+      continue;
+    }
+    if (
+      token === '--version' ||
+      token === '-v' ||
+      ((token === '--help' || token === '-h') && subcommand === undefined)
+    ) {
+      helpOrVersion = true;
+      continue;
+    }
+    if (token === '--cwd') {
+      const next = args[index + 1];
+      if (next !== undefined) {
+        cwd = next;
+        index += 1;
+      }
+      continue;
+    }
+    if (token.startsWith('--cwd=')) {
+      cwd = token.slice('--cwd='.length);
+      continue;
+    }
+    if (token.startsWith('-')) {
+      if (
+        subcommand === undefined &&
+        !token.includes('=') &&
+        CLI_VALUE_FLAGS.has(token)
+      ) {
+        index += 1;
+      }
+      continue;
+    }
+    if (subcommand === undefined) {
+      subcommand = token.toLowerCase();
+    }
+  }
+  return {
+    ...(subcommand !== undefined ? { subcommand } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    helpOrVersion,
+  };
 }
 
 export function createProgram(): Command {
@@ -510,6 +637,17 @@ export function createProgram(): Command {
           process.stdout.write(`Recorded stop signal: ${result.path}\n`);
         }
       } catch (err) {
+        if (!isDiagnosticErrorRecorded(err)) {
+          await recordDiagnosticEvent({
+            cwd: opts.cwd ?? process.cwd(),
+            level: 'error',
+            event: 'hook-stop.error',
+            command: 'hook-stop',
+            argv: ['hook-stop'],
+            error: err,
+            summary: err instanceof Error ? err.message : String(err),
+          });
+        }
         if (opts.json) {
           const message = err instanceof Error ? err.message : String(err);
           writeJson({ ok: true, skipped: true, reason: message });
@@ -615,6 +753,49 @@ export function createProgram(): Command {
       },
     );
 
+  program
+    .command('logs')
+    .description('Show or export redacted diagnostic logs')
+    .option('--cwd <dir>', 'Repository directory')
+    .option('--errors', 'Show recent error log entries')
+    .option('--hooks', 'Show recent pre-tool hook interceptions')
+    .option('--limit <n>', 'Maximum number of entries to show (default: 30)', '30')
+    .option('--json', 'Output JSON report')
+    .option('--export', 'Generate a redacted GitHub-Issue-ready Markdown report')
+    .option('-o, --output <path>', 'Write output to a file')
+    .action(
+      async (opts: {
+        cwd?: string;
+        errors?: boolean;
+        hooks?: boolean;
+        limit?: string;
+        json?: boolean;
+        export?: boolean;
+        output?: string;
+      }) => {
+        const limit = opts.limit !== undefined ? parsePositiveInt(opts.limit, '--limit') : 30;
+        const result = await runLogs({
+          cwd: opts.cwd,
+          errors: opts.errors,
+          hooks: opts.hooks,
+          limit,
+          json: opts.json,
+          export: opts.export,
+          output: opts.output,
+        });
+        if (!opts.output) {
+          if (opts.export) {
+            process.stdout.write(result.report ?? '');
+          } else if (opts.json) {
+            writeJson(result);
+          } else {
+            process.stdout.write(formatLogsText(result.kind, result.entries));
+          }
+        }
+        setExitCode(0);
+      },
+    );
+
   // Expose computed exit code for runCli without mutating Commander internals.
   Object.defineProperty(program, '__copilotDeliverExitCode', {
     get: () => exitCode,
@@ -632,6 +813,25 @@ function readProgramExitCode(program: Command): number {
 export async function runCli(argv: string[] = process.argv): Promise<number> {
   const program = createProgram();
   const asJson = hasJsonFlag(argv);
+  const invocation = extractCliInvocation(argv);
+  const subcommand = invocation.subcommand;
+  const trackingCwd = invocation.cwd ?? process.cwd();
+  const shouldTrack =
+    subcommand !== undefined &&
+    TRACKED_SUBCOMMANDS.has(subcommand) &&
+    !invocation.helpOrVersion;
+  const startedAt = Date.now();
+  let errorWritten = false;
+
+  if (shouldTrack) {
+    await recordDiagnosticEvent({
+      cwd: trackingCwd,
+      level: 'info',
+      event: 'cli.start',
+      command: subcommand,
+      argv,
+    });
+  }
 
   if (asJson) {
     program.configureOutput({
@@ -641,20 +841,72 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
     });
   }
 
+  let exitCode = 0;
   try {
     await program.parseAsync(argv);
-    return readProgramExitCode(program);
+    exitCode = readProgramExitCode(program);
   } catch (err) {
     if (err instanceof CommanderError) {
       if (err.exitCode === 0) {
-        return 0;
+        exitCode = 0;
+      } else {
+        if (asJson) {
+          writeError(new ConfigError(err.message), true);
+        }
+        exitCode = err.exitCode || 1;
+        if (shouldTrack) {
+          const recorded = await recordDiagnosticEvent({
+            cwd: trackingCwd,
+            level: 'error',
+            event: 'cli.error',
+            command: subcommand,
+            argv,
+            exitCode,
+            error: err,
+          });
+          if (recorded.errorWritten) {
+            errorWritten = true;
+          }
+        }
       }
-      if (asJson) {
-        writeError(new ConfigError(err.message), true);
+    } else {
+      writeError(err, asJson);
+      exitCode = 1;
+      if (shouldTrack) {
+        const recorded = await recordDiagnosticEvent({
+          cwd: trackingCwd,
+          level: 'error',
+          event: 'cli.error',
+          command: subcommand,
+          argv,
+          exitCode,
+          error: err,
+          ...(err instanceof CopilotDeliverError ? { summary: err.message } : {}),
+        });
+        if (recorded.errorWritten) {
+          errorWritten = true;
+        }
       }
-      return err.exitCode || 1;
     }
-    writeError(err, asJson);
-    return 1;
   }
+
+  if (shouldTrack) {
+    const finished = await recordDiagnosticEvent({
+      cwd: trackingCwd,
+      level: exitCode === 0 ? 'info' : 'error',
+      event: 'cli.finish',
+      command: subcommand,
+      argv,
+      exitCode,
+      durationMs: Date.now() - startedAt,
+    });
+    if (finished.errorWritten) {
+      errorWritten = true;
+    }
+    if (!asJson && exitCode !== 0 && subcommand !== 'hook-pre-tool' && errorWritten) {
+      process.stderr.write(`${DIAGNOSTIC_ERROR_HINT}\n`);
+    }
+  }
+
+  return exitCode;
 }
