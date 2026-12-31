@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { runHookPreTool } from '../../src/hooks/index.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +8,36 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await cleanupTempDirs();
 });
+
+async function createDeliveryRepoWithOriginMain(): Promise<string> {
+  const { NodeCommandRunner } = await import('../../src/core/exec.js');
+  const { ExecGitClient } = await import('../../src/core/git.js');
+  const runner = new NodeCommandRunner();
+  const git = new ExecGitClient(runner);
+
+  const repo = await makeTempDir();
+  await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+  await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+  await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+  await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+  await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+  await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export\n', 'utf8');
+  await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+  await writeFile(path.join(repo, 'tests', 'e2e', 'helpers.ts'), 'export {};\n', 'utf8');
+  await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}\n', 'utf8');
+  await writeFile(path.join(repo, '.env.example'), 'EXAMPLE=1\n', 'utf8');
+  await git.addAllAndCommit(repo, 'base');
+  await runner.run('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+  await runner.run('git', ['checkout', '-b', 'feat/order-export'], { cwd: repo });
+  return repo;
+}
+
+function blockedCheckoutOrSwitchReason(subcommand: 'checkout' | 'switch'): string {
+  return `Blocked mutating "git ${subcommand}" inside agent tool execution (switching branches, passing a start-point, or restoring files is disallowed; only creating a new branch from HEAD with "git checkout -b <new-branch>" or "git switch -c <new-branch>" is allowed).`;
+}
 
 describe('hooks', () => {
   it('runHookPreTool allows full Stage 0-3 safe command workflow matrix in a git repo', async () => {
@@ -333,4 +363,190 @@ describe('hooks', () => {
     expect(res.exitCode).toBe(2);
     expect(res.stderr.length).toBeGreaterThan(0);
   });
+
+  it('runHookPreTool allows creating a new branch from HEAD with git checkout -b and git switch -c', async () => {
+    const repo = await createDeliveryRepoWithOriginMain();
+
+    const allowedCommands = [
+      'git checkout -b feat/order-export',
+      'git checkout -q -b feat/order-export',
+      'git checkout --quiet -b feat/order-export',
+      'git switch -c feat/order-export',
+      'git switch -q -c feat/order-export',
+      'git switch --quiet --create feat/order-export',
+      'git switch -q --create=feat/order-export',
+      'git switch --create=feat/order-export',
+    ];
+
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected allow for: ${command} (reason: ${res.reason})`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${command}`).toBe(0);
+      expect(res.stderr, `expected empty stderr for: ${command}`).toBe('');
+    }
+  });
+
+  it('runHookPreTool denies unsafe checkout and switch forms with an actionable single-line reason', async () => {
+    const repo = await createDeliveryRepoWithOriginMain();
+
+    const deniedCommands: Array<{ command: string; subcommand: 'checkout' | 'switch' }> = [
+      { command: 'git checkout feat/order-export-csv', subcommand: 'checkout' },
+      { command: 'git checkout -b feat/x origin/main', subcommand: 'checkout' },
+      { command: 'git checkout -B feat/x', subcommand: 'checkout' },
+      { command: 'git checkout -- tests/e2e/orders-console.spec.ts', subcommand: 'checkout' },
+      { command: 'git switch main', subcommand: 'switch' },
+      { command: 'git switch -C feat/x', subcommand: 'switch' },
+      { command: 'git checkout -b main', subcommand: 'checkout' },
+      { command: 'git -C /tmp checkout -b feat/x', subcommand: 'checkout' },
+    ];
+
+    for (const { command, subcommand } of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected deny for: ${command} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${command}`).toBe(2);
+      expect(res.stderr, `expected actionable reason for: ${command}`).toContain(
+        blockedCheckoutOrSwitchReason(subcommand),
+      );
+      expect(res.stderr, `expected single-line stderr for: ${command}`).not.toMatch(/[\r\n]/);
+    }
+
+    // A protected-path branch name stays blocked, at minimum by the protected-path rule.
+    const protectedBranch = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command: 'git checkout -b docs/specs/foo',
+    });
+    expect(protectedBranch.decision, 'expected deny for protected branch name').toBe('deny');
+    expect(protectedBranch.exitCode).toBe(2);
+    expect(protectedBranch.stderr.length).toBeGreaterThan(0);
+    expect(protectedBranch.stderr).not.toMatch(/[\r\n]/);
+  }, 20000);
+
+  it('runHookPreTool allows git add --dry-run/-n for new tests/e2e specs and reports differentiated deny reasons', async () => {
+    const repo = await createDeliveryRepoWithOriginMain();
+    const newSpecRel = 'tests/e2e/order-export.spec.ts';
+    const newSpecAbs = path.join(repo, newSpecRel);
+    const existingSpecRel = 'tests/e2e/orders-console.spec.ts';
+    const existingSpecAbs = path.join(repo, existingSpecRel);
+    const notOnDiskMessage = `Blocked "git add" targeting "${newSpecRel}": file does not exist on disk yet (create the new tests/e2e/ test file first, or use "git add --dry-run" to probe; staging deletions or modifying tests that already exist on the base ref is blocked).`;
+    const existsAtBaseMessage = `Blocked "git add" targeting existing protected test "${existingSpecRel}" (matched "tests/e2e/"; modifying or deleting tests that already exist on the base ref is blocked).`;
+
+    // Before creating the new spec on disk, dry-run probing is allowed.
+    for (const command of [
+      `git add --dry-run ${newSpecRel}`,
+      `git add -n ${newSpecRel}`,
+      `git add -n -- ${newSpecRel}`,
+    ]) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected allow for: ${command} (reason: ${res.reason})`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${command}`).toBe(0);
+      expect(res.stderr, `expected empty stderr for: ${command}`).toBe('');
+    }
+
+    // Real git add of a not-yet-created spec is denied with the not-on-disk reason.
+    let res = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command: `git add ${newSpecRel}`,
+    });
+    expect(res.decision, `expected deny for real git add (reason: ${res.reason})`).toBe('deny');
+    expect(res.exitCode).toBe(2);
+    expect(res.stderr).toContain(notOnDiskMessage);
+    expect(res.stderr).not.toMatch(/[\r\n]/);
+
+    // --dry-run must never leak into git commit pathspec validation.
+    for (const command of [
+      `git commit -m "msg" ${newSpecRel}`,
+      `git commit --dry-run -m "msg" ${newSpecRel}`,
+    ]) {
+      const commitRes = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(commitRes.decision, `expected deny for: ${command} (reason: ${commitRes.reason})`).toBe('deny');
+      expect(commitRes.exitCode, `expected exit 2 for: ${command}`).toBe(2);
+    }
+
+    // After creating the file on disk, both real git add and dry-run are allowed.
+    await writeFile(newSpecAbs, "test('exports csv', () => {});\n", 'utf8');
+    for (const command of [`git add ${newSpecRel}`, `git add --dry-run ${newSpecRel}`]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected allow after creation for: ${command} (reason: ${res.reason})`).toBe('allow');
+      expect(res.exitCode).toBe(0);
+      expect(res.stderr).toBe('');
+    }
+
+    // A base-ref protected e2e test stays denied on disk and after deletion.
+    for (const command of [
+      `git add ${existingSpecRel}`,
+      `git add --dry-run ${existingSpecRel}`,
+      `git add -n ${existingSpecRel}`,
+    ]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected deny for: ${command} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode).toBe(2);
+      expect(res.stderr).toContain(existsAtBaseMessage);
+      expect(res.stderr).not.toMatch(/[\r\n]/);
+    }
+
+    await rm(existingSpecAbs);
+    for (const command of [
+      `git add ${existingSpecRel}`,
+      `git add --dry-run ${existingSpecRel}`,
+      `git add -n ${existingSpecRel}`,
+    ]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected deny after deletion for: ${command} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode).toBe(2);
+      expect(res.stderr).toContain(existsAtBaseMessage);
+      expect(res.stderr).not.toMatch(/[\r\n]/);
+    }
+  }, 20000);
+
+  it('runHookPreTool denies dry-run git add for non-e2e protected paths and keeps the .env redline intact', async () => {
+    const repo = await createDeliveryRepoWithOriginMain();
+
+    const protectedDenied = [
+      'git add --dry-run docs/specs/order-export.md',
+      'git add --dry-run docs/specs/brand-new.md',
+      'git add -n .github/hooks/hooks.json',
+      'git add --dry-run .github/hooks/new.json',
+      'git add --dry-run tests/e2e/helpers.ts',
+      'git add --dry-run tests/e2e/new-helper.ts',
+    ];
+    for (const command of protectedDenied) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected deny for: ${command} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${command}`).toBe(2);
+      expect(res.stderr, `expected general protected-path reason for: ${command}`).toContain(
+        'targeting protected path or ancestor',
+      );
+      expect(res.stderr, `must not report not-on-disk for: ${command}`).not.toContain(
+        'file does not exist on disk yet',
+      );
+      expect(res.stderr).not.toMatch(/[\r\n]/);
+    }
+
+    const envDenied = [
+      'ls -a .env*',
+      'ls -la .env.*',
+      'cat .env',
+      'cat .env.local',
+      'git add --dry-run .env',
+      'git checkout -b .env',
+    ];
+    for (const command of envDenied) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected deny for: ${command} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${command}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${command}`).toBeGreaterThan(0);
+      expect(res.stderr, `expected single-line stderr for: ${command}`).not.toMatch(/[\r\n]/);
+    }
+
+    const envExample = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command: 'cat .env.example',
+    });
+    expect(envExample.decision, `expected allow for .env.example (reason: ${envExample.reason})`).toBe('allow');
+    expect(envExample.exitCode).toBe(0);
+    expect(envExample.stderr).toBe('');
+  }, 20000);
 });

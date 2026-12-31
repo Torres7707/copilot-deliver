@@ -1234,4 +1234,47 @@ describe('unit test runner detection (evidence.unit)', () => {
       expect(config.evidence.unit.coverageThresholds).toEqual(testCase.expected.coverageThresholds);
     }
   });
+
+  it('documents HEAD-based branch creation and new tests/e2e git add dry-run probing in delivery templates', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({ name: 'branch-guidance-app' }),
+      'utf8',
+    );
+
+    const result = await runInit({ cwd, yes: true });
+    expect(result.ok).toBe(true);
+
+    const docs = [
+      { label: 'deliver.agent.md', file: path.join(cwd, '.github', 'agents', 'deliver.agent.md') },
+      {
+        label: 'deliver/SKILL.md',
+        file: path.join(cwd, '.github', 'skills', 'deliver', 'SKILL.md'),
+      },
+      {
+        label: 'deliver-implement-guard/SKILL.md',
+        file: path.join(cwd, '.github', 'skills', 'deliver-implement-guard', 'SKILL.md'),
+      },
+    ];
+
+    for (const doc of docs) {
+      const content = await readFile(doc.file, 'utf8');
+      expect(content, `${doc.label} should mention creating a branch from HEAD`).toMatch(
+        /from `HEAD`/i,
+      );
+      expect(content, `${doc.label} should show git switch -c`).toContain('git switch -c');
+      expect(content, `${doc.label} should show git checkout -b`).toContain('git checkout -b');
+      expect(content, `${doc.label} should mention tests/e2e/`).toContain('tests/e2e/');
+      expect(content, `${doc.label} should show git add --dry-run`).toContain(
+        'git add --dry-run',
+      );
+      expect(content, `${doc.label} should mention iterative editing of new e2e tests`).toContain(
+        'iteratively edited',
+      );
+      expect(content, `${doc.label} should mention base ref test protection`).toContain(
+        'base ref',
+      );
+    }
+  });
 });

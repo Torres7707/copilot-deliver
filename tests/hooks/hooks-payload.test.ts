@@ -191,6 +191,11 @@ describe('hooks', () => {
     // Denied cases: existing file, HEAD-only file, delete/remove/unlink tools, update/delete/move patch, non-test, redline, escape symlink
     const outsideDir = await makeTempDir();
     await symlink(outsideDir, path.join(repo, 'tests', 'e2e', 'escape'));
+    await writeFile(path.join(repo, 'tests', 'e2e', 'order-export.spec.ts'), 'export {};\n', 'utf8');
+    await symlink(
+      path.join(repo, 'tests', 'e2e', 'order-export.spec.ts'),
+      path.join(repo, 'tests', 'e2e', 'symlink.spec.ts'),
+    );
 
     const deniedCases = [
       { label: 'existing on disk', tool: 'write_file', path: 'tests/e2e/existing.spec.ts' },
@@ -201,7 +206,7 @@ describe('hooks', () => {
       {
         label: 'patch Update File',
         tool: 'apply_patch',
-        input: { patch: '*** Begin Patch\n*** Update File: tests/e2e/new.spec.ts\n*** End Patch' },
+        input: { patch: '*** Begin Patch\n*** Update File: tests/e2e/existing.spec.ts\n*** End Patch' },
       },
       {
         label: 'patch Delete File',
@@ -216,8 +221,22 @@ describe('hooks', () => {
       {
         label: 'unified diff --- a/',
         tool: 'apply_patch',
-        input: { diff: '--- a/tests/e2e/new.spec.ts\n+++ b/tests/e2e/new.spec.ts\n' },
+        input: { diff: '--- a/tests/e2e/existing.spec.ts\n+++ b/tests/e2e/existing.spec.ts\n' },
       },
+      {
+        label: 'unified diff deletion',
+        tool: 'apply_patch',
+        input: { diff: '--- a/tests/e2e/new.spec.ts\n+++ /dev/null\n' },
+      },
+      {
+        label: 'patch Move out of tests/e2e',
+        tool: 'apply_patch',
+        input: {
+          patch:
+            '*** Begin Patch\n*** Update File: tests/e2e/new.spec.ts\n*** Move to: src/moved.ts\n*** End Patch',
+        },
+      },
+      { label: 'symlink file target', tool: 'write_file', path: 'tests/e2e/symlink.spec.ts' },
       { label: 'non-test helper', tool: 'write_file', path: 'tests/e2e/helpers.ts' },
       { label: 'redline config', tool: 'write_file', path: 'playwright.config.ts' },
       { label: 'symlink escape', tool: 'write_file', path: 'tests/e2e/escape/out.spec.ts' },
@@ -233,6 +252,380 @@ describe('hooks', () => {
       expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
     }
   });
+
+  it('runHookPreTool allows iterative editing of a newly created tests/e2e spec while protecting base-ref tests', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+    await runner.run('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+
+    const newSpecPath = 'tests/e2e/order-export.spec.ts';
+    const newSpecAbs = path.join(repo, newSpecPath);
+    await writeFile(newSpecAbs, "test('order export', () => {});\n", 'utf8');
+
+    const iterativeEditCalls: Array<{
+      label: string;
+      options: Parameters<typeof runHookPreTool>[0];
+    }> = [
+      { label: 'edit_file new e2e', options: { cwd: repo, tool: 'edit_file', path: newSpecPath } },
+      {
+        label: 'edit toolArgs object new e2e',
+        options: {
+          cwd: repo,
+          stdinText: JSON.stringify({ toolName: 'edit', toolArgs: { path: newSpecPath } }),
+        },
+      },
+      {
+        label: 'edit toolArgs string new e2e',
+        options: {
+          cwd: repo,
+          stdinText: JSON.stringify({
+            toolName: 'edit',
+            toolArgs: JSON.stringify({ path: newSpecPath }),
+          }),
+        },
+      },
+      {
+        label: 'write_file new e2e',
+        options: { cwd: repo, tool: 'write_file', path: newSpecPath },
+      },
+      {
+        label: 'apply_patch Update File new e2e',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            patch:
+              '*** Begin Patch\n*** Update File: tests/e2e/order-export.spec.ts\n@@\n-test("old", () => {});\n+test("order export", () => {});\n*** End Patch',
+          },
+        },
+      },
+      {
+        label: 'apply_patch unified diff update new e2e',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            diff:
+              '--- a/tests/e2e/order-export.spec.ts\n+++ b/tests/e2e/order-export.spec.ts\n@@ -1 +1 @@\n-test("old", () => {});\n+test("order export", () => {});',
+          },
+        },
+      },
+    ];
+
+    // Case A: untracked new spec on disk.
+    for (const tc of iterativeEditCalls) {
+      const res = await runHookPreTool(tc.options);
+      expect(res.decision, `expected allow for: ${tc.label} (reason: ${res.reason})`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${tc.label}`).toBe(0);
+      expect(res.stderr, `expected empty stderr for: ${tc.label}`).toBe('');
+    }
+
+    // Case B: new spec committed on a feature branch ahead of main.
+    await runner.run('git', ['checkout', '-b', 'feat/order-export-gui-v2'], { cwd: repo });
+    await git.addAllAndCommit(repo, 'feat: add order export acceptance test');
+
+    for (const tc of iterativeEditCalls) {
+      const res = await runHookPreTool(tc.options);
+      expect(
+        res.decision,
+        `expected allow on feature branch for: ${tc.label} (reason: ${res.reason})`,
+      ).toBe('allow');
+      expect(res.exitCode, `expected exit 0 on feature branch for: ${tc.label}`).toBe(0);
+      expect(res.stderr, `expected empty stderr on feature branch for: ${tc.label}`).toBe('');
+    }
+
+    const deniedCalls: Array<{
+      label: string;
+      options: Parameters<typeof runHookPreTool>[0];
+    }> = [
+      {
+        label: 'edit existing base test',
+        options: { cwd: repo, tool: 'edit_file', path: 'tests/e2e/existing.spec.ts' },
+      },
+      {
+        label: 'write existing base test',
+        options: { cwd: repo, tool: 'write_file', path: 'tests/e2e/existing.spec.ts' },
+      },
+      {
+        label: 'apply_patch Update existing base test',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            patch:
+              '*** Begin Patch\n*** Update File: tests/e2e/existing.spec.ts\n@@\n-export {};\n+export {};\n*** End Patch',
+          },
+        },
+      },
+      {
+        label: 'apply_patch Delete existing base test',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            patch: '*** Begin Patch\n*** Delete File: tests/e2e/existing.spec.ts\n*** End Patch',
+          },
+        },
+      },
+      {
+        label: 'unified diff delete existing base test',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: { diff: '--- a/tests/e2e/existing.spec.ts\n+++ /dev/null\n' },
+        },
+      },
+      {
+        label: 'delete_file new spec',
+        options: { cwd: repo, tool: 'delete_file', path: newSpecPath },
+      },
+      {
+        label: 'apply_patch Delete new spec',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            patch: '*** Begin Patch\n*** Delete File: tests/e2e/order-export.spec.ts\n*** End Patch',
+          },
+        },
+      },
+      {
+        label: 'apply_patch Move new spec out of tests/e2e',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            patch:
+              '*** Begin Patch\n*** Update File: tests/e2e/order-export.spec.ts\n*** Move to: src/moved.ts\n*** End Patch',
+          },
+        },
+      },
+      {
+        label: 'unified diff delete new spec',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: { diff: '--- a/tests/e2e/order-export.spec.ts\n+++ /dev/null\n' },
+        },
+      },
+    ];
+
+    for (const tc of deniedCalls) {
+      const res = await runHookPreTool(tc.options);
+      expect(res.decision, `expected deny for: ${tc.label} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${tc.label}`).toBeGreaterThan(0);
+      expect(res.stderr, `expected single-line stderr for: ${tc.label}`).not.toMatch(/[\r\n]/);
+    }
+
+    // Case C: non-git directory falls back to creation-only.
+    const nonGitDir = await makeTempDir();
+    await mkdir(path.join(nonGitDir, 'tests', 'e2e'), { recursive: true });
+    const nonGitNewSpec = 'tests/e2e/new.spec.ts';
+    let res = await runHookPreTool({
+      cwd: nonGitDir,
+      tool: 'write_file',
+      path: nonGitNewSpec,
+    });
+    expect(res.decision, `expected allow for creation in non-git dir (reason: ${res.reason})`).toBe(
+      'allow',
+    );
+    expect(res.exitCode).toBe(0);
+    expect(res.stderr).toBe('');
+
+    await writeFile(path.join(nonGitDir, nonGitNewSpec), 'export {};\n', 'utf8');
+    res = await runHookPreTool({
+      cwd: nonGitDir,
+      tool: 'edit_file',
+      path: nonGitNewSpec,
+    });
+    expect(res.decision, `expected deny for edit in non-git dir (reason: ${res.reason})`).toBe(
+      'deny',
+    );
+    expect(res.exitCode).toBe(2);
+    expect(res.stderr.length).toBeGreaterThan(0);
+    expect(res.stderr).not.toMatch(/[\r\n]/);
+  }, 20000);
+
+  it('runHookPreTool decodes Git C-style quoted paths in patch diffs for new and base-ref e2e tests', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing test.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+    await runner.run('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+
+    await writeFile(
+      path.join(repo, 'tests', 'e2e', 'new test.spec.ts'),
+      'export {};\n',
+      'utf8',
+    );
+
+    const deniedDiffs: Array<{ label: string; diff: string }> = [
+      {
+        label: 'quoted delete with diff --git',
+        diff:
+          'diff --git "a/tests/e2e/new test.spec.ts" "b/tests/e2e/new test.spec.ts"\ndeleted file mode 100644\n--- "a/tests/e2e/new test.spec.ts"\n+++ /dev/null\n',
+      },
+      {
+        label: 'quoted delete without diff --git',
+        diff: '--- "a/tests/e2e/new test.spec.ts"\n+++ /dev/null\n',
+      },
+      {
+        label: 'quoted rename diff',
+        diff:
+          'diff --git "a/tests/e2e/new test.spec.ts" "b/src/moved test.ts"\nrename from "tests/e2e/new test.spec.ts"\nrename to "src/moved test.ts"\n',
+      },
+      {
+        label: 'quoted octal-escaped delete diff',
+        diff:
+          'diff --git "a/tests/e2e/new\\040test.spec.ts" "b/tests/e2e/new\\040test.spec.ts"\ndeleted file mode 100644\n--- "a/tests/e2e/new\\040test.spec.ts"\n+++ /dev/null\n',
+      },
+      {
+        label: 'quoted non-delete update of base-ref file with spaces',
+        diff:
+          'diff --git "a/tests/e2e/existing test.spec.ts" "b/tests/e2e/existing test.spec.ts"\n--- "a/tests/e2e/existing test.spec.ts"\n+++ "b/tests/e2e/existing test.spec.ts"\n@@ -1 +1 @@\n-export {};\n+export {}; // edited\n',
+      },
+    ];
+
+    for (const tc of deniedDiffs) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        tool: 'apply_patch',
+        input: { diff: tc.diff },
+      });
+      expect(res.decision, `expected deny for: ${tc.label} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${tc.label}`).toBeGreaterThan(0);
+    }
+
+    const allowedUpdate = await runHookPreTool({
+      cwd: repo,
+      tool: 'apply_patch',
+      input: {
+        diff:
+          'diff --git "a/tests/e2e/new test.spec.ts" "b/tests/e2e/new test.spec.ts"\n--- "a/tests/e2e/new test.spec.ts"\n+++ "b/tests/e2e/new test.spec.ts"\n@@ -1 +1 @@\n-a\n+b\n',
+      },
+    });
+    expect(
+      allowedUpdate.decision,
+      `expected allow for quoted new e2e update (reason: ${allowedUpdate.reason})`,
+    ).toBe('allow');
+    expect(allowedUpdate.exitCode).toBe(0);
+    expect(allowedUpdate.stderr).toBe('');
+  }, 20000);
+
+  it('runHookPreTool fails closed on malformed quoted patch headers and allows valid quoted headers with timestamps', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing test.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+    await runner.run('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+
+    await writeFile(
+      path.join(repo, 'tests', 'e2e', 'new test.spec.ts'),
+      'export {};\n',
+      'utf8',
+    );
+
+    const unclosedDeleteDiff =
+      '--- "a/tests/e2e/new test.spec.ts\n+++ /dev/null';
+
+    const deniedCalls: Array<{
+      label: string;
+      options: Parameters<typeof runHookPreTool>[0];
+    }> = [
+      {
+        label: 'unclosed quoted delete diff without explicit path',
+        options: { cwd: repo, tool: 'apply_patch', input: { diff: unclosedDeleteDiff } },
+      },
+      {
+        label: 'unclosed quoted delete diff with explicit path',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          path: 'tests/e2e/new test.spec.ts',
+          input: { diff: unclosedDeleteDiff },
+        },
+      },
+      {
+        label: 'unclosed quoted update diff',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            diff:
+              '--- "a/tests/e2e/new test.spec.ts\n+++ "b/tests/e2e/new test.spec.ts\n@@ -1 +1 @@\n-a\n+b',
+          },
+        },
+      },
+      {
+        label: 'malformed diff --git header',
+        options: {
+          cwd: repo,
+          tool: 'apply_patch',
+          input: {
+            diff:
+              'diff --git "a/tests/e2e/new test.spec.ts "b/tests/e2e/new test.spec.ts"\n--- "a/tests/e2e/new test.spec.ts"\n+++ "b/tests/e2e/new test.spec.ts"',
+          },
+        },
+      },
+    ];
+
+    for (const tc of deniedCalls) {
+      const res = await runHookPreTool(tc.options);
+      expect(res.decision, `expected deny for: ${tc.label} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${tc.label}`).toBeGreaterThan(0);
+    }
+
+    const validTimestamps = await runHookPreTool({
+      cwd: repo,
+      tool: 'apply_patch',
+      input: {
+        diff:
+          '--- "a/tests/e2e/new test.spec.ts"\t2026-12-31 12:00:00\n+++ "b/tests/e2e/new test.spec.ts"\t2026-12-31 12:00:01',
+      },
+    });
+    expect(
+      validTimestamps.decision,
+      `expected allow for valid quoted header with timestamps (reason: ${validTimestamps.reason})`,
+    ).toBe('allow');
+    expect(validTimestamps.exitCode).toBe(0);
+    expect(validTimestamps.stderr).toBe('');
+  }, 20000);
 
   it('runHookPreTool parses toolArgs/tool_args and fails closed on invalid or conflicting payloads', async () => {
     const { mkdir } = await import('node:fs/promises');
@@ -329,9 +722,12 @@ describe('hooks', () => {
   });
 
   it('runHookPreTool prevents input shadowing and handles array/non-string command values fail-closed', async () => {
+    const { mkdir } = await import('node:fs/promises');
     const repo = await makeTempDir();
     await writeFile(path.join(repo, 'README.md'), '# Demo\n', 'utf8');
     await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'existing.spec.ts'), 'export {};\n', 'utf8');
 
     const deniedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
       // mixed shadowing / anti-bypass
@@ -348,7 +744,7 @@ describe('hooks', () => {
         payload: {
           toolName: 'apply_patch',
           tool_input: { patch: '*** Begin Patch\n*** Add File: tests/e2e/new.spec.ts\n*** End Patch' },
-          toolArgs: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: tests/e2e/new.spec.ts\n*** End Patch' }),
+          toolArgs: JSON.stringify({ patch: '*** Begin Patch\n*** Update File: tests/e2e/existing.spec.ts\n*** End Patch' }),
         },
       },
       // array commands evaluated

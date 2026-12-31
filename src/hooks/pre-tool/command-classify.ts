@@ -11,8 +11,9 @@ import {
   isSafeCopilotDeliverArgs,
 } from './delivery-policy.js';
 import {
+  checkAllowedNewE2eGitAddPath,
   hasGitBranchMutatingFlags,
-  isAllowedNewE2eGitAddPath,
+  parseGitAddArgs,
   parseGitCommitFlags,
   parseGitInvocation,
 } from './git-policy.js';
@@ -427,7 +428,7 @@ export async function isAuditedSafeCommandForProtectedPath(
 
     if (parsed.subcommand === 'commit') {
       const commitFlags = parseGitCommitFlags(parsed.args);
-      if (commitFlags.hasNoVerify || commitFlags.hasPathspecFromFile) {
+      if (commitFlags.hasNoVerify || commitFlags.hasAll || commitFlags.hasPathspecFromFile) {
         return false;
       }
       for (const target of commitFlags.pathspecs) {
@@ -439,13 +440,14 @@ export async function isAuditedSafeCommandForProtectedPath(
           protectedAncestors,
         );
         if (matched) {
-          const allowed = await isAllowedNewE2eGitAddPath({
+          const check = await checkAllowedNewE2eGitAddPath({
             gitCwd,
             realRepoRoot,
             target,
             protectedPaths,
+            dryRun: false,
           });
-          if (!allowed) {
+          if (!check.allowed) {
             return false;
           }
         }
@@ -454,41 +456,11 @@ export async function isAuditedSafeCommandForProtectedPath(
     }
 
     if (parsed.subcommand === 'add') {
-      const pathspecs: string[] = [];
-      let afterDoubleDash = false;
-      for (const arg of parsed.args) {
-        if (afterDoubleDash) {
-          pathspecs.push(arg);
-          continue;
-        }
-        if (arg === '--') {
-          afterDoubleDash = true;
-          continue;
-        }
-        if (
-          arg === '-p' ||
-          arg === '--patch' ||
-          arg === '-i' ||
-          arg === '--interactive' ||
-          arg === '-e' ||
-          arg === '--edit' ||
-          arg === '--pathspec-from-file' ||
-          arg.startsWith('--pathspec-from-file=')
-        ) {
-          return false;
-        }
-        if (arg.startsWith('-') && !arg.startsWith('--') && /[pie]/.test(arg.slice(1))) {
-          return false;
-        }
-        if (arg.startsWith('-')) {
-          continue;
-        }
-        pathspecs.push(arg);
-      }
-      if (pathspecs.length === 0) {
+      const addArgs = parseGitAddArgs(parsed.args);
+      if (addArgs.blockedFlag !== null || addArgs.pathspecs.length === 0) {
         return false;
       }
-      for (const target of pathspecs) {
+      for (const target of addArgs.pathspecs) {
         const matched = await matchesProtectedOrAncestor(
           gitCwd,
           realRepoRoot,
@@ -497,13 +469,14 @@ export async function isAuditedSafeCommandForProtectedPath(
           protectedAncestors,
         );
         if (matched) {
-          const allowed = await isAllowedNewE2eGitAddPath({
+          const check = await checkAllowedNewE2eGitAddPath({
             gitCwd,
             realRepoRoot,
             target,
             protectedPaths,
+            dryRun: addArgs.dryRun,
           });
-          if (!allowed) {
+          if (!check.allowed) {
             return false;
           }
         }

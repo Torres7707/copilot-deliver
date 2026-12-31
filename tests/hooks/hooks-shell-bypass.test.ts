@@ -474,4 +474,200 @@ describe('hooks', () => {
       expect(res.stderr).toBe('');
     }
   }, 20000);
+
+  it('runHookPreTool blocks checkout/switch bypass vectors and git add dry-run bypass vectors', async () => {
+    const { mkdir, symlink } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export\n', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'helpers.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}\n', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+    await runner.run('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repo });
+    await runner.run('git', ['checkout', '-b', 'feat/order-export'], { cwd: repo });
+
+    const outsideDir = await makeTempDir();
+    await symlink(outsideDir, path.join(repo, 'tests', 'e2e', 'escape'));
+    await symlink(
+      path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'),
+      path.join(repo, 'tests', 'e2e', 'symlink-to-existing.spec.ts'),
+    );
+    await symlink(
+      path.join(outsideDir, 'does-not-exist.spec.ts'),
+      path.join(repo, 'tests', 'e2e', 'dangling.spec.ts'),
+    );
+
+    const deniedCommands: Array<{ label: string; command: string }> = [
+      // checkout / switch disallowed flags
+      { label: 'checkout -f', command: 'git checkout -f feat/x' },
+      { label: 'checkout --force', command: 'git checkout --force feat/x' },
+      { label: 'checkout -B', command: 'git checkout -B feat/x' },
+      { label: 'checkout -C', command: 'git checkout -C feat/x' },
+      { label: 'checkout --orphan', command: 'git checkout --orphan feat/x' },
+      { label: 'checkout -m', command: 'git checkout -m feat/x' },
+      { label: 'checkout --merge', command: 'git checkout --merge feat/x' },
+      { label: 'checkout -t', command: 'git checkout -t origin/feat' },
+      { label: 'checkout --track', command: 'git checkout --track origin/feat' },
+      { label: 'checkout --no-track', command: 'git checkout --no-track -b feat/x origin/main' },
+      { label: 'checkout --detach', command: 'git checkout --detach feat/x' },
+      { label: 'checkout -d', command: 'git checkout -d feat/x' },
+      { label: 'checkout --guess', command: 'git checkout --guess feat/x' },
+      { label: 'checkout --no-guess', command: 'git checkout --no-guess feat/x' },
+      { label: 'checkout --overlay', command: 'git checkout --overlay feat/x' },
+      { label: 'checkout --no-overlay', command: 'git checkout --no-overlay feat/x' },
+      { label: 'checkout --conflict=merge', command: 'git checkout --conflict=merge feat/x' },
+      { label: 'checkout --ours', command: 'git checkout --ours feat/x' },
+      { label: 'checkout --theirs', command: 'git checkout --theirs feat/x' },
+      { label: 'checkout -p', command: 'git checkout -p feat/x' },
+      { label: 'checkout --patch', command: 'git checkout --patch feat/x' },
+      { label: 'checkout --recurse-submodules', command: 'git checkout --recurse-submodules feat/x' },
+      { label: 'checkout --ignore-other-worktrees', command: 'git checkout --ignore-other-worktrees feat/x' },
+      { label: 'checkout --', command: 'git checkout -- feat/x' },
+      { label: 'checkout unknown --evil', command: 'git checkout --evil -b feat/x' },
+      { label: 'checkout combined -qb', command: 'git checkout -qb feat/x' },
+      { label: 'checkout attached -bfeat/x', command: 'git checkout -bfeat/x' },
+      { label: 'switch -f', command: 'git switch -f feat/x' },
+      { label: 'switch --force', command: 'git switch --force feat/x' },
+      { label: 'switch -C', command: 'git switch -C feat/x' },
+      { label: 'switch --orphan', command: 'git switch --orphan feat/x' },
+      { label: 'switch -m', command: 'git switch -m feat/x' },
+      { label: 'switch --merge', command: 'git switch --merge feat/x' },
+      { label: 'switch -t', command: 'git switch -t origin/feat' },
+      { label: 'switch --track', command: 'git switch --track origin/feat' },
+      { label: 'switch --no-track', command: 'git switch --no-track -c feat/x origin/main' },
+      { label: 'switch --detach', command: 'git switch --detach feat/x' },
+      { label: 'switch -d', command: 'git switch -d feat/x' },
+      { label: 'switch --guess', command: 'git switch --guess feat/x' },
+      { label: 'switch --no-guess', command: 'git switch --no-guess feat/x' },
+      { label: 'switch --overlay', command: 'git switch --overlay feat/x' },
+      { label: 'switch --no-overlay', command: 'git switch --no-overlay feat/x' },
+      { label: 'switch --conflict=merge', command: 'git switch --conflict=merge feat/x' },
+      { label: 'switch --ours', command: 'git switch --ours feat/x' },
+      { label: 'switch --theirs', command: 'git switch --theirs feat/x' },
+      { label: 'switch -p', command: 'git switch -p feat/x' },
+      { label: 'switch --patch', command: 'git switch --patch feat/x' },
+      { label: 'switch --recurse-submodules', command: 'git switch --recurse-submodules feat/x' },
+      { label: 'switch --ignore-other-worktrees', command: 'git switch --ignore-other-worktrees feat/x' },
+      { label: 'switch --', command: 'git switch -- feat/x' },
+      { label: 'switch unknown --evil', command: 'git switch --evil -c feat/x' },
+      { label: 'switch combined -qc', command: 'git switch -qc feat/x' },
+      { label: 'switch attached -cfeat/x', command: 'git switch -cfeat/x' },
+      // extra positionals / start-points
+      { label: 'checkout -b feat/x HEAD', command: 'git checkout -b feat/x HEAD' },
+      { label: 'checkout -b feat/x HEAD~1', command: 'git checkout -b feat/x HEAD~1' },
+      { label: 'switch -c feat/x origin/main', command: 'git switch -c feat/x origin/main' },
+      { label: 'switch --create=feat/x main', command: 'git switch --create=feat/x main' },
+      // invalid / reserved branch names
+      { label: 'branch main', command: 'git checkout -b main' },
+      { label: 'branch MAIN', command: 'git checkout -b MAIN' },
+      { label: 'branch master', command: 'git checkout -b master' },
+      { label: 'branch Master', command: 'git checkout -b Master' },
+      { label: 'branch HEAD', command: 'git checkout -b HEAD' },
+      { label: 'branch head', command: 'git checkout -b head' },
+      { label: 'branch feat/a..b', command: 'git checkout -b feat/a..b' },
+      { label: 'branch feat//b', command: 'git checkout -b feat//b' },
+      { label: 'branch feat/.b', command: 'git checkout -b feat/.b' },
+      { label: 'branch feat/', command: 'git checkout -b feat/' },
+      { label: 'branch feat.', command: 'git checkout -b feat.' },
+      { label: 'branch feat.lock', command: 'git checkout -b feat.lock' },
+      { label: 'branch feat.lock/x', command: 'git checkout -b feat.lock/x' },
+      { label: 'branch .hidden', command: 'git checkout -b .hidden' },
+      { label: 'branch -dash', command: 'git checkout -b -dash' },
+      { label: 'branch feat/@{1}', command: "git checkout -b 'feat/@{1}'" },
+      { label: 'missing branch checkout -b', command: 'git checkout -b' },
+      { label: 'missing branch switch -c', command: 'git switch -c' },
+      { label: 'missing branch switch --create=', command: 'git switch --create=' },
+      // repo override / cwd escape
+      { label: 'git -C /tmp checkout', command: 'git -C /tmp checkout -b feat/x' },
+      { label: 'git -C . checkout', command: 'git -C . checkout -b feat/x' },
+      {
+        label: 'git --git-dir checkout',
+        command: 'git --git-dir=/tmp/other/.git checkout -b feat/x',
+      },
+      {
+        label: 'git --work-tree checkout',
+        command: 'git --work-tree=/tmp/other checkout -b feat/x',
+      },
+      { label: 'env -C /tmp git checkout', command: 'env -C /tmp git checkout -b feat/x' },
+      { label: 'cd /tmp && git checkout', command: 'cd /tmp && git checkout -b feat/x' },
+      // git add dry-run / -n bypasses
+      {
+        label: 'add --dry-run --no-dry-run',
+        command: 'git add --dry-run --no-dry-run tests/e2e/not-created.spec.ts',
+      },
+      {
+        label: 'add -n --no-dry-run',
+        command: 'git add -n --no-dry-run tests/e2e/not-created.spec.ts',
+      },
+      { label: 'add -nA', command: 'git add -nA' },
+      { label: 'add -nu', command: 'git add -nu' },
+      { label: 'add -np', command: 'git add -np' },
+      { label: 'add -ni', command: 'git add -ni' },
+      { label: 'add -ne', command: 'git add -ne' },
+      {
+        label: 'add --dry-run -A',
+        command: 'git add --dry-run -A tests/e2e/new.spec.ts',
+      },
+      {
+        label: 'add --dry-run --pathspec-from-file',
+        command: 'git add --dry-run --pathspec-from-file=/tmp/list tests/e2e/new.spec.ts',
+      },
+      {
+        label: 'add dry-run symlink parent escape',
+        command: 'git add --dry-run tests/e2e/escape/new.spec.ts',
+      },
+      {
+        label: 'add dry-run symlink to existing',
+        command: 'git add --dry-run tests/e2e/symlink-to-existing.spec.ts',
+      },
+      {
+        label: 'add dry-run dangling symlink',
+        command: 'git add --dry-run tests/e2e/dangling.spec.ts',
+      },
+      { label: 'add dry-run glob', command: 'git add --dry-run "tests/e2e/*.spec.ts"' },
+      { label: 'add dry-run magic glob', command: 'git add --dry-run ":(glob)tests/e2e/**"' },
+      { label: 'add dry-run dot', command: 'git add --dry-run .' },
+      { label: 'add dry-run directory', command: 'git add --dry-run tests/e2e/' },
+      {
+        label: 'git -C /tmp add dry-run',
+        command: 'git -C /tmp add --dry-run tests/e2e/new.spec.ts',
+      },
+      {
+        label: 'add dry-run redirect protected',
+        command: 'git add --dry-run tests/e2e/new.spec.ts > docs/specs/order-export.md',
+      },
+      {
+        label: 'add dry-run redirect repo',
+        command: 'git add --dry-run tests/e2e/new.spec.ts > src/out.txt',
+      },
+      { label: '.env ls -a glob', command: 'ls -a .env*' },
+      { label: '.env ls -la', command: 'ls -la .env' },
+      { label: '.env git add -n', command: 'git add -n .env' },
+    ];
+
+    for (const tc of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command: tc.command });
+      expect(res.decision, `expected deny for: ${tc.label} (${tc.command})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${tc.label}`).toBeGreaterThan(0);
+      expect(res.stderr, `expected single-line stderr for: ${tc.label}`).not.toMatch(/[\r\n]/);
+    }
+  }, 20000);
 });
