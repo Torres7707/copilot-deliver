@@ -819,8 +819,7 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
   const trackedSubcommand =
     subcommand !== undefined && TRACKED_SUBCOMMANDS.has(subcommand) && !invocation.helpOrVersion;
   const shouldTrack = trackedSubcommand;
-  const shouldRecordErrors =
-    subcommand !== undefined && !invocation.helpOrVersion;
+  const shouldRecordErrors = !invocation.helpOrVersion;
   const startedAt = Date.now();
   let errorWritten = false;
   let emittedStderrError = false;

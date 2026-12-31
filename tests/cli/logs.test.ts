@@ -770,6 +770,47 @@ describe('copilot-deliver logs command', () => {
     }
   });
 
+  it('records top-level unknown options while keeping --version and --help error-free', async () => {
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await mkdir(path.join(repo, '.copilot-deliver'), { recursive: true });
+    delete process.env.COPILOT_DELIVER_LOG;
+    const io = captureStdio();
+    try {
+      const code = await runCli(['node', 'copilot-deliver', '--bogus', '--cwd', repo]);
+      expect(code).toBe(1);
+      expect(io.stderr()).toContain('unknown option');
+      expect(io.stderr()).not.toContain(DIAGNOSTIC_ERROR_HINT);
+      const errors = await readJsonl(
+        path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      );
+      expect(
+        errors.some(
+          (entry) =>
+            entry.event === 'cli.error' && entry.command === 'copilot-deliver',
+        ),
+      ).toBe(true);
+
+      io.reset();
+      const versionCode = await runCli(['node', 'copilot-deliver', '--version']);
+      expect(versionCode).toBe(0);
+      expect(io.stdout()).toContain('0.1.2');
+      io.reset();
+      const helpCode = await runCli(['node', 'copilot-deliver', '--help']);
+      expect(helpCode).toBe(0);
+      expect(io.stdout()).toContain('Usage:');
+      const allErrors = await readJsonl(
+        path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      );
+      expect(
+        allErrors.filter((entry) => entry.event === 'cli.error'),
+      ).toHaveLength(1);
+      expect(io.stderr()).toBe('');
+    } finally {
+      io.restore();
+    }
+  });
+
   it('instruments runner, checkpoint, and hook-stop events while keeping hook-stop exit code 0', async () => {
     const repo = await makeTempDir();
     await initGitRepo(repo);

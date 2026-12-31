@@ -239,6 +239,92 @@ describe('diagnostic redaction helpers', () => {
     expect(cliRaw).toContain('[REDACTED]');
   });
 
+  it('redacts deeply nested, escaped, truncated, and multi-word serialized tool fields', async () => {
+    const deep = {
+      path: 'README.md',
+      meta: {
+        level1: {
+          level2: {
+            level3: {
+              level4: {
+                level5: { secret: 'DEEP_TOOLARGS_SENTINEL' },
+                arr: [{ inner: 'DEEP_ARRAY_SENTINEL' }],
+              },
+            },
+          },
+        },
+      },
+    };
+    const escapedPayload = JSON.stringify({ nested: 'ESCAPED_TOOLARGS_SENTINEL', quote: '"quoted"' });
+    const truncated = '{"path":"README.md","nested":{"inner":{"deeper":{"x":"TRUNCATED_TOOLARGS_SENTINEL"';
+    const multiWordColon = 'content: private text with MULTI_WORD_COLON_SENTINEL';
+    const multiWordEquals = 'old_str=spaced value MULTI_WORD_EQUALS_SENTINEL';
+    const jsonToolArgs = JSON.stringify(deep);
+    const jsonEscapedToolArgs = JSON.stringify(escapedPayload);
+    const input = [
+      `toolArgs: ${jsonToolArgs}`,
+      `tool_args: ${jsonEscapedToolArgs}`,
+      `patch: ${JSON.stringify({ nested: { deep: { value: 'PATCH_NESTED_SENTINEL' } } })}`,
+      multiWordColon,
+      multiWordEquals,
+      'old_str: before NEXT_FIELD_SECRET=next-value',
+      `{"toolArgs": ${jsonToolArgs}}`,
+      `{"tool_args": ${JSON.stringify(jsonEscapedToolArgs)}}`,
+      `{"patch": ${JSON.stringify({ nested: { deep: { value: 'PATCH_NESTED_SENTINEL' } } })}}`,
+      `toolArgs: ${truncated}`,
+    ].join('\n');
+    const redacted = redactSecrets(input);
+    for (const sentinel of [
+      'DEEP_TOOLARGS_SENTINEL',
+      'DEEP_ARRAY_SENTINEL',
+      'ESCAPED_TOOLARGS_SENTINEL',
+      'TRUNCATED_TOOLARGS_SENTINEL',
+      'MULTI_WORD_COLON_SENTINEL',
+      'MULTI_WORD_EQUALS_SENTINEL',
+      'PATCH_NESTED_SENTINEL',
+      'README.md',
+    ]) {
+      expect(redacted).not.toContain(sentinel);
+    }
+    expect(redacted).toContain('toolArgs: [REDACTED]');
+    expect(redacted).toContain('tool_args: [REDACTED]');
+    expect(redacted).toContain('patch: [REDACTED]');
+    expect(redacted).toContain('content: [REDACTED]');
+    expect(redacted).toContain('old_str=[REDACTED]');
+
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await recordDiagnosticEvent({
+      cwd: repo,
+      level: 'error',
+      event: 'cli.error',
+      command: 'run',
+      summary: `toolArgs: ${JSON.stringify(deep)}`,
+      error: input,
+    });
+    const cliRaw = await readFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'cli.jsonl'),
+      'utf8',
+    );
+    const errorRaw = await readFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      'utf8',
+    );
+    for (const raw of [cliRaw, errorRaw]) {
+      for (const sentinel of [
+        'DEEP_TOOLARGS_SENTINEL',
+        'DEEP_ARRAY_SENTINEL',
+        'ESCAPED_TOOLARGS_SENTINEL',
+        'TRUNCATED_TOOLARGS_SENTINEL',
+        'MULTI_WORD_COLON_SENTINEL',
+        'MULTI_WORD_EQUALS_SENTINEL',
+        'PATCH_NESTED_SENTINEL',
+      ]) {
+        expect(raw).not.toContain(sentinel);
+      }
+    }
+  });
+
   it('keeps env path redaction linear on adversarial pathological input', () => {
     const pathological = `/.env.a${'/'.repeat(5000)}x`;
     const started = Date.now();

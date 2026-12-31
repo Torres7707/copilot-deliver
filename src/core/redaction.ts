@@ -20,12 +20,6 @@ const AUTHORIZATION_BASIC_COLON_REGEX =
   /(\bAuthorization\s*:\s*Basic\s+)(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|[^\s;&|"'`,}\]]+)/gi;
 const COLON_DENY_WEBHOOK_ASSIGNMENT_REGEX =
   /(\bCOPILOT_DELIVER_DENY_WEBHOOK\s*:\s*(?!Bearer\b|Basic\b|\[REDACTED\]))(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|[^\s;&|"'`,}\]]+)/gi;
-const JSON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX =
-  /(["'])(\s*(?:old_str|new_str|patch|diff|rawPatch|toolArgs|tool_args|content|fileContent)\s*)\1(\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:[^'\n\r]*)'|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}|\[[^\]]*\])/gi;
-const COLON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX =
-  /(\b(?:old_str|new_str|patch|diff|rawPatch|toolArgs|tool_args|content|fileContent)\s*:\s*(?!(?:\[REDACTED\]|\[redacted: patch content\]|\[redacted: diff content\])))(?:"(?:\\.|[^"\\\n])*"|\{[^{}]*\}|\[[^\]]*\]|[^\s;&|"'`,}\]]+)/gi;
-const EQUALS_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX =
-  /(\b(?:old_str|new_str|patch|diff|rawPatch|toolArgs|tool_args|content|fileContent)\s*=\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|\{[^{}]*\}|\[[^\]]*\]|[^\s;&|"'`}\]]+)/gi;
 const CODEX_PATCH_BLOCK_REGEX =
   /\*\*\* Begin Patch[\s\S]*?\*\*\* End Patch/g;
 const CODEX_PATCH_OPEN_REGEX = /\*\*\* Begin Patch[\s\S]*/g;
@@ -122,16 +116,263 @@ function redactPatchAndDiffBodies(value: string): string {
   return result;
 }
 
+const FORBIDDEN_DIAGNOSTIC_FIELD_NAMES: ReadonlySet<string> = new Set([
+  'old_str',
+  'new_str',
+  'patch',
+  'diff',
+  'rawpatch',
+  'raw_patch',
+  'toolargs',
+  'tool_args',
+  'content',
+  'filecontent',
+]);
+const SECRET_KEY_WORD_REGEX =
+  /(?:token|secret|key|password|passwd|auth|cookie|credential|webhook)/i;
+const IDENTIFIER_CHAR_REGEX = /[A-Za-z0-9_.-]/;
+const PRESERVED_FIELD_CELLS: readonly string[] = [
+  '[REDACTED]',
+  '[redacted: patch content]',
+  '[redacted: diff content]',
+];
+
+function isForbiddenDiagnosticFieldName(name: string): boolean {
+  return FORBIDDEN_DIAGNOSTIC_FIELD_NAMES.has(name.toLowerCase());
+}
+
+function isSecretAssignmentKeyName(name: string): boolean {
+  return SECRET_KEY_WORD_REGEX.test(name);
+}
+
+function isIdentifierChar(ch: string): boolean {
+  return ch.length > 0 && IDENTIFIER_CHAR_REGEX.test(ch);
+}
+
+function skipWhitespace(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length) {
+    const ch = text.charAt(cursor);
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      cursor += 1;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
+
+function scanQuotedStringEnd(text: string, startIndex: number): number {
+  const quote = text.charAt(startIndex);
+  let index = startIndex + 1;
+  while (index < text.length) {
+    const ch = text.charAt(index);
+    if (ch === '\\') {
+      index += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return index + 1;
+    }
+    index += 1;
+  }
+  return text.length;
+}
+
+function scanBalancedValueEnd(text: string, startIndex: number): number {
+  let depth = 0;
+  let index = startIndex;
+  while (index < text.length) {
+    const ch = text.charAt(index);
+    if (ch === '"' || ch === "'") {
+      index = scanQuotedStringEnd(text, index);
+      continue;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']' || ch === ')') {
+      depth -= 1;
+      index += 1;
+      if (depth <= 0) {
+        return index;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return text.length;
+}
+
+function findUnquotedValueEnd(text: string, startIndex: number, stopAtAssignment: boolean): number {
+  let index = startIndex;
+  while (index < text.length) {
+    const ch = text.charAt(index);
+    if (
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === ';' ||
+      ch === '&' ||
+      ch === '|' ||
+      ch === '}' ||
+      ch === ']'
+    ) {
+      break;
+    }
+    if (stopAtAssignment && (ch === ' ' || ch === '\t')) {
+      const nextAssignment = findNextAssignmentStartFrom(text, index);
+      if (nextAssignment !== -1) {
+        return index;
+      }
+    }
+    index += 1;
+  }
+  return index;
+}
+
+function findNextAssignmentStartFrom(text: string, startIndex: number): number {
+  const cursor = skipWhitespace(text, startIndex);
+  if (cursor >= text.length) {
+    return -1;
+  }
+  let nameEnd = cursor;
+  while (nameEnd < text.length && isIdentifierChar(text.charAt(nameEnd))) {
+    nameEnd += 1;
+  }
+  if (nameEnd === cursor) {
+    return -1;
+  }
+  const opEnd = skipWhitespace(text, nameEnd);
+  if (opEnd >= text.length) {
+    return -1;
+  }
+  const op = text.charAt(opEnd);
+  if (op !== ':' && op !== '=') {
+    return -1;
+  }
+  const name = text.slice(cursor, nameEnd);
+  if (!isForbiddenDiagnosticFieldName(name) && !isSecretAssignmentKeyName(name)) {
+    return -1;
+  }
+  return cursor;
+}
+
+function isPreservedFieldCell(value: string): boolean {
+  const trimmed = value.trim();
+  return PRESERVED_FIELD_CELLS.some(
+    (cell) => trimmed === cell || trimmed.startsWith(`${cell} `) || trimmed.startsWith(`${cell}\n`),
+  );
+}
+
 function redactSerializedDiagnosticFields(value: string): string {
-  const result = value
-    .replace(
-      JSON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX,
-      (_match, quote: string, key: string, colon: string) =>
-        `${quote}${key}${quote}${colon}"[REDACTED]"`,
-    )
-    .replace(EQUALS_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX, '$1[REDACTED]')
-    .replace(COLON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX, '$1[REDACTED]');
-  return result;
+  let output = '';
+  let index = 0;
+  while (index < value.length) {
+    const ch = value.charAt(index);
+    // Quoted/JSON key path.
+    if (ch === '"' || ch === "'") {
+      const keyEnd = scanQuotedStringEnd(value, index);
+      const key = value.slice(index + 1, keyEnd - 1);
+      const colonIndex = skipWhitespace(value, keyEnd);
+      if (
+        isForbiddenDiagnosticFieldName(key) &&
+        colonIndex < value.length &&
+        value.charAt(colonIndex) === ':'
+      ) {
+        const valueStart = skipWhitespace(value, colonIndex + 1);
+        output += value.slice(index, valueStart);
+        if (valueStart < value.length) {
+          const next = value.charAt(valueStart);
+          if (next === '"' || next === "'") {
+            const end = scanQuotedStringEnd(value, valueStart);
+            output += `${next}[REDACTED]${next}`;
+            index = end;
+            continue;
+          }
+          if (next === '{' || next === '[') {
+            const end = scanBalancedValueEnd(value, valueStart);
+            output += '"[REDACTED]"';
+            index = end;
+            if (end === value.length) {
+              // Truncated nested payload: consume the remainder so partial inner values never leak.
+              break;
+            }
+            continue;
+          }
+          const end = findUnquotedValueEnd(value, valueStart, false);
+          output += '"[REDACTED]"';
+          index = end;
+          continue;
+        }
+        index = valueStart;
+        continue;
+      }
+      output += value.slice(index, keyEnd);
+      index = keyEnd;
+      continue;
+    }
+    // Unquoted field identifier path.
+    if (isIdentifierChar(ch)) {
+      let nameEnd = index;
+      while (nameEnd < value.length && isIdentifierChar(value.charAt(nameEnd))) {
+        nameEnd += 1;
+      }
+      const name = value.slice(index, nameEnd);
+      const opEnd = skipWhitespace(value, nameEnd);
+      if (
+        isForbiddenDiagnosticFieldName(name) &&
+        opEnd < value.length &&
+        (value.charAt(opEnd) === ':' || value.charAt(opEnd) === '=')
+      ) {
+        output += value.slice(index, opEnd + 1);
+        const cursor = skipWhitespace(value, opEnd + 1);
+        if (cursor >= value.length) {
+          output += value.slice(opEnd + 1);
+          index = cursor;
+          continue;
+        }
+        output += value.slice(opEnd + 1, cursor);
+        if (isPreservedFieldCell(value.slice(cursor, Math.min(value.length, cursor + 30)))) {
+          output += value.slice(cursor);
+          index = value.length;
+          continue;
+        }
+        const next = value.charAt(cursor);
+        if (next === '"' || next === "'") {
+          const end = scanQuotedStringEnd(value, cursor);
+          output += '[REDACTED]';
+          index = end;
+          continue;
+        }
+        if (next === '{' || next === '[') {
+          const end = scanBalancedValueEnd(value, cursor);
+          output += '[REDACTED]';
+          index = end;
+          if (end === value.length) {
+            break;
+          }
+          continue;
+        }
+        const end = findUnquotedValueEnd(value, cursor, true);
+        output += '[REDACTED]';
+        if (end > cursor && (value.charAt(end) === ' ' || value.charAt(end) === '\t')) {
+          output += ' ';
+          index = end + 1;
+        } else {
+          index = end === cursor ? cursor + 1 : end;
+        }
+        continue;
+      }
+      output += value.slice(index, nameEnd);
+      index = nameEnd;
+      continue;
+    }
+    output += ch;
+    index += 1;
+  }
+  return output;
 }
 
 const jsonQuotedReplace = (
