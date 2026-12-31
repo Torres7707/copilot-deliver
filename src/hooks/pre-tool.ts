@@ -3217,6 +3217,9 @@ function collectMutatorDirectoryContext(base: string, tokens: readonly string[])
     if (arg.startsWith('--directory=')) {
       return arg.slice('--directory='.length);
     }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 2 && arg.charAt(1) === 'd') {
+      return arg.slice(2);
+    }
   }
   return null;
 }
