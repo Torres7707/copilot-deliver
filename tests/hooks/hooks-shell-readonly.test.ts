@@ -453,6 +453,7 @@ describe('hooks', () => {
     await git.addAllAndCommit(repo, 'base');
 
     const spec = 'docs/specs/order-export.md';
+    const specAbs = path.join(repo, spec);
     const baselineTest = 'tests/e2e/orders-console.spec.ts';
 
     const allowedCommands = [
@@ -519,6 +520,23 @@ describe('hooks', () => {
       `cat ${spec} | jq . /dev/fd/00`,
       `cat ${spec} | jq . /proc/self/fd/00`,
       `cat ${spec} | jq . //proc//self/./fd//000`,
+      // Cwd-relative stdin aliases are rejected regardless of cwd.
+      'jq . dev/stdin',
+      'jq . ./dev/stdin',
+      'jq . dev//stdin',
+      'jq . dev/./stdin',
+      'jq . dev/fd/00',
+      'jq . proc/self/fd/00',
+      'jq . ./proc/./self//fd//00',
+      'jq . proc/thread-self/fd/000',
+      'jq . proc/123/fd/0',
+      `cat ${spec} | jq . dev/stdin`,
+      `cat ${spec} | jq . proc/self/fd/00`,
+      'cd /; true | jq . dev/stdin',
+      'cd /; true | jq . proc/self/fd/0',
+      'cd /; cat /tmp/evidence-out.json | jq . proc/self/fd/0',
+      `cd /; cat ${specAbs} | jq . proc/self/fd/0`,
+      `cd /; cat ${specAbs} | jq . ./proc/./self//fd//000`,
       // External-input, environment, module, path/write/update, and ambiguous program constructs.
       `jq 'input' ${spec}`,
       `jq 'inputs' ${spec}`,

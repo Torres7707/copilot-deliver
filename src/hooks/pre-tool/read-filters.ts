@@ -425,14 +425,15 @@ function isJqStdinInputOperand(arg: string): boolean {
     return false;
   }
   const normalized = normalizeJqPathArgument(arg);
-  if (normalized === '/dev/stdin') {
+  const relative = normalized.replace(/^\/+/, '');
+  if (relative === 'dev/stdin') {
     return true;
   }
-  if (normalized.startsWith('/dev/fd/')) {
-    const fd = normalized.slice('/dev/fd/'.length);
+  if (relative.startsWith('dev/fd/')) {
+    const fd = relative.slice('dev/fd/'.length);
     return /^\d+$/.test(fd) && Number(fd) === 0;
   }
-  const procFd = /^\/proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/.exec(normalized);
+  const procFd = /^proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/.exec(relative);
   return procFd !== null && procFd[1] !== undefined && Number(procFd[1]) === 0;
 }
 
