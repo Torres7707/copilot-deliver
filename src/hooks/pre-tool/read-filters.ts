@@ -433,8 +433,9 @@ function isJqStdinInputOperand(arg: string): boolean {
     const fd = relative.slice('dev/fd/'.length);
     return /^\d+$/.test(fd) && Number(fd) === 0;
   }
-  const procFd = /^proc\/(?:self|thread-self|\d+)\/fd\/(\d+)$/.exec(relative);
-  return procFd !== null && procFd[1] !== undefined && Number(procFd[1]) === 0;
+  // Fail closed on every `/proc` operand (absolute or cwd-relative): proc-root,
+  // task, cwd, and fd symlinks cannot be audited reliably by lexical inspection.
+  return /^(?:\.\.\/)*proc(?:\/|$)/.test(relative);
 }
 
 const JQ_MULTI_CHAR_PUNCTUATION: readonly string[] = [
