@@ -1876,6 +1876,12 @@ describe('hooks', () => {
       'cat ' + spec + ' > /tmp/a && xxd -r /tmp/a src/x',
       'cat ' + spec + ' > /tmp/a && patch -r src/x -i /tmp/p',
       'cat ' + spec + ' && chmod -R 755 src/x',
+      // Codex review round 7 regressions (must stay denied)
+      'cat ' + spec + ' && mv src/x /tmp/b',
+      'cat ' + spec + ' && rsync -a --backup --backup-dir=src /tmp/a/ /tmp/b/',
+      "cat " + spec + " && rsync -a -e \"sh -c 'cp /tmp/a src/x'\" /tmp/a/ /tmp/b/",
+      'cat ' + spec + ' && rmdir --ignore-fail-on-non-empty src',
+      'cat ' + spec + ' && chown -R u src/x',
     ];
 
     for (const command of deniedCommands) {

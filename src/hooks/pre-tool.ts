@@ -2698,7 +2698,7 @@ function mutatorSpec(
 
 const MUTATOR_SPECS: ReadonlyMap<string, MutatorSpec> = new Map<string, MutatorSpec>([
   ['cp', mutatorSpec(['-t', '--target-directory', '-T'], [], 'last')],
-  ['mv', mutatorSpec(['-t', '--target-directory', '-T'], [], 'last')],
+  ['mv', mutatorSpec(['-t', '--target-directory', '-T'], [], 'all')],
   [
     'install',
     mutatorSpec(
@@ -2727,18 +2727,18 @@ const MUTATOR_SPECS: ReadonlyMap<string, MutatorSpec> = new Map<string, MutatorS
     'patch',
     mutatorSpec(
       ['-o', '--output', '-r', '--reject-file', '--prefix', '-B', '--backup-dir', '--suffix'],
-      ['-p', '--strip', '-i', '--input', '-d', '--directory'],
+      ['-p', '--strip', '-i', '--input', '-d', '--directory', '-z'],
       'first',
     ),
   ],
   ['mkdir', mutatorSpec([], ['-m', '--mode'], 'all')],
-  ['rmdir', mutatorSpec([], ['-m', '--mode', '--ignore-fail-on-non-empty'], 'all')],
+  ['rmdir', mutatorSpec([], ['-m', '--mode'], 'all')],
   ['shred', mutatorSpec([], ['-n', '--iterations', '-z', '--zero'], 'all')],
   [
     'rsync',
     mutatorSpec(
-      [],
-      ['-e', '--rsh', '--exclude', '--include', '--filter', '--chmod', '--owner', '--group'],
+      ['--backup-dir'],
+      ['-e', '--rsh', '--exclude', '--include', '--filter', '--chmod', '--owner', '--group', '--suffix'],
       'last',
     ),
   ],
@@ -3029,6 +3029,12 @@ async function isUnauditedInterpreterInvocation(
 
 function requiresOutrightDeny(base: string, tokens: readonly string[]): boolean {
   if (
+    base === 'rsync' &&
+    tokens.some((tok) => tok === '-e' || tok === '--rsh' || tok.startsWith('--rsh='))
+  ) {
+    return true;
+  }
+  if (
     hasEnvSplitString(tokens) &&
     tokens.some((tok) => extractCommandBasename(tok) === 'env')
   ) {
@@ -3112,7 +3118,9 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
   }
   if (spec.skipModeLikeFirst && operands.length > 0) {
     const first = operands[0] ?? '';
-    if (/^[A-Za-z0-9_:+-]+$/.test(first) && !first.includes('/') && !first.includes('.')) {
+    if (
+      /^(?:[0-7]{1,4}|[ugoa]*[+-=][rwxXstugo]*|[-+][rwxXstugo]*|[A-Za-z0-9_.]+(?::[A-Za-z0-9_.]+)?)$/.test(first)
+    ) {
       operands = operands.slice(1);
     }
   }
@@ -3170,6 +3178,18 @@ async function isPathInsideRepo(
     return true;
   }
   return rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel);
+}
+
+async function targetsRepositoryPath(
+  cwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  rawPath: string,
+): Promise<boolean> {
+  return (
+    (await isPathInsideRepo(cwd, realRepoRoot, rawPath)) ||
+    (await isPathInsideRepo(realCwd, realRepoRoot, rawPath))
+  );
 }
 
 async function findRepoWriteRedirectTarget(
@@ -3706,7 +3726,7 @@ async function evaluateShellCommand(
         }
         if (
           pendingRepoWriteDeny === null &&
-          (await isPathInsideRepo(segmentCwd, realRepoRoot, target))
+          (await targetsRepositoryPath(segmentCwd, realCwd, realRepoRoot, target))
         ) {
           pendingRepoWriteDeny = `Blocked shell redirect writing into repository path "${target}" while the command reads a protected path.`;
         }
@@ -4397,7 +4417,7 @@ async function evaluateShellCommand(
         } else {
           for (const candidate of collectMutatorWriteTargets(dangerBase, dangerTokens)) {
             const cleaned = stripShellPathPrefixes(candidate, segmentCwd);
-            if (await isPathInsideRepo(segmentCwd, realRepoRoot, cleaned)) {
+            if (await targetsRepositoryPath(segmentCwd, realCwd, realRepoRoot, cleaned)) {
               pendingRepoWriteDeny = `Blocked "${dangerBase}" writing into repository path "${cleaned}" while the command reads a protected path.`;
               break;
             }
