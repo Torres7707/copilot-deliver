@@ -19,11 +19,11 @@ spec / issue
 
 | | 模式 1：纯 VS Code Agent UI（`vscode-ui`） | 模式 2：本地自动 Runner（`vscode-agent` / `copilot-cli`） |
 | --- | --- | --- |
-| **入口** | 在 VS Code Agent Chat 输入 `/deliver <spec>`。**VS Code 1.151+** 加载 Skill（`.github/skills/deliver/SKILL.md`）；**旧版 VS Code** 加载提示词（`.github/prompts/deliver.prompt.md` -> `deliver.agent.md`）。两种入口都由 `init` 生成。 | `copilot-deliver run <spec-or-issue>` 或 `copilot-deliver watch` |
-| **环境要求** | Node `>= 22`、`git`、`.github/` 资产（**即使 `code` 和 `copilot` 都不在 `PATH` 也可用**）；无需任何模型配置 | Node `>= 22`、`git`、`gh`、`.github/hooks/hooks.json`，以及 `code`（`vscode-agent`）或可选的 `copilot`（`copilot-cli`），另需在 `runner.implementerModel` / `runner.verifierModel` 配置两个互不相同的模型 |
+| **入口** | 在普通交互模式下选择 **`deliver` 自定义 Agent**（**不要使用 `Autopilot`**），再运行 `/deliver <spec>`。**VS Code 1.151+** 加载 `.github/skills/deliver/SKILL.md`；**旧版 VS Code** 加载 `.github/prompts/deliver.prompt.md` -> `deliver.agent.md`。两种入口都由 `init` 生成。 | `copilot-deliver run <spec-or-issue>` 或 `copilot-deliver watch` |
+| **环境要求** | Node `>= 22`、`git`、`.github/` 资产（**即使 `code` 和 `copilot` 都不在 `PATH` 也可用**），普通交互模式下选中 `deliver` 自定义 Agent（非 `Autopilot`），启用 VS Code 设置 `chat.agentHost.handoffs.enabled`（切换后新开聊天会话），无需任何模型配置 | Node `>= 22`、`git`、`gh`、`.github/hooks/hooks.json`，以及 `code`（`vscode-agent`）或可选的 `copilot`（`copilot-cli`），另需在 `runner.implementerModel` / `runner.verifierModel` 配置两个互不相同的模型 |
 | **工作区** | 当前分支/工作目录 | `.copilot-deliver/worktrees/` 下的隔离 git worktree |
 | **门禁与熔断** | 在集成终端独立运行 `audit`、`verify`、`checkpoint`（退出码 `3` + `BLOCKED.md`）、`evidence` | 自动编排 Stage 0–3，复用同一套门禁、`checkpoint` + `stop` 双通道握手与 `BLOCKED.md` 草稿 PR |
-| **独立 Verifier** | Agent 优先调用 `request_agent_handoff` 工具（VS Code 1.151+）；旧版 VS Code 点击原生 **Hand off to read-only deliver-verifier** 按钮或在 Agent 选择器中选择 `deliver-verifier` | 全新 `code chat -m deliver-verifier` 调用（不复用会话）+ 哈希/状态净树校验 |
+| **独立 Verifier** | Stage 3 停在 `Pending read-only verifier`（严禁通过 `runSubagent`/子 Agent 或会话内自审），优先通过 `request_agent_handoff`（VS Code 1.151+）、原生 **Hand off to read-only deliver-verifier** 按钮或新开独立交互式 `deliver-verifier` 会话并选用不同模型 | 全新 `code chat -m deliver-verifier` 调用（不复用会话）+ 哈希/状态净树校验 |
 | **诚实的交互边界** | **需手动输入一次 `/deliver`，并在收尾时点击 Handoff 按钮。** | **通过 `code chat`（或可选 `copilot` CLI）自动派发各阶段。** |
 
 > 纯 UI 模式完全不依赖外部 CLI Runner；零点击自动点火需要 `code chat` 本地自动 Runner（或未来可选的轻量 VS Code 伴生扩展）。
@@ -46,7 +46,7 @@ spec / issue
 - **受信任 Issue 回复鉴权**：`watch` 仅在回复者属于 `runner.allowedAnswerAuthors`（如已配置）或为 Issue 作者本人时才自动恢复等待澄清的任务，忽略第三方无关评论。
 - **单仓库边界 vs GitHub Rulesets**：本地钩子与脚本可防误改；生产级防作弊必须配合 GitHub Rulesets / 分支保护、`CODEOWNERS` 审查和 CI 固定版本校验。
 - **不再内置任何模型 id**：copilot-deliver 绝不写死模型名。`runner.implementerModel` 与 `runner.verifierModel` 默认为空，因为可用模型目录因用户、模型提供方与订阅而异。**模式 1**（VS Code Agent UI）完全不需要模型配置——模型在界面里自选；**无头运行**（`copilot-deliver run` / `watch`，任意 driver）则要求在 `.copilot-deliver.json` 中显式配置两个互不相同的模型（比较时忽略大小写与首尾空白），两个模型相同时抛出 `TrustBoundaryError`。
-- **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、只读工具及独立模型。该 agent 文件**故意不写死模型 id**：写死的模型一旦下架，新版 VS Code Agent 运行时就选不到这个 agent。验证时请在 Agent 选择器里挑一个与实现方不同的可用模型；无头 Runner 使用 `.copilot-deliver.json` 里的 `runner.verifierModel`。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
+- **Verifier 预检、显式裁决与净树校验**：Stage 0 前即校验 `verifierModel !== implementerModel`。`vscode-agent` 模式下 Stage 3 前校验 `.github/agents/deliver-verifier.agent.md` 与基线一致且满足 `strict-tools-list: true`、只读工具及独立模型。该 agent 文件故意保留 `model-policy: required` 且**不写死 `model:` 字段**：写死的模型一旦下架，新版 VS Code Agent 运行时就选不到这个 agent。正因没有固定模型，`deliver` 明确禁止通过 `runSubagent`/后台子 Agent 调用 `deliver-verifier`，也禁止在实现方会话或 `Autopilot` 运行内联自审——否则会继承实现方模型，静默破坏跨模型独立验证保证。验证时请在 Agent 选择器里挑一个与实现方不同的可用模型；无头 Runner 使用 `.copilot-deliver.json` 里的 `runner.verifierModel`。仅显式 `Verdict: APPROVE` 才会打开正式 PR（`CHANGES_REQUESTED` 触发阻塞 Draft PR，缺失裁决则降级为等待人工确认的 Draft PR）。净树快照使用 `readlink` 哈希符号链接目标并覆盖非 IPC ignored 文件（仅忽略 `.copilot-deliver/{stages,signals,state}/`），任何意外修改都会抛出 `TrustBoundaryError`。
 
 ## 逻辑验收标准（单元测试 + 覆盖率证据）
 
@@ -195,11 +195,17 @@ copilot-deliver init --cwd /path/to/your-app --yes
 
 ### 模式 1：纯 VS Code Agent UI（`/deliver`）
 
+#### 原生 VS Code Handoff 按钮的 3 个前置条件
+
+1. **在普通交互模式下选择 `deliver` 自定义 Agent（不要使用 `Autopilot`）**：`Autopilot` 会抑制交互式 handoff 按钮和 `request_agent_handoff`；在通用 `Autopilot` 中输入 `/deliver` 只会加载 Skill，而不会切换到 `deliver` 自定义 Agent。
+2. **开启 VS Code 设置 `chat.agentHost.handoffs.enabled`**：如果看不到 handoff 按钮或 `request_agent_handoff`，请开启该设置并在切换后**新开一个聊天会话**。
+3. **坚持不硬编码模型 ID 的原则**：`.github/agents/deliver-verifier.agent.md` 保留 `model-policy: required` 且不写死 `model:` 字段（绝不固定或点名特定厂商模型 ID）。正因如此，Stage 3 严禁通过 `runSubagent`/后台子 Agent 调用 `deliver-verifier` 或在实现方会话内联自审；实现方必须停在 `Pending read-only verifier` 且不得自行报告 `APPROVE`，转而通过 `request_agent_handoff` 交接（若不可用或被抑制，则提示用户点击 handoff 按钮或新开独立交互式 `deliver-verifier` 会话并从自己的模型目录选择不同模型）。
+
 1. 用 VS Code 打开已初始化的仓库。
-2. 在 Copilot Agent Chat 中输入 `/deliver docs/specs/my-feature.md`（VS Code 1.151+ 走 `/deliver` Skill，旧版走 `deliver` 提示词文件）。
+2. 在 Copilot Chat 普通交互模式下选择 **`deliver` 自定义 Agent**（**不要使用 `Autopilot`**），然后运行 `/deliver docs/specs/my-feature.md`（VS Code 1.151+ 加载 `.github/skills/deliver/SKILL.md`，旧版加载 `.github/prompts/deliver.prompt.md`）。
 3. `deliver` 会通过集成终端调用 `copilot-deliver verify`、`copilot-deliver audit`、`checkpoint`（连续 3 次同指纹失败自动写入 `BLOCKED.md` 并退出 `3`）及 `evidence`；audit 命令只有一个来源：`copilot-deliver audit`。
 4. 在允许的情况下先本地提交，再重新运行 `copilot-deliver evidence`，让清单绑定到实际交付的提交；若证据是在未提交的工作区生成的，必须说明并在提交后重新生成。
-5. 所有确定性检查通过后进入独立只读审查：优先调用 `request_agent_handoff` 工具（VS Code 1.151+），旧版 VS Code 则点击 **Hand off to read-only deliver-verifier** 按钮。
+5. 所有确定性检查通过后，Stage 3 必须停止并报告 **`Pending read-only verifier`**（严禁自行报告 `APPROVE`，严禁通过 `runSubagent`/子 Agent 或会话内联自审）：优先调用 `request_agent_handoff` 工具（VS Code 1.151+）；若不可用/被抑制或为旧版 VS Code，请点击 **Hand off to read-only deliver-verifier** 按钮或新开独立交互式 `deliver-verifier` 会话并选用不同模型。
 
 ### 模式 2：本地自动 Runner（`vscode-agent` / `copilot-cli` / `mock`）
 
@@ -272,7 +278,7 @@ scripts/
 - [ ] **Workspace Trust 提示**：首次由 `vscode-agent` 打开新 worktree 窗口时，确认已信任工作区以确保钩子和终端正常运行。
 - [ ] **首次终端命令授权**：确认安全命令（`./scripts/verify.sh`、`copilot-deliver checkpoint`、`verify`、`audit`、`evidence`）匹配 `.vscode/settings.json`（或合并后的建议文件），且 `git push`、`rm -rf`、`.env` 保持拦截。
 - [ ] **Agent UI 钩子联动**：尝试修改受保护文件（如 `scripts/verify.sh` 或 `.github/hooks/hooks.json`）应被 `preToolUse` 拒绝；普通对话结束时 `hook-stop` 应静默退出 `0`、无报错。
-- [ ] **真实 `/deliver` 与 Handoff 切换**：输入 `/deliver docs/specs/_template.md`，点击 **Hand off to read-only deliver-verifier**，确认 VS Code 切换至只读且使用独立模型的 `deliver-verifier`。
+- [ ] **真实 `/deliver` 与 Handoff 切换**：开启 `chat.agentHost.handoffs.enabled`（切换后新开聊天会话），在普通交互模式下选择 `deliver` 自定义 Agent（**不要使用 `Autopilot`**），输入 `/deliver docs/specs/_template.md`，确认 Stage 3 停在 `Pending read-only verifier` 且未通过子 Agent 或会话内联自审，点击 **Hand off to read-only deliver-verifier**（或新开独立交互式 `deliver-verifier` 会话），确认 VS Code 切换至只读且使用不同可用模型的 `deliver-verifier`。
 
 ## 许可证
 

@@ -679,6 +679,90 @@ describe('init', () => {
     expect(doctorAfterReplace.checks.find((c) => c.id === 'codeowners')?.status).toBe('pass');
   });
 
+  it('scaffolds Stage 3 anti-subagent/anti-self-verification guardrails and non-Autopilot handoff guidance with zero hardcoded model ids', async () => {
+    const cwd = await makeTempDir();
+    await writeFile(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({ name: 'guardrail-app' }),
+      'utf8',
+    );
+
+    const result = await runInit({ cwd, yes: true });
+    expect(result.ok).toBe(true);
+
+    const deliverAgent = await readFile(
+      path.join(cwd, '.github', 'agents', 'deliver.agent.md'),
+      'utf8',
+    );
+    const deliverSkill = await readFile(
+      path.join(cwd, '.github', 'skills', 'deliver', 'SKILL.md'),
+      'utf8',
+    );
+    const deliverPrompt = await readFile(
+      path.join(cwd, '.github', 'prompts', 'deliver.prompt.md'),
+      'utf8',
+    );
+    const verifierAgent = await readFile(
+      path.join(cwd, '.github', 'agents', 'deliver-verifier.agent.md'),
+      'utf8',
+    );
+    const prVerifierSkill = await readFile(
+      path.join(cwd, '.github', 'skills', 'deliver-pr-verifier', 'SKILL.md'),
+      'utf8',
+    );
+    const instructions = await readFile(
+      path.join(cwd, '.github', 'copilot-instructions.md'),
+      'utf8',
+    );
+
+    for (const doc of [deliverAgent, deliverSkill, deliverPrompt]) {
+      expect(doc).toMatch(/runSubagent/i);
+      expect(doc).toMatch(/sub-?agent/i);
+      expect(doc).toMatch(/forbid|never\s+invoke/i);
+      expect(doc).toContain('Pending read-only verifier');
+      expect(doc).toMatch(/never.*APPROVE/i);
+      expect(doc).toMatch(/no\s+`?model:`?/i);
+      expect(doc).toMatch(/inherits?\s+the\s+implementer/i);
+      expect(doc).toMatch(/Autopilot/i);
+      expect(doc).toMatch(/interactive/i);
+      expect(doc).toContain('chat.agentHost.handoffs.enabled');
+      expect(doc).toMatch(/unavailable|suppressed/i);
+      expect(doc).toMatch(/distinct model/i);
+    }
+
+    expect(verifierAgent).toContain('tools: [read, search]');
+    expect(verifierAgent).toContain('strict-tools-list: true');
+    expect(verifierAgent).toContain('model-policy: required');
+    expect(verifierAgent).toContain('handoffs: []');
+    expect(verifierAgent).not.toMatch(/^\s*model:\s*\S+/im);
+    expect(verifierAgent).toMatch(/runSubagent/i);
+    expect(verifierAgent).toMatch(/sub-?agent/i);
+    expect(verifierAgent).toMatch(/Autopilot/i);
+    expect(verifierAgent).toMatch(/no\s+`?model:`?/i);
+    expect(verifierAgent).toMatch(/inherits?\s+the\s+implementer/i);
+    expect(verifierAgent).toMatch(/refuse to emit `?APPROVE`?/i);
+
+    expect(prVerifierSkill).toMatch(/runSubagent/i);
+    expect(prVerifierSkill).toMatch(/sub-?agent/i);
+    expect(prVerifierSkill).toMatch(/inline/i);
+    expect(prVerifierSkill).toContain('Pending read-only verifier');
+    expect(prVerifierSkill).toMatch(/never.*APPROVE/i);
+
+    expect(instructions.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(100);
+    expect(instructions).toMatch(/Autopilot/i);
+    expect(instructions).toContain('chat.agentHost.handoffs.enabled');
+    expect(instructions).toContain('Pending read-only verifier');
+    expect(instructions).toMatch(/runSubagent/i);
+
+    const vendorModelIdRegex =
+      /\b(gpt-[0-9]|claude-[0-9]|claude-(sonnet|opus|haiku)|gemini-[0-9]|o[134]-mini|o[134]\b|deepseek-|llama-[0-9]|qwen[0-9]|grok-[0-9])/i;
+    for (const written of result.writtenFiles) {
+      const content = await readFile(path.join(cwd, written), 'utf8');
+      expect(content).not.toMatch(/^\s*model:\s*\S+/im);
+      expect(content).not.toMatch(vendorModelIdRegex);
+    }
+  });
+
   it('never overwrites an existing custom .vscode/settings.json and writes recommended settings side-by-side', async () => {
     const cwd = await makeTempDir();
     await writeFile(path.join(cwd, 'package.json'), JSON.stringify({ name: 'custom-vscode' }), 'utf8');

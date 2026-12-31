@@ -12,7 +12,7 @@ The plugin is a convenience entry point, not the primary install path. For the f
 pipeline (CLI gates, checkpoint receipts, Playwright evidence, PR bodies) use one of:
 
 - `npx copilot-deliver init` — scaffold the whole delivery setup into your repository.
-- VS Code Agent UI — run `/deliver` after `init` has created `.github/prompts/deliver.prompt.md`.
+- VS Code Agent UI — select the `deliver` custom agent in normal interactive mode (do not use `Autopilot`, and enable `chat.agentHost.handoffs.enabled`) after `init` scaffolds `.github/`, run `/deliver`, stop at `Pending read-only verifier`, and hand off interactively to `deliver-verifier` on a distinct model (never via subagent or self-verification).
 
 Install the CLI alongside the plugin if you want the skills to record checkpoints:
 
