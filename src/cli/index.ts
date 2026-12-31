@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Command, CommanderError } from 'commander';
 import { runAudit } from '../audit/index.js';
@@ -29,7 +30,11 @@ import { runDelivery, runWatch } from '../runner/index.js';
 import { runVerify } from '../verify/index.js';
 import { z } from 'zod';
 
-const PACKAGE_VERSION = '0.1.2';
+const PACKAGE_VERSION: string = (
+  JSON.parse(
+    readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+  ) as { version: string }
+).version;
 
 function parseContractType(value: string): ContractType {
   const parsed = ContractTypeSchema.safeParse(value);

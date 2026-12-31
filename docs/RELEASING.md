@@ -7,6 +7,37 @@ This document covers the two outward-facing release surfaces:
 
 ---
 
+## Versioning and Changelog Policy
+
+### Single source of truth for the version
+
+`package.json` `version` is the single source of truth for the project version. `src/cli/index.ts`
+reads it dynamically at runtime (via `readFileSync(new URL('../../package.json', import.meta.url))`)
+instead of hardcoding a version string, so `copilot-deliver --version` can never drift from
+`package.json`. `plugins/copilot-deliver/plugin.json` is kept in sync via
+`node scripts/build-plugin.mjs` (run it after every version change and commit the regenerated
+plugin files). The current `package.json` version is the pre-release `0.1.2`, which has not yet
+been published to npm, tagged, or turned into a GitHub Release.
+
+### Regular PRs merged into `main`
+
+* Only append entries under `## [Unreleased]` in `CHANGELOG.md`, following
+  [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) categories (`Added`, `Changed`,
+  `Fixed`, `Notes`) and naming the PR number.
+* Never edit an already-released version section (`## [X.Y.Z] - YYYY-MM-DD`).
+* Do not bump `package.json` `version`, tag, or publish from a regular feature PR.
+
+### Formal release workflow
+
+1. Bump `package.json` `version` and run `pnpm build && node scripts/build-plugin.mjs` so
+   `plugins/copilot-deliver/plugin.json` matches the new version.
+2. Promote `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, opening a fresh empty
+   `## [Unreleased]` section above it.
+3. Merge the release PR into `main` and verify `main` CI is green.
+4. Tag `vX.Y.Z` and publish the GitHub Release, which triggers the release workflow.
+
+---
+
 ## 1. One-time setup: npm trusted publishing (OIDC, no token)
 
 `.github/workflows/release.yml` publishes with `npm publish --access public` and authenticates through
