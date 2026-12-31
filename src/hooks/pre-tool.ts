@@ -379,11 +379,14 @@ function isReadOnlyGitSubcommandForm(subcommand: string, args: readonly string[]
 }
 
 const SAFE_DELIVERY_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'run',
+  'watch',
   'verify',
   'audit',
   'evidence',
   'checkpoint',
   'doctor',
+  'hook-stop',
   'hook-pre-tool',
   '--version',
   '-v',
@@ -2159,6 +2162,117 @@ function extractCopilotDeliverInvocation(tokens: readonly string[]): {
   return none;
 }
 
+/**
+ * How a guarded flag target is validated.
+ * - `protected`: the target must not resolve to (or inside) a protected path.
+ * - `forbidden`: the flag may not be passed from agent tool execution at all, because its value
+ *   would replace the repository's own governance configuration.
+ */
+type DeliveryGuardMode = 'protected' | 'forbidden';
+
+const DELIVERY_GUARDED_FLAGS: ReadonlyMap<string, ReadonlyMap<string, DeliveryGuardMode>> = new Map([
+  [
+    'evidence',
+    new Map<string, DeliveryGuardMode>([
+      ['--output', 'protected'],
+      ['-o', 'protected'],
+      ['--manifest', 'protected'],
+    ]),
+  ],
+  ['verify', new Map<string, DeliveryGuardMode>([['--canary-file', 'protected']])],
+  [
+    'run',
+    new Map<string, DeliveryGuardMode>([
+      ['--config', 'forbidden'],
+      ['--cwd', 'protected'],
+    ]),
+  ],
+  [
+    'watch',
+    new Map<string, DeliveryGuardMode>([
+      ['--config', 'forbidden'],
+      ['--cwd', 'protected'],
+    ]),
+  ],
+  ['hook-stop', new Map<string, DeliveryGuardMode>([['--cwd', 'protected']])],
+]);
+
+/** Audited subcommands (the safe set minus the `--version` / `--help` style aliases). */
+const AUDITED_DELIVERY_SUBCOMMANDS: readonly string[] = [...SAFE_DELIVERY_SUBCOMMANDS].filter(
+  (subcommand) => !subcommand.startsWith('-'),
+);
+
+interface DeliveryArgsVerdict {
+  allowed: boolean;
+  reason?: string;
+}
+
+async function checkCopilotDeliverArgs(
+  subcommand: string | undefined,
+  args: readonly string[],
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<DeliveryArgsVerdict> {
+  if (!subcommand || !SAFE_DELIVERY_SUBCOMMANDS.has(subcommand)) {
+    return {
+      allowed: false,
+      reason: `the "${subcommand ?? 'unknown'}" subcommand is not on the audited allowlist`,
+    };
+  }
+  const guardedFlags = DELIVERY_GUARDED_FLAGS.get(subcommand);
+  if (!guardedFlags) {
+    return { allowed: true };
+  }
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg) {
+      continue;
+    }
+    let flag: string | undefined;
+    let target: string | undefined;
+    if (guardedFlags.has(arg)) {
+      flag = arg;
+      target = args[i + 1];
+      i += 1;
+    } else {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = arg.slice(0, eqIdx);
+        if (guardedFlags.has(key)) {
+          flag = key;
+          target = arg.slice(eqIdx + 1);
+        }
+      }
+    }
+    if (target === undefined || flag === undefined) {
+      continue;
+    }
+    const mode = guardedFlags.get(flag);
+    if (!mode) {
+      continue;
+    }
+    if (mode === 'forbidden') {
+      return {
+        allowed: false,
+        reason: `the ${flag} flag is not allowed from agent tool execution because it would replace the repository's own governance configuration (the pinned .copilot-deliver.json is auto-discovered)`,
+      };
+    }
+    const matched =
+      (await matchesProtectedOrAncestor(effectiveCwd, realRepoRoot, target, protectedPaths, protectedAncestors)) ??
+      (await matchesProtectedOrAncestor(realCwd, realRepoRoot, target, protectedPaths, protectedAncestors));
+    if (matched) {
+      return {
+        allowed: false,
+        reason: `the ${flag} flag must not target protected path "${target}" (matched "${matched}")`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 async function isSafeCopilotDeliverArgs(
   subcommand: string | undefined,
   args: readonly string[],
@@ -2168,40 +2282,25 @@ async function isSafeCopilotDeliverArgs(
   protectedPaths: readonly string[],
   protectedAncestors: ReadonlySet<string>,
 ): Promise<boolean> {
-  if (!subcommand || !SAFE_DELIVERY_SUBCOMMANDS.has(subcommand)) {
-    return false;
-  }
-  if (subcommand === 'evidence' || subcommand === 'verify') {
-    const guardedFlags =
-      subcommand === 'evidence'
-        ? new Set(['--output', '-o', '--manifest'])
-        : new Set(['--canary-file']);
-    for (let i = 0; i < args.length; i += 1) {
-      const arg = args[i];
-      if (!arg) {
-        continue;
-      }
-      let target: string | undefined;
-      if (guardedFlags.has(arg)) {
-        target = args[i + 1];
-        i += 1;
-      } else {
-        const eqIdx = arg.indexOf('=');
-        if (eqIdx !== -1 && guardedFlags.has(arg.slice(0, eqIdx))) {
-          target = arg.slice(eqIdx + 1);
-        }
-      }
-      if (target !== undefined) {
-        const matched =
-          (await matchesProtectedOrAncestor(effectiveCwd, realRepoRoot, target, protectedPaths, protectedAncestors)) ??
-          (await matchesProtectedOrAncestor(realCwd, realRepoRoot, target, protectedPaths, protectedAncestors));
-        if (matched) {
-          return false;
-        }
-      }
-    }
-  }
-  return true;
+  const verdict = await checkCopilotDeliverArgs(
+    subcommand,
+    args,
+    effectiveCwd,
+    realCwd,
+    realRepoRoot,
+    protectedPaths,
+    protectedAncestors,
+  );
+  return verdict.allowed;
+}
+
+function formatDeliveryDenyMessage(subcommand: string | undefined, reason: string): string {
+  const label = subcommand ? `"${subcommand}"` : 'unknown';
+  return [
+    `Blocked copilot-deliver ${label} invocation: ${reason}.`,
+    `Audited copilot-deliver subcommands are: ${AUDITED_DELIVERY_SUBCOMMANDS.join(', ')}.`,
+    'Protected paths may be passed as read-only inputs (for example the run/watch spec argument); guarded flags such as --config, --cwd, --output, --manifest and --canary-file must never target a protected path.',
+  ].join(' ');
 }
 
 function hasUnsafePkgRunnerFlag(args: readonly string[]): boolean {
@@ -2917,6 +3016,60 @@ function isSafePipeFilter(tokens: readonly string[]): boolean {
   return isReadOnlyFilterCommand(tokens);
 }
 
+/**
+ * Pipe stages that can write files. For these commands every file they can write is described by
+ * MUTATOR_SPECS, so the per-target reasoning rule 7b already applies to repository writes can be
+ * reused here: a stage is only acceptable when all of its write targets stay outside the
+ * repository working tree and outside every protected path.
+ */
+const WRITE_STAGE_PIPE_BASES: ReadonlySet<string> = new Set(['tee', 'cp', 'install', 'dd']);
+
+async function isWriteStageOutsideRepo(
+  tokens: readonly string[],
+  segmentCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<boolean> {
+  const base = extractCommandBasename(tokens[0] ?? '');
+  if (!WRITE_STAGE_PIPE_BASES.has(base)) {
+    return false;
+  }
+  for (const rawTarget of collectMutatorWriteTargets(base, tokens)) {
+    const cleaned = stripShellPathPrefixes(rawTarget, segmentCwd);
+    if (cleaned.length === 0) {
+      return false;
+    }
+    if (cleaned.includes('$') || cleaned.includes('`')) {
+      // An unresolved variable or substitution cannot be proven to stay outside the repository.
+      return false;
+    }
+    if (await targetsRepositoryPath(segmentCwd, realCwd, realRepoRoot, cleaned)) {
+      return false;
+    }
+    const matched =
+      (await matchesProtectedOrAncestor(
+        segmentCwd,
+        realRepoRoot,
+        cleaned,
+        protectedPaths,
+        protectedAncestors,
+      )) ??
+      (await matchesProtectedOrAncestor(
+        realCwd,
+        realRepoRoot,
+        cleaned,
+        protectedPaths,
+        protectedAncestors,
+      ));
+    if (matched) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const MUTATOR_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-o',
   '-O',
@@ -3133,6 +3286,11 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
       operands = operands.slice(1);
     }
   }
+  // `install -d` / `install -D` prepare every operand (directory creation and mode changes), so
+  // all of them are write targets rather than just the last one.
+  if (base === 'install' && args.some((arg) => arg === '-d' || arg === '-D' || arg === '--directory')) {
+    return [...targets, ...operands];
+  }
   if (spec.positionalMode === 'last') {
     const last = operands[operands.length - 1];
     if (last !== undefined) {
@@ -3258,11 +3416,12 @@ async function isAllowedNewE2eGitAddPath(params: {
     : path.resolve(gitCwd, decoded);
   try {
     const stat = await lstat(abs);
-    if (stat.isSymbolicLink() || stat.isDirectory()) {
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       return false;
     }
   } catch {
-    // Non-existent file still gets checked strictly against repo bounds & HEAD below.
+    // The allowance covers staging a newly created acceptance test, never staging its deletion.
+    return false;
   }
 
   const resolvedAbs = await resolveWithExistingParent(abs);
@@ -3301,16 +3460,44 @@ async function isAllowedNewE2eGitAddPath(params: {
 
   const git = new ExecGitClient();
   if (await git.isGitRepo(realRepoRoot)) {
-    const headSha = await git.resolveRef(realRepoRoot, 'HEAD');
-    if (headSha !== null) {
-      const existingAtHead = await git.getFileAtRef(realRepoRoot, 'HEAD', relPath);
-      if (existingAtHead !== null) {
-        return false;
-      }
+    // "New" is judged against the delivery's base ref (merge-base with origin/main or main), the
+    // same reference the official audit gate diffs against. A spec this delivery added therefore
+    // stays stageable across Stage 1 and Stage 3, while any protected test that already existed on
+    // the base ref can never be modified or deleted through this allowance.
+    const baseRef = await resolveDeliveryBaseRef(git, realRepoRoot);
+    const comparisonRef = baseRef ?? 'HEAD';
+    const existingAtBase = await git.getFileAtRef(realRepoRoot, comparisonRef, relPath);
+    if (existingAtBase !== null) {
+      return false;
     }
   }
 
   return true;
+}
+
+/**
+ * Resolves the commit a delivery branch forked from, mirroring the audit gate's base ref resolution
+ * (origin/main first, then main). Returns null when neither ref is available so callers can fall
+ * back to the stricter HEAD comparison.
+ */
+async function resolveDeliveryBaseRef(
+  git: ExecGitClient,
+  repoRoot: string,
+): Promise<string | null> {
+  for (const candidate of ['origin/main', 'main']) {
+    if ((await git.resolveRef(repoRoot, candidate)) === null) {
+      continue;
+    }
+    try {
+      const mergeBase = await git.getMergeBase(repoRoot, candidate, 'HEAD');
+      if (mergeBase.length > 0) {
+        return mergeBase;
+      }
+    } catch {
+      // Unrelated histories or a missing ref: try the next candidate.
+    }
+  }
+  return null;
 }
 
 async function isAuditedSafeCommandForProtectedPath(
@@ -4093,6 +4280,35 @@ async function evaluateShellCommand(
       );
     }
 
+    // 4b. Guarded flags of audited `copilot-deliver` subcommands are enforced even when the
+    //     invocation mentions no protected path, so a pipeline cannot be pointed at a foreign
+    //     governance configuration through an argument alone.
+    if (
+      deliveryInvocation.isDelivery &&
+      deliveryInvocation.allowListEligible &&
+      deliveryInvocation.subcommand &&
+      SAFE_DELIVERY_SUBCOMMANDS.has(deliveryInvocation.subcommand)
+    ) {
+      const guardedVerdict = await checkCopilotDeliverArgs(
+        deliveryInvocation.subcommand,
+        deliveryInvocation.args,
+        segmentCwd,
+        realCwd,
+        realRepoRoot,
+        protectedPaths,
+        protectedAncestors,
+      );
+      if (!guardedVerdict.allowed) {
+        return toResult(
+          'deny',
+          formatDeliveryDenyMessage(
+            deliveryInvocation.subcommand,
+            guardedVerdict.reason ?? 'this invocation is not on the audited allowlist',
+          ),
+        );
+      }
+    }
+
     // 5. Block dangerous git invocations regardless of wrappers.
     const gitDanger = checkDangerousGitCommand(dangerTokens);
     if (gitDanger) {
@@ -4558,7 +4774,8 @@ async function evaluateShellCommand(
       anyProtectedReference = true;
     }
 
-    // 10. Downstream pipe taint rule: anything piped from a protected path may only hit safe read-only filters.
+    // 10. Downstream pipe taint rule: anything piped from a protected path may only hit safe read-only
+    //     filters, or a write-capable stage whose write targets all stay outside the repository.
     if (pipelineTouchesProtected) {
       const repoWriteTarget = await findRepoWriteRedirectTarget(
         segment,
@@ -4570,7 +4787,15 @@ async function evaluateShellCommand(
         !segment.hasCommandSubstitution &&
         !segment.hasSubshellGrouping &&
         !hasDangerousEnvVar &&
-        isSafePipeFilter(cmdTokens);
+        (isSafePipeFilter(cmdTokens) ||
+          (await isWriteStageOutsideRepo(
+            cmdTokens,
+            segmentCwd,
+            realCwd,
+            realRepoRoot,
+            protectedPaths,
+            protectedAncestors,
+          )));
       if (!safePipe) {
         return toResult(
           'deny',
@@ -4601,6 +4826,20 @@ async function evaluateShellCommand(
         protectedAncestors,
       );
       if (!auditedSafe) {
+        const delivery = extractCopilotDeliverInvocation(cmdTokens);
+        if (delivery.isDelivery) {
+          const verdict = await checkCopilotDeliverArgs(
+            delivery.subcommand,
+            delivery.args,
+            segmentCwd,
+            realCwd,
+            realRepoRoot,
+            protectedPaths,
+            protectedAncestors,
+          );
+          const reason = verdict.reason ?? 'this invocation is not on the audited allowlist';
+          return toResult('deny', formatDeliveryDenyMessage(delivery.subcommand, reason));
+        }
         return toResult(
           'deny',
           `Blocked shell command referencing protected path ${referencedProtected}. Only audited read-only commands, safe git operations, repo gate scripts, and copilot-deliver invocations are allowed.`,
