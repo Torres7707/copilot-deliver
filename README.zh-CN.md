@@ -201,6 +201,8 @@ copilot-deliver init --cwd /path/to/your-app --yes
 2. **开启 VS Code 设置 `chat.agentHost.handoffs.enabled`**：如果看不到 handoff 按钮或 `request_agent_handoff`，请开启该设置并在切换后**新开一个聊天会话**。
 3. **坚持不硬编码模型 ID 的原则**：`.github/agents/deliver-verifier.agent.md` 保留 `model-policy: required` 且不写死 `model:` 字段（绝不固定或点名特定厂商模型 ID）。正因如此，Stage 3 严禁通过 `runSubagent`/后台子 Agent 调用 `deliver-verifier` 或在实现方会话内联自审；实现方必须停在 `Pending read-only verifier` 且不得自行报告 `APPROVE`，转而通过 `request_agent_handoff` 交接（若不可用或被抑制，则提示用户点击 handoff 按钮或新开独立交互式 `deliver-verifier` 会话并从自己的模型目录选择不同模型）。
 
+#### 执行步骤
+
 1. 用 VS Code 打开已初始化的仓库。
 2. 在 Copilot Chat 普通交互模式下选择 **`deliver` 自定义 Agent**（**不要使用 `Autopilot`**），然后运行 `/deliver docs/specs/my-feature.md`（VS Code 1.151+ 加载 `.github/skills/deliver/SKILL.md`，旧版加载 `.github/prompts/deliver.prompt.md`）。
 3. `deliver` 会通过集成终端调用 `copilot-deliver verify`、`copilot-deliver audit`、`checkpoint`（连续 3 次同指纹失败自动写入 `BLOCKED.md` 并退出 `3`）及 `evidence`；audit 命令只有一个来源：`copilot-deliver audit`。

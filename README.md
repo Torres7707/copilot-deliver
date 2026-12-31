@@ -201,6 +201,8 @@ copilot-deliver init --cwd /path/to/your-app --yes
 2. **Enable VS Code setting `chat.agentHost.handoffs.enabled`**: Toggle it on and start a fresh chat session after toggling if handoff buttons or `request_agent_handoff` do not appear.
 3. **Keep the no-hardcoded-model principle intact**: `.github/agents/deliver-verifier.agent.md` keeps `model-policy: required` with no `model:` field (never pinning or naming a specific vendor model ID). Because no model is pinned, Stage 3 forbids invoking `deliver-verifier` via `runSubagent` / background sub-agent or running verification inline inside the implementer's session/model — the implementer stops at `Pending read-only verifier` without self-reporting `APPROVE`, and hands off via `request_agent_handoff` (or instructs you to click the handoff button or open a fresh interactive `deliver-verifier` session on a distinct model from your own catalog).
 
+#### Workflow steps
+
 1. Open the initialized repository in VS Code.
 2. Open Copilot Chat in normal interactive mode, select the **`deliver` custom agent** (do **not** use `Autopilot`), and run `/deliver docs/specs/my-feature.md` (VS Code 1.151+ loads `.github/skills/deliver/SKILL.md`; older VS Code loads `.github/prompts/deliver.prompt.md`).
 3. `deliver` runs Stage 0 -> Stage 1 -> Stage 2 using `copilot-deliver verify`, `copilot-deliver audit`, `checkpoint` (hard 3-round breaker exiting `3` with `BLOCKED.md`), and `evidence`. The audit command has exactly one source: `copilot-deliver audit`.
