@@ -325,6 +325,76 @@ describe('diagnostic redaction helpers', () => {
     }
   });
 
+  it('redacts adversarial whitespace, malformed delimiters, and subsequent fields linearly', async () => {
+    const whitespaceWithTail = `content: prefix${' '.repeat(50_000)}SECRET_TAIL\n`;
+    const whitespaceWithoutTail = `content: prefix${' '.repeat(50_000)}`;
+    const started = Date.now();
+    const redactedWhitespace = redactSecrets(whitespaceWithTail);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(redactedWhitespace).not.toContain('SECRET_TAIL');
+    expect(redactedWhitespace).toContain('content: [REDACTED]');
+    const startedNoTail = Date.now();
+    const redactedNoTail = redactSecrets(whitespaceWithoutTail);
+    expect(Date.now() - startedNoTail).toBeLessThan(500);
+    expect(redactedNoTail.startsWith('content: [REDACTED]')).toBe(true);
+    expect(redactedNoTail.length).toBeLessThan(200);
+
+    const malformedInput = [
+      'toolArgs: {[}TRUNCATED_TOOLARGS_SENTINEL',
+      '{"toolArgs":{[}TRAILING_SENTINEL}',
+      'toolArgs: {"a":[1,2}}LEAK_SENTINEL',
+    ].join('\n');
+    const malformedRedacted = redactSecrets(malformedInput);
+    for (const sentinel of ['TRUNCATED_TOOLARGS_SENTINEL', 'TRAILING_SENTINEL', 'LEAK_SENTINEL']) {
+      expect(malformedRedacted).not.toContain(sentinel);
+    }
+    expect(malformedRedacted).toContain('toolArgs: [REDACTED]');
+
+    const subsequent = [
+      'patch: [redacted: patch content] content: AFTER_MARKER_SECRET',
+      "don't leak content: AFTER_APOSTROPHE_SECRET",
+    ].join('\n');
+    const subsequentRedacted = redactSecrets(subsequent);
+    expect(subsequentRedacted).not.toContain('AFTER_MARKER_SECRET');
+    expect(subsequentRedacted).not.toContain('AFTER_APOSTROPHE_SECRET');
+    expect(subsequentRedacted).toContain('patch: [redacted: patch content]');
+    expect(subsequentRedacted).toContain('content: [REDACTED]');
+
+    const commaJson = '{"content":123,"next":"ok"}';
+    expect(redactSecrets(commaJson)).toBe('{"content":"[REDACTED]","next":"ok"}');
+
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await recordDiagnosticEvent({
+      cwd: repo,
+      level: 'error',
+      event: 'cli.error',
+      command: 'run',
+      summary: `${whitespaceWithTail}${whitespaceWithoutTail}`,
+      error: `${malformedInput}\n${subsequent}`,
+    });
+    const cliRaw = await readFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'cli.jsonl'),
+      'utf8',
+    );
+    const errorRaw = await readFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      'utf8',
+    );
+    for (const raw of [cliRaw, errorRaw]) {
+      for (const sentinel of [
+        'SECRET_TAIL',
+        'TRUNCATED_TOOLARGS_SENTINEL',
+        'TRAILING_SENTINEL',
+        'LEAK_SENTINEL',
+        'AFTER_MARKER_SECRET',
+        'AFTER_APOSTROPHE_SECRET',
+      ]) {
+        expect(raw).not.toContain(sentinel);
+      }
+    }
+  });
+
   it('keeps env path redaction linear on adversarial pathological input', () => {
     const pathological = `/.env.a${'/'.repeat(5000)}x`;
     const started = Date.now();

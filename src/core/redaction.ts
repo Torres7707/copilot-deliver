@@ -136,6 +136,7 @@ const PRESERVED_FIELD_CELLS: readonly string[] = [
   '[redacted: patch content]',
   '[redacted: diff content]',
 ];
+const MAX_QUOTED_KEY_LOOKAHEAD = 64;
 
 function isForbiddenDiagnosticFieldName(name: string): boolean {
   return FORBIDDEN_DIAGNOSTIC_FIELD_NAMES.has(name.toLowerCase());
@@ -149,17 +150,37 @@ function isIdentifierChar(ch: string): boolean {
   return ch.length > 0 && IDENTIFIER_CHAR_REGEX.test(ch);
 }
 
-function skipWhitespace(text: string, index: number): number {
+function skipHorizontalWhitespace(text: string, index: number): number {
   let cursor = index;
   while (cursor < text.length) {
     const ch = text.charAt(cursor);
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+    if (ch === ' ' || ch === '\t') {
       cursor += 1;
       continue;
     }
     break;
   }
   return cursor;
+}
+
+function hasAssignmentAt(text: string, startIndex: number): boolean {
+  if (startIndex >= text.length || !isIdentifierChar(text.charAt(startIndex))) {
+    return false;
+  }
+  let nameEnd = startIndex;
+  while (nameEnd < text.length && isIdentifierChar(text.charAt(nameEnd))) {
+    nameEnd += 1;
+  }
+  const opEnd = skipHorizontalWhitespace(text, nameEnd);
+  if (opEnd >= text.length) {
+    return false;
+  }
+  const op = text.charAt(opEnd);
+  if (op !== ':' && op !== '=') {
+    return false;
+  }
+  const name = text.slice(startIndex, nameEnd);
+  return isForbiddenDiagnosticFieldName(name) || isSecretAssignmentKeyName(name);
 }
 
 function scanQuotedStringEnd(text: string, startIndex: number): number {
@@ -180,23 +201,42 @@ function scanQuotedStringEnd(text: string, startIndex: number): number {
 }
 
 function scanBalancedValueEnd(text: string, startIndex: number): number {
-  let depth = 0;
+  const expectedClosers: string[] = [];
   let index = startIndex;
   while (index < text.length) {
     const ch = text.charAt(index);
     if (ch === '"' || ch === "'") {
       index = scanQuotedStringEnd(text, index);
+      if (index >= text.length) {
+        return text.length;
+      }
       continue;
     }
-    if (ch === '{' || ch === '[' || ch === '(') {
-      depth += 1;
+    if (ch === '{') {
+      expectedClosers.push('}');
+      index += 1;
+      continue;
+    }
+    if (ch === '[') {
+      expectedClosers.push(']');
+      index += 1;
+      continue;
+    }
+    if (ch === '(') {
+      expectedClosers.push(')');
       index += 1;
       continue;
     }
     if (ch === '}' || ch === ']' || ch === ')') {
-      depth -= 1;
+      if (
+        expectedClosers.length === 0 ||
+        expectedClosers[expectedClosers.length - 1] !== ch
+      ) {
+        return text.length;
+      }
+      expectedClosers.pop();
       index += 1;
-      if (depth <= 0) {
+      if (expectedClosers.length === 0) {
         return index;
       }
       continue;
@@ -206,7 +246,12 @@ function scanBalancedValueEnd(text: string, startIndex: number): number {
   return text.length;
 }
 
-function findUnquotedValueEnd(text: string, startIndex: number, stopAtAssignment: boolean): number {
+function findUnquotedValueEnd(
+  text: string,
+  startIndex: number,
+  stopAtAssignment: boolean,
+  stopAtComma = false,
+): number {
   let index = startIndex;
   while (index < text.length) {
     const ch = text.charAt(index);
@@ -217,126 +262,128 @@ function findUnquotedValueEnd(text: string, startIndex: number, stopAtAssignment
       ch === '&' ||
       ch === '|' ||
       ch === '}' ||
-      ch === ']'
+      ch === ']' ||
+      (stopAtComma && ch === ',')
     ) {
       break;
     }
-    if (stopAtAssignment && (ch === ' ' || ch === '\t')) {
-      const nextAssignment = findNextAssignmentStartFrom(text, index);
-      if (nextAssignment !== -1) {
+    if (ch === ' ' || ch === '\t') {
+      const wsEnd = skipHorizontalWhitespace(text, index);
+      if (stopAtAssignment && hasAssignmentAt(text, wsEnd)) {
         return index;
       }
+      index = wsEnd;
+      continue;
     }
     index += 1;
   }
   return index;
 }
 
-function findNextAssignmentStartFrom(text: string, startIndex: number): number {
-  const cursor = skipWhitespace(text, startIndex);
-  if (cursor >= text.length) {
-    return -1;
+function matchLeadingPreservedMarker(value: string): string | undefined {
+  for (const marker of PRESERVED_FIELD_CELLS) {
+    if (value.startsWith(marker)) {
+      return marker;
+    }
   }
-  let nameEnd = cursor;
-  while (nameEnd < text.length && isIdentifierChar(text.charAt(nameEnd))) {
-    nameEnd += 1;
-  }
-  if (nameEnd === cursor) {
-    return -1;
-  }
-  const opEnd = skipWhitespace(text, nameEnd);
-  if (opEnd >= text.length) {
-    return -1;
-  }
-  const op = text.charAt(opEnd);
-  if (op !== ':' && op !== '=') {
-    return -1;
-  }
-  const name = text.slice(cursor, nameEnd);
-  if (!isForbiddenDiagnosticFieldName(name) && !isSecretAssignmentKeyName(name)) {
-    return -1;
-  }
-  return cursor;
+  return undefined;
 }
 
-function isPreservedFieldCell(value: string): boolean {
-  const trimmed = value.trim();
-  return PRESERVED_FIELD_CELLS.some(
-    (cell) => trimmed === cell || trimmed.startsWith(`${cell} `) || trimmed.startsWith(`${cell}\n`),
-  );
+function tryScanQuotedFieldKey(
+  text: string,
+  startIndex: number,
+): { keyEnd: number; key: string; colonIndex: number; valueStart: number } | undefined {
+  const quote = text.charAt(startIndex);
+  const maxEnd = Math.min(text.length, startIndex + MAX_QUOTED_KEY_LOOKAHEAD);
+  let cursor = startIndex + 1;
+  while (cursor < maxEnd) {
+    const ch = text.charAt(cursor);
+    if (ch === '\\') {
+      cursor += 2;
+      continue;
+    }
+    if (ch === quote) {
+      const keyEnd = cursor + 1;
+      const key = text.slice(startIndex + 1, cursor);
+      if (!isForbiddenDiagnosticFieldName(key)) {
+        return undefined;
+      }
+      const colonIndex = skipHorizontalWhitespace(text, keyEnd);
+      if (colonIndex >= text.length || text.charAt(colonIndex) !== ':') {
+        return undefined;
+      }
+      const valueStart = skipHorizontalWhitespace(text, colonIndex + 1);
+      return { keyEnd, key, colonIndex, valueStart };
+    }
+    cursor += 1;
+  }
+  return undefined;
 }
 
 function redactSerializedDiagnosticFields(value: string): string {
   let output = '';
   let index = 0;
-  while (index < value.length) {
+  const length = value.length;
+  while (index < length) {
     const ch = value.charAt(index);
-    // Quoted/JSON key path.
     if (ch === '"' || ch === "'") {
-      const keyEnd = scanQuotedStringEnd(value, index);
-      const key = value.slice(index + 1, keyEnd - 1);
-      const colonIndex = skipWhitespace(value, keyEnd);
-      if (
-        isForbiddenDiagnosticFieldName(key) &&
-        colonIndex < value.length &&
-        value.charAt(colonIndex) === ':'
-      ) {
-        const valueStart = skipWhitespace(value, colonIndex + 1);
-        output += value.slice(index, valueStart);
-        if (valueStart < value.length) {
-          const next = value.charAt(valueStart);
+      const quotedKey = tryScanQuotedFieldKey(value, index);
+      if (quotedKey !== undefined) {
+        output += value.slice(index, quotedKey.valueStart);
+        if (quotedKey.valueStart < length) {
+          const next = value.charAt(quotedKey.valueStart);
           if (next === '"' || next === "'") {
-            const end = scanQuotedStringEnd(value, valueStart);
+            const end = scanQuotedStringEnd(value, quotedKey.valueStart);
             output += `${next}[REDACTED]${next}`;
             index = end;
             continue;
           }
           if (next === '{' || next === '[') {
-            const end = scanBalancedValueEnd(value, valueStart);
+            const end = scanBalancedValueEnd(value, quotedKey.valueStart);
             output += '"[REDACTED]"';
             index = end;
-            if (end === value.length) {
-              // Truncated nested payload: consume the remainder so partial inner values never leak.
+            if (end >= length) {
               break;
             }
             continue;
           }
-          const end = findUnquotedValueEnd(value, valueStart, false);
+          const end = findUnquotedValueEnd(value, quotedKey.valueStart, false, true);
           output += '"[REDACTED]"';
           index = end;
           continue;
         }
-        index = valueStart;
+        index = quotedKey.valueStart;
         continue;
       }
-      output += value.slice(index, keyEnd);
-      index = keyEnd;
+      // Not a forbidden key: copy only this quote (bounded lookahead avoids O(n^2) rescans)
+      output += ch;
+      index += 1;
       continue;
     }
-    // Unquoted field identifier path.
     if (isIdentifierChar(ch)) {
       let nameEnd = index;
-      while (nameEnd < value.length && isIdentifierChar(value.charAt(nameEnd))) {
+      while (nameEnd < length && isIdentifierChar(value.charAt(nameEnd))) {
         nameEnd += 1;
       }
       const name = value.slice(index, nameEnd);
-      const opEnd = skipWhitespace(value, nameEnd);
+      const opEnd = skipHorizontalWhitespace(value, nameEnd);
       if (
         isForbiddenDiagnosticFieldName(name) &&
-        opEnd < value.length &&
+        opEnd < length &&
         (value.charAt(opEnd) === ':' || value.charAt(opEnd) === '=')
       ) {
         output += value.slice(index, opEnd + 1);
-        const cursor = skipWhitespace(value, opEnd + 1);
-        if (cursor >= value.length) {
+        const cursor = skipHorizontalWhitespace(value, opEnd + 1);
+        if (cursor >= length) {
           output += value.slice(opEnd + 1);
           index = cursor;
           continue;
         }
         output += value.slice(opEnd + 1, cursor);
-        if (isPreservedFieldCell(value.slice(cursor, Math.min(value.length, cursor + 30)))) {
-          output += value.slice(cursor);
-          index = value.length;
+        const marker = matchLeadingPreservedMarker(value.slice(cursor));
+        if (marker !== undefined) {
+          output += marker;
+          index = cursor + marker.length;
           continue;
         }
         const next = value.charAt(cursor);
@@ -350,7 +397,7 @@ function redactSerializedDiagnosticFields(value: string): string {
           const end = scanBalancedValueEnd(value, cursor);
           output += '[REDACTED]';
           index = end;
-          if (end === value.length) {
+          if (end >= length) {
             break;
           }
           continue;
@@ -359,7 +406,8 @@ function redactSerializedDiagnosticFields(value: string): string {
         output += '[REDACTED]';
         if (end > cursor && (value.charAt(end) === ' ' || value.charAt(end) === '\t')) {
           output += ' ';
-          index = end + 1;
+          const wsEnd = skipHorizontalWhitespace(value, end);
+          index = wsEnd;
         } else {
           index = end === cursor ? cursor + 1 : end;
         }
