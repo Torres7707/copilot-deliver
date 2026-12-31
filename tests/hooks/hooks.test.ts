@@ -1389,8 +1389,7 @@ describe('hooks', () => {
       { label: 'standalone > protected', command: '> docs/specs/order-export.md' },
       { label: 'no-space echo x>protected', command: 'echo x>docs/specs/order-export.md' },
       { label: 'redirect > .env', command: 'echo x > .env' },
-      { label: 'protected read with > /tmp/out', command: 'cat docs/specs/order-export.md > /tmp/out.txt' },
-      { label: 'protected read with 2> /tmp/err', command: 'cat docs/specs/order-export.md 2> /tmp/err.txt' },
+      { label: 'subshell redirect protected read', command: '(cat docs/specs/order-export.md) > /tmp/out.txt' },
       // Chaining & grouping
       { label: 'chain ; rm -rf .github/hooks', command: 'cat docs/specs/order-export.md; rm -rf .github/hooks' },
       { label: 'chain && redirect scripts/verify.sh', command: 'cat docs/specs/order-export.md && echo x > scripts/verify.sh' },
@@ -1398,7 +1397,6 @@ describe('hooks', () => {
       { label: 'newline rm -rf', command: 'cat docs/specs/order-export.md\nrm -rf scripts/verify.sh' },
       { label: 'subshell git push', command: '(git push origin main)' },
       { label: 'brace group rm -rf /', command: '{ rm -rf /; }' },
-      { label: 'subshell redirect protected read', command: '(cat docs/specs/order-export.md) > /tmp/out.txt' },
       { label: 'cd .github && rm -rf hooks', command: 'cd .github && rm -rf hooks' },
       { label: 'cd docs && sed -i spec', command: 'cd docs && sed -i s/a/b/ specs/order-export.md' },
       // Pipes
@@ -1413,9 +1411,7 @@ describe('hooks', () => {
       { label: 'pipe protected to ruby', command: 'cat docs/specs/order-export.md | ruby' },
       { label: 'pipe protected to xargs rm', command: 'cat docs/specs/order-export.md | xargs rm' },
       { label: 'pipe protected to eval', command: 'cat docs/specs/order-export.md | eval' },
-      { label: 'pipe protected to sed', command: 'cat docs/specs/order-export.md | sed s/a/b/' },
       { label: 'transitive pipe to tee', command: 'cat docs/specs/order-export.md | head -n 10 | tee /tmp/out' },
-      { label: 'transitive pipe with redirect', command: 'cat docs/specs/order-export.md | head -n 10 > /tmp/out' },
       { label: 'pipe protected to sort -o', command: 'cat docs/specs/order-export.md | sort -o /tmp/out' },
       { label: 'pipe protected to uniq output file', command: 'cat docs/specs/order-export.md | uniq - /tmp/out' },
       { label: 'echo git push piped to sh', command: 'echo "git push" | sh' },
@@ -1699,6 +1695,116 @@ describe('hooks', () => {
       expect(res.decision, `expected allow for: ${command} (reason: ${res.reason})`).toBe('allow');
       expect(res.exitCode).toBe(0);
       expect(res.stderr).toBe('');
+    }
+  }, 20000);
+  it('runHookPreTool allows pure read-only commands on protected paths and blocks every repo mutation', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};', 'utf8');
+    await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}', 'utf8');
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const spec = 'tests/e2e/orders-console.spec.ts';
+    const ref = 'feat/order-export-csv:' + spec;
+
+    const allowedCommands = [
+      // The two dogfood false denials
+      "git show " + ref + " | sed -n '251,570p'",
+      'git show ' + ref + ' > /tmp/export-e2e.txt && wc -l /tmp/export-e2e.txt',
+      // read-only git reads on protected paths piped into read-only filters
+      'git show ' + ref + ' | head -50',
+      'git show ' + ref + ' | tail -20',
+      'git show ' + ref + ' | grep -n export',
+      'git show ' + ref + ' | wc -l',
+      "git show " + ref + " | awk '{print $1}'",
+      'git show ' + ref + ' | cut -d: -f1',
+      'git show ' + ref + ' | less',
+      'git show ' + ref + ' | cat',
+      'git show ' + ref + ' | column -t',
+      'git show ' + ref + ' | nl',
+      'git show ' + ref + ' | od -c',
+      'git show ' + ref + ' | xxd',
+      'git show ' + ref + ' | tr a-z A-Z',
+      'git show ' + ref + ' | sort',
+      'git show ' + ref + ' | uniq',
+      'git show ' + ref + ' | diff - /dev/null',
+      'git show ' + ref + ' | comm - /dev/null',
+      'git show ' + ref + ' | jq .',
+      "git show " + ref + " | python -c 'print(1)'",
+      // redirects outside the repo from a read command
+      'git show ' + spec + ' > /tmp/x',
+      'git show ' + ref + ' 2> /tmp/err.txt',
+      'git cat-file -p HEAD:' + spec + ' | head -20',
+      'git diff main...feat/order-export-csv -- ' + spec + ' | head -50',
+      'git log -p -- ' + spec,
+      'git blame ' + spec + ' | head -20',
+      "sed -n '1,50p' " + spec,
+      'cat ' + spec + ' | wc -l',
+      'cat ' + spec + ' | head -n 10 > /tmp/out',
+      'cat ' + spec + ' > /tmp/out.txt',
+      'cat ' + spec + ' 2> /tmp/err.txt',
+    ];
+
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected allow for: ' + command + ' (reason: ' + res.reason + ')').toBe('allow');
+      expect(res.exitCode, 'expected exit 0 for: ' + command).toBe(0);
+      expect(res.stderr, 'expected empty stderr for: ' + command).toBe('');
+    }
+
+    const deniedCommands = [
+      "sed -i 's/a/b/' " + spec,
+      "sed -i.bak 's/a/b/' " + spec,
+      'echo x > ' + spec,
+      'cat ' + spec + ' | tee ' + spec,
+      'git show ' + ref + ' | tee ' + spec,
+      'git show ' + ref + ' | tee src/csv.ts',
+      'git show ' + ref + ' > .github/hooks/x',
+      'cp /tmp/x ' + spec,
+      'mv /tmp/x ' + spec,
+      'git show ' + ref + ' && mv /tmp/x src/csv.ts',
+      'rm ' + spec,
+      'chmod +x scripts/verify.sh',
+      'git checkout -- ' + spec,
+      'git restore ' + spec,
+      'git switch main',
+      'git reset HEAD~1',
+      'git clean -fd',
+      'git apply /tmp/fix.patch',
+      'patch ' + spec + ' /tmp/fix.patch',
+      'git show $(echo ' + ref + ')',
+      "git show `echo " + ref + "`",
+      'sh -c "cat ' + spec + '"',
+      'eval "cat ' + spec + '"',
+      'cat ' + spec + ' | xargs sh',
+      'cat ' + spec + ' | python',
+      'git show ' + ref + ' && echo x > src/csv.ts',
+      'git show ' + ref + '; rm -rf ' + spec,
+    ];
+
+    for (const command of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected deny for: ' + command + ' (reason: ' + res.reason + ')').toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+      expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
     }
   }, 20000);
 });
