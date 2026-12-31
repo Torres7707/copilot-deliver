@@ -19,6 +19,7 @@ import {
   DEFAULT_RUNNER_CONFIG,
   loadConfig,
 } from '../core/config.js';
+import { recordDiagnosticEvent } from '../core/diagnostics.js';
 import { ConfigError } from '../core/errors.js';
 import { fingerprintError } from '../core/fingerprint.js';
 import { ExecGitClient } from '../core/git.js';
@@ -269,6 +270,7 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
 
   const existingState = await loadRunState(cwd, defaults.stateDir, runId);
   const effectiveSpecPath = options.specPath ?? existingState?.specPath;
+  let resolvedBranchForLog: string | undefined = options.branch ?? existingState?.branch;
 
   let errorText: string | undefined;
   let errorFingerprint: string | undefined;
@@ -303,6 +305,7 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
 
     sameErrorCount = nextSameErrorCount;
     const resolvedBranch = await resolveBranchName(cwd, options.branch, existingState?.branch);
+    resolvedBranchForLog = resolvedBranch;
     const shouldTrip = nextSameErrorCount >= effectiveMaxRounds;
 
     const nextState: RunState = existingState
@@ -370,6 +373,7 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
     errorText = trimmedReason;
     errorFingerprint = fingerprintError(trimmedReason);
     const resolvedBranch = await resolveBranchName(cwd, options.branch, existingState?.branch);
+    resolvedBranchForLog = resolvedBranch;
     const attemptedRepairs = existingState?.attemptedRepairs ?? [];
     const specMeta = await resolveSpecMetadata(cwd, effectiveSpecPath, existingState?.slug ?? runId);
 
@@ -480,6 +484,41 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
 
   const checkpointPath = await writeStageCheckpoint(cwd, checkpointCandidate);
   const checkpoint = StageCheckpointSchema.parse(checkpointCandidate);
+
+  if (options.status === 'failed') {
+    await recordDiagnosticEvent({
+      cwd,
+      level: 'error',
+      event: 'checkpoint.failed',
+      command: 'checkpoint',
+      argv: ['checkpoint'],
+      runId,
+      stage: runStage,
+      ...(resolvedBranchForLog !== undefined && resolvedBranchForLog.length > 0
+        ? { branch: resolvedBranchForLog }
+        : {}),
+      ...(errorFingerprint !== undefined ? { errorFingerprint } : {}),
+      ...(sameErrorCount !== undefined ? { sameErrorCount } : {}),
+      summary,
+    });
+  }
+  if (circuitBreakerTripped) {
+    await recordDiagnosticEvent({
+      cwd,
+      level: 'error',
+      event: 'breaker.tripped',
+      command: 'checkpoint',
+      argv: ['checkpoint'],
+      runId,
+      stage: runStage,
+      ...(resolvedBranchForLog !== undefined && resolvedBranchForLog.length > 0
+        ? { branch: resolvedBranchForLog }
+        : {}),
+      ...(errorFingerprint !== undefined ? { errorFingerprint } : {}),
+      ...(sameErrorCount !== undefined ? { sameErrorCount } : {}),
+      summary,
+    });
+  }
 
   return {
     ok: !circuitBreakerTripped,

@@ -106,7 +106,7 @@ describe('MockGitHubClient', () => {
 });
 
 describe('CLI wiring', () => {
-  it('registers all 10 commands on createProgram and matches package.json version and packaging contract', async () => {
+  it('registers all 11 commands on createProgram and matches package.json version and packaging contract', async () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual([
@@ -120,6 +120,7 @@ describe('CLI wiring', () => {
       'hook-stop',
       'hook-pre-tool',
       'checkpoint',
+      'logs',
     ]);
 
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');

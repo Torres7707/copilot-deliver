@@ -226,7 +226,7 @@ copilot-deliver run #42 --driver copilot-cli
 copilot-deliver watch --once --label ready-for-ai
 ```
 
-## CLI 命令参考（共 10 条）
+## CLI 命令参考（共 11 条）
 
 | 命令 | 说明 | 关键选项 / 退出码 |
 | --- | --- | --- |
@@ -240,6 +240,26 @@ copilot-deliver watch --once --label ready-for-ai
 | `hook-stop` | 存在活跃 Runner 时写入 `.copilot-deliver/signals/<runId>.stop.json`，否则静默跳过 | `--cwd`, `--run`, `--json`（**始终退出 `0`**） |
 | `hook-pre-tool` | 按 VS Code `PreToolUse` JSON 规范拦截受保护路径、`.env*` 与危险 shell 命令 | `--cwd`, `--tool`, `--path`, `--command`, `--json`（`0` 放行 / `2` 拒绝） |
 | `checkpoint` | 写入阶段回执并执行独立 3 轮同指纹硬熔断 | `--run`, `--stage`, `--status`, `--summary`, `--error`, `--error-file`, `--reason`, `--spec`, `--branch`, `--max-rounds`, `--cwd`, `--json`（`0` 正常 / `3` 熔断） |
+| `logs` | 查看脱敏后的 CLI、错误或钩子日志，或导出可直接提交到 GitHub Issue 的诊断报告 | `--cwd`, `--errors`, `--hooks`, `--limit`, `--json`, `--export`, `-o, --output` |
+
+## 诊断日志
+
+`copilot-deliver` 会在 `.copilot-deliver/` 下写入本地脱敏 JSONL 诊断日志：
+
+```text
+.copilot-deliver/
+  logs/
+    cli.jsonl          # CLI 生命周期、Runner 阶段、checkpoint 与 hook-stop 事件
+    errors.jsonl       # 仅错误镜像（同样轮转为 errors.jsonl.1）
+  hooks/
+    pre-tool.jsonl     # 脱敏后的 preToolUse 审计判定（同样轮转为 pre-tool.jsonl.1）
+```
+
+当存在 `.copilot-deliver.json` 或 `.copilot-deliver/` 目录时自动启用日志；设置 `COPILOT_DELIVER_LOG=1`（或 `true`）可在没有标记文件时强制开启，设置 `COPILOT_DELIVER_LOG=0`（或 `false`）则完全禁用诊断日志。每个日志文件在超过 5 MB 时会将 `<file>.jsonl` 重命名为 `<file>.jsonl.1` 并覆盖旧备份。
+
+所有诊断记录都会脱敏：密钥 `.env*` 路径（保留 `.env.example`）、内联密钥赋值、`Bearer`/`Basic` 凭据、Webhook URL，以及 `COPILOT_DELIVER_DENY_WEBHOOK`、`GITHUB_TOKEN`、`GH_TOKEN`、`NPM_TOKEN` 的运行时值都会被替换；patch 内容和原始工具参数会被丢弃。日志写入采用尽力而为策略并静默忽略文件系统错误，绝不改变命令退出码、`stdout` 或 `stderr`（仅在非 JSON 模式失败时输出一行诊断提示）。
+
+使用 `copilot-deliver logs` 查看最近的 CLI 时间线，`--errors` 查看错误记录，`--hooks` 查看 pre-tool 钩子拦截记录（拒绝项会高亮显示）。`copilot-deliver logs --export` 会生成可直接提交到 GitHub Issue 的 Markdown 报告，包含环境信息、脱敏的 `.copilot-deliver.json` 摘要、最近错误、CLI 时间线和钩子拦截记录，并将主目录路径匿名化为 `~/...`；使用 `-o <path>` 可将报告（或 JSON/文本输出）写入文件。
 
 ## 脚手架目录结构（17 个受管文件）
 

@@ -6,6 +6,7 @@ import {
   createDefaultConfig,
   loadConfig,
 } from '../core/config.js';
+import { recordDiagnosticEvent } from '../core/diagnostics.js';
 import { ConfigError } from '../core/errors.js';
 import { NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient } from '../core/git.js';
@@ -165,201 +166,215 @@ export async function runWatch(options: WatchOptions): Promise<WatchResult> {
   const cwd = options.cwd ?? process.cwd();
   const commandRunner = options.commandRunner ?? new NodeCommandRunner();
   const git = options.git ?? new ExecGitClient(commandRunner);
-
-  if (!(await git.isGitRepo(cwd))) {
-    throw new ConfigError(`Directory is not a git repository: ${cwd}`, { cwd });
-  }
-  const repoRoot = await git.getRepoRoot(cwd);
-  const config = await loadEffectiveConfig(repoRoot, options.configPath);
-  // A watch cycle is a headless delivery: the same two explicit, distinct models are required,
-  // even when the queue is empty right now.
-  assertRunnerModelsConfigured(config);
-  const useMockGitHub =
-    options.driver === 'mock' ||
-    (!options.driver && !options.copilotDriver && config.runner.driver === 'mock');
-  const github =
-    options.github ??
-    (useMockGitHub ? new MockGitHubClient() : new GhCliGitHubClient(commandRunner));
-
-  const label = options.label ?? config.runner.issueLabel;
-  const specsDir = options.specsDir ?? DEFAULT_SPECS_DIR;
-  const intervalSeconds = options.intervalSeconds ?? config.runner.pollIntervalSeconds;
-  const maxIterations = options.once ? 1 : options.maxIterations;
-
-  let stopped = false;
-  let sleepTimer: NodeJS.Timeout | undefined;
-  let wakeSleep: (() => void) | undefined;
-
-  const requestStop = (): void => {
-    stopped = true;
-    if (sleepTimer !== undefined) {
-      clearTimeout(sleepTimer);
-      sleepTimer = undefined;
-    }
-    if (wakeSleep) {
-      const resolve = wakeSleep;
-      wakeSleep = undefined;
-      resolve();
-    }
-  };
-
-  process.on('SIGINT', requestStop);
-  process.on('SIGTERM', requestStop);
-
-  const sleep = (ms: number): Promise<void> =>
-    new Promise<void>((resolve) => {
-      if (stopped || ms <= 0) {
-        resolve();
-        return;
-      }
-      wakeSleep = resolve;
-      sleepTimer = setTimeout(() => {
-        sleepTimer = undefined;
-        wakeSleep = undefined;
-        resolve();
-      }, ms);
-    });
-
-  const processed: RunResult[] = [];
-  let iterations = 0;
+  let repoRoot = path.resolve(cwd);
 
   try {
-    while (!stopped) {
-      iterations += 1;
-      const resumedIssueNumbers = new Set<number>();
-      const ghAuthed = await github.isAuthenticated(repoRoot);
+    if (!(await git.isGitRepo(cwd))) {
+      throw new ConfigError(`Directory is not a git repository: ${cwd}`, { cwd });
+    }
+    repoRoot = await git.getRepoRoot(cwd);
+    const config = await loadEffectiveConfig(repoRoot, options.configPath);
+    // A watch cycle is a headless delivery: the same two explicit, distinct models are required,
+    // even when the queue is empty right now.
+    assertRunnerModelsConfigured(config);
+    const useMockGitHub =
+      options.driver === 'mock' ||
+      (!options.driver && !options.copilotDriver && config.runner.driver === 'mock');
+    const github =
+      options.github ??
+      (useMockGitHub ? new MockGitHubClient() : new GhCliGitHubClient(commandRunner));
 
-      // 1. Auto-resume paused GitHub issue runs once a human replies.
-      let states = await listRunStates(repoRoot, config.runner.stateDir);
-      if (ghAuthed) {
+    const label = options.label ?? config.runner.issueLabel;
+    const specsDir = options.specsDir ?? DEFAULT_SPECS_DIR;
+    const intervalSeconds = options.intervalSeconds ?? config.runner.pollIntervalSeconds;
+    const maxIterations = options.once ? 1 : options.maxIterations;
+
+    let stopped = false;
+    let sleepTimer: NodeJS.Timeout | undefined;
+    let wakeSleep: (() => void) | undefined;
+
+    const requestStop = (): void => {
+      stopped = true;
+      if (sleepTimer !== undefined) {
+        clearTimeout(sleepTimer);
+        sleepTimer = undefined;
+      }
+      if (wakeSleep) {
+        const resolve = wakeSleep;
+        wakeSleep = undefined;
+        resolve();
+      }
+    };
+
+    process.on('SIGINT', requestStop);
+    process.on('SIGTERM', requestStop);
+
+    const sleep = (ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        if (stopped || ms <= 0) {
+          resolve();
+          return;
+        }
+        wakeSleep = resolve;
+        sleepTimer = setTimeout(() => {
+          sleepTimer = undefined;
+          wakeSleep = undefined;
+          resolve();
+        }, ms);
+      });
+
+    const processed: RunResult[] = [];
+    let iterations = 0;
+
+    try {
+      while (!stopped) {
+        iterations += 1;
+        const resumedIssueNumbers = new Set<number>();
+        const ghAuthed = await github.isAuthenticated(repoRoot);
+
+        // 1. Auto-resume paused GitHub issue runs once a human replies.
+        let states = await listRunStates(repoRoot, config.runner.stateDir);
+        if (ghAuthed) {
+          for (const state of states) {
+            if (stopped) {
+              break;
+            }
+            if (state.status !== 'awaiting_clarification' || state.issueNumber === undefined) {
+              continue;
+            }
+            const comments = await github.listIssueComments(repoRoot, state.issueNumber);
+            const issue = await github.getIssue(repoRoot, state.issueNumber).catch(() => null);
+            const reply = findLatestHumanReply(comments, state, {
+              allowedAnswerAuthors: config.runner.allowedAnswerAuthors,
+              issueAuthor: issue?.author,
+            });
+            if (!reply) {
+              continue;
+            }
+            resumedIssueNumbers.add(state.issueNumber);
+            const result = await runDelivery({
+              cwd: repoRoot,
+              input: String(state.issueNumber),
+              resumeRunId: state.runId,
+              answer: reply.body,
+              driver: options.driver,
+              copilotDriver: options.copilotDriver,
+              git,
+              github,
+              runtime: options.runtime,
+              commandRunner,
+              runVerifyFn: options.runVerifyFn,
+              runAuditFn: options.runAuditFn,
+              runEvidenceFn: options.runEvidenceFn,
+              configPath: options.configPath,
+            });
+            processed.push(result);
+          }
+        }
+
+        // 2. Refresh state snapshot after any resumes before dispatching new work.
+        states = await listRunStates(repoRoot, config.runner.stateDir);
+        const blockedIssueNumbers = new Set<number>(resumedIssueNumbers);
         for (const state of states) {
-          if (stopped) {
-            break;
+          if (state.issueNumber !== undefined && SKIP_STATUSES.has(state.status)) {
+            blockedIssueNumbers.add(state.issueNumber);
           }
-          if (state.status !== 'awaiting_clarification' || state.issueNumber === undefined) {
-            continue;
+        }
+
+        // 3. Poll labeled GitHub issues.
+        if (!stopped && ghAuthed) {
+          const issues = await github.listIssuesByLabel(repoRoot, label);
+          for (const issue of issues) {
+            if (stopped) {
+              break;
+            }
+            if (blockedIssueNumbers.has(issue.number)) {
+              continue;
+            }
+            blockedIssueNumbers.add(issue.number);
+            const result = await runDelivery({
+              cwd: repoRoot,
+              input: String(issue.number),
+              driver: options.driver,
+              copilotDriver: options.copilotDriver,
+              git,
+              github,
+              runtime: options.runtime,
+              commandRunner,
+              runVerifyFn: options.runVerifyFn,
+              runAuditFn: options.runAuditFn,
+              runEvidenceFn: options.runEvidenceFn,
+              configPath: options.configPath,
+            });
+            processed.push(result);
           }
-          const comments = await github.listIssueComments(repoRoot, state.issueNumber);
-          const issue = await github.getIssue(repoRoot, state.issueNumber).catch(() => null);
-          const reply = findLatestHumanReply(comments, state, {
-            allowedAnswerAuthors: config.runner.allowedAnswerAuthors,
-            issueAuthor: issue?.author,
-          });
-          if (!reply) {
-            continue;
+        }
+
+        // 4. Poll local markdown specs under specsDir.
+        if (!stopped) {
+          const refreshedStates = await listRunStates(repoRoot, config.runner.stateDir);
+          const blockedSpecPaths = await collectBlockedSpecPaths(repoRoot, refreshedStates);
+          const specFiles = await discoverLocalSpecs(repoRoot, specsDir);
+
+          for (const specFile of specFiles) {
+            if (stopped) {
+              break;
+            }
+            const canonical = await canonicalizeCandidatePath(repoRoot, specFile);
+            if (blockedSpecPaths.has(canonical)) {
+              continue;
+            }
+            blockedSpecPaths.add(canonical);
+            const result = await runDelivery({
+              cwd: repoRoot,
+              input: specFile,
+              driver: options.driver,
+              copilotDriver: options.copilotDriver,
+              git,
+              github,
+              runtime: options.runtime,
+              commandRunner,
+              runVerifyFn: options.runVerifyFn,
+              runAuditFn: options.runAuditFn,
+              runEvidenceFn: options.runEvidenceFn,
+              configPath: options.configPath,
+            });
+            processed.push(result);
           }
-          resumedIssueNumbers.add(state.issueNumber);
-          const result = await runDelivery({
-            cwd: repoRoot,
-            input: String(state.issueNumber),
-            resumeRunId: state.runId,
-            answer: reply.body,
-            driver: options.driver,
-            copilotDriver: options.copilotDriver,
-            git,
-            github,
-            runtime: options.runtime,
-            commandRunner,
-            runVerifyFn: options.runVerifyFn,
-            runAuditFn: options.runAuditFn,
-            runEvidenceFn: options.runEvidenceFn,
-            configPath: options.configPath,
-          });
-          processed.push(result);
+        }
+
+        if (maxIterations !== undefined && iterations >= maxIterations) {
+          break;
+        }
+
+        if (!stopped) {
+          await sleep(intervalSeconds * 1000);
         }
       }
-
-      // 2. Refresh state snapshot after any resumes before dispatching new work.
-      states = await listRunStates(repoRoot, config.runner.stateDir);
-      const blockedIssueNumbers = new Set<number>(resumedIssueNumbers);
-      for (const state of states) {
-        if (state.issueNumber !== undefined && SKIP_STATUSES.has(state.status)) {
-          blockedIssueNumbers.add(state.issueNumber);
-        }
+    } finally {
+      if (sleepTimer !== undefined) {
+        clearTimeout(sleepTimer);
+        sleepTimer = undefined;
       }
-
-      // 3. Poll labeled GitHub issues.
-      if (!stopped && ghAuthed) {
-        const issues = await github.listIssuesByLabel(repoRoot, label);
-        for (const issue of issues) {
-          if (stopped) {
-            break;
-          }
-          if (blockedIssueNumbers.has(issue.number)) {
-            continue;
-          }
-          blockedIssueNumbers.add(issue.number);
-          const result = await runDelivery({
-            cwd: repoRoot,
-            input: String(issue.number),
-            driver: options.driver,
-            copilotDriver: options.copilotDriver,
-            git,
-            github,
-            runtime: options.runtime,
-            commandRunner,
-            runVerifyFn: options.runVerifyFn,
-            runAuditFn: options.runAuditFn,
-            runEvidenceFn: options.runEvidenceFn,
-            configPath: options.configPath,
-          });
-          processed.push(result);
-        }
-      }
-
-      // 4. Poll local markdown specs under specsDir.
-      if (!stopped) {
-        const refreshedStates = await listRunStates(repoRoot, config.runner.stateDir);
-        const blockedSpecPaths = await collectBlockedSpecPaths(repoRoot, refreshedStates);
-        const specFiles = await discoverLocalSpecs(repoRoot, specsDir);
-
-        for (const specFile of specFiles) {
-          if (stopped) {
-            break;
-          }
-          const canonical = await canonicalizeCandidatePath(repoRoot, specFile);
-          if (blockedSpecPaths.has(canonical)) {
-            continue;
-          }
-          blockedSpecPaths.add(canonical);
-          const result = await runDelivery({
-            cwd: repoRoot,
-            input: specFile,
-            driver: options.driver,
-            copilotDriver: options.copilotDriver,
-            git,
-            github,
-            runtime: options.runtime,
-            commandRunner,
-            runVerifyFn: options.runVerifyFn,
-            runAuditFn: options.runAuditFn,
-            runEvidenceFn: options.runEvidenceFn,
-            configPath: options.configPath,
-          });
-          processed.push(result);
-        }
-      }
-
-      if (maxIterations !== undefined && iterations >= maxIterations) {
-        break;
-      }
-
-      if (!stopped) {
-        await sleep(intervalSeconds * 1000);
-      }
+      process.off('SIGINT', requestStop);
+      process.off('SIGTERM', requestStop);
     }
-  } finally {
-    if (sleepTimer !== undefined) {
-      clearTimeout(sleepTimer);
-      sleepTimer = undefined;
-    }
-    process.off('SIGINT', requestStop);
-    process.off('SIGTERM', requestStop);
+
+    return {
+      ok: processed.every((result) => result.ok),
+      iterations,
+      processed,
+    };
+  } catch (err) {
+    await recordDiagnosticEvent({
+      root: repoRoot,
+      level: 'error',
+      event: 'watch.error',
+      command: 'watch',
+      argv: options.once ? ['watch', '--once'] : ['watch'],
+      error: err,
+      summary: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
   }
-
-  return {
-    ok: processed.every((result) => result.ok),
-    iterations,
-    processed,
-  };
 }

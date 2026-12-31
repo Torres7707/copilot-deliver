@@ -1,5 +1,6 @@
 import { type AuditOptions, type AuditReport, runAudit } from '../audit/index.js';
 import { DEFAULT_CONFIG_FILENAME, type DeliverConfig } from '../core/config.js';
+import { recordDiagnosticEvent } from '../core/diagnostics.js';
 import { ConfigError, TrustBoundaryError } from '../core/errors.js';
 import { NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient } from '../core/git.js';
@@ -153,56 +154,104 @@ export async function runDelivery(options: RunOptions): Promise<RunResult> {
     runAuditFn,
   };
 
-  // Dry run skips worktree creation, commits, pushes, comments, and PRs.
-  if (options.dryRun) {
-    return runDryRun(runtimeContext);
-  }
-
-  const currentBranch = await git.getCurrentBranch(repoRoot);
-  const baseRef = currentBranch === 'HEAD' ? await git.getHeadSha(repoRoot) : currentBranch;
-
-  const worktree: WorktreeHandle = await runtime.prepareWorkspace({
-    repoRoot,
-    slug: state.slug,
-    worktreeDir: config.runner.worktreeDir,
-    branchPrefix: config.runner.branchPrefix,
-    baseRef,
+  const runArgv = [options.input];
+  await recordDiagnosticEvent({
+    root: repoRoot,
+    level: 'info',
+    event: 'run.start',
+    command: 'run',
+    argv: runArgv,
+    runId: state.runId,
+    stage: state.stage,
+    ...(state.branch !== undefined ? { branch: state.branch } : {}),
   });
 
-  const specPath = await materializeSpecPath(repoRoot, stateDir, worktree.path, resolved);
-  state.branch = worktree.branch;
-  state.worktreePath = worktree.path;
-  state.specPath = specPath;
-  state.stage = options.resumeRunId ? 'stage-0-disambiguate' : state.stage;
-  await persistState();
+  try {
+    const result = await (async (): Promise<RunResult> => {
+      // Dry run skips worktree creation, commits, pushes, comments, and PRs.
+      if (options.dryRun) {
+        return runDryRun(runtimeContext);
+      }
 
-  const workspaceBase: DeliveryWorkspaceBase = {
-    ...runtimeContext,
-    worktree,
-    specPath,
-    persistState,
-  };
-  const escalateBlocker = createEscalateBlocker(workspaceBase);
-  const stageContext: DeliveryWorkspaceContext = { ...workspaceBase, escalateBlocker };
+      const currentBranch = await git.getCurrentBranch(repoRoot);
+      const baseRef =
+        currentBranch === 'HEAD' ? await git.getHeadSha(repoRoot) : currentBranch;
 
-  const stage0 = await runStage0(stageContext);
-  if (stage0.kind === 'done') {
-    return stage0.result;
+      const worktree: WorktreeHandle = await runtime.prepareWorkspace({
+        repoRoot,
+        slug: state.slug,
+        worktreeDir: config.runner.worktreeDir,
+        branchPrefix: config.runner.branchPrefix,
+        baseRef,
+      });
+
+      const specPath = await materializeSpecPath(repoRoot, stateDir, worktree.path, resolved);
+      state.branch = worktree.branch;
+      state.worktreePath = worktree.path;
+      state.specPath = specPath;
+      state.stage = options.resumeRunId ? 'stage-0-disambiguate' : state.stage;
+      await persistState();
+
+      const workspaceBase: DeliveryWorkspaceBase = {
+        ...runtimeContext,
+        worktree,
+        specPath,
+        persistState,
+      };
+      const escalateBlocker = createEscalateBlocker(workspaceBase);
+      const stageContext: DeliveryWorkspaceContext = { ...workspaceBase, escalateBlocker };
+
+      const stage0 = await runStage0(stageContext);
+      if (stage0.kind === 'done') {
+        return stage0.result;
+      }
+
+      const stage1 = await runStage1(stageContext);
+      if (stage1.kind === 'done') {
+        return stage1.result;
+      }
+
+      const stage2 = await runStage2(stageContext);
+      if (stage2.kind === 'done') {
+        return stage2.result;
+      }
+
+      return runStage3(stageContext, {
+        verdict: stage0.verdict,
+        lastVerifyReport: stage2.lastVerifyReport,
+        lastAuditReport: stage2.lastAuditReport,
+      });
+    })();
+
+    await recordDiagnosticEvent({
+      root: repoRoot,
+      level: result.ok ? 'info' : 'warn',
+      event: 'run.finish',
+      command: 'run',
+      argv: runArgv,
+      runId: state.runId,
+      stage: state.stage,
+      ...(state.branch !== undefined ? { branch: state.branch } : {}),
+      exitCode: result.ok ? 0 : 1,
+      summary: `Run finished with status=${result.status}`,
+      verdict: result.status,
+    });
+    return result;
+  } catch (err) {
+    await recordDiagnosticEvent({
+      root: repoRoot,
+      level: 'error',
+      event: 'run.finish',
+      command: 'run',
+      argv: runArgv,
+      runId: state.runId,
+      stage: state.stage,
+      ...(state.branch !== undefined ? { branch: state.branch } : {}),
+      exitCode: 1,
+      error: err,
+      summary: err instanceof Error ? err.message : String(err),
+      verdict: 'error',
+    });
+    throw err;
   }
-
-  const stage1 = await runStage1(stageContext);
-  if (stage1.kind === 'done') {
-    return stage1.result;
-  }
-
-  const stage2 = await runStage2(stageContext);
-  if (stage2.kind === 'done') {
-    return stage2.result;
-  }
-
-  return runStage3(stageContext, {
-    verdict: stage0.verdict,
-    lastVerifyReport: stage2.lastVerifyReport,
-    lastAuditReport: stage2.lastAuditReport,
-  });
 }

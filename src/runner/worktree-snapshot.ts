@@ -78,7 +78,11 @@ function isHandshakeIpcPath(relPath: string): boolean {
     normalized === '.copilot-deliver/signals' ||
     normalized.startsWith('.copilot-deliver/signals/') ||
     normalized === '.copilot-deliver/state' ||
-    normalized.startsWith('.copilot-deliver/state/')
+    normalized.startsWith('.copilot-deliver/state/') ||
+    normalized === '.copilot-deliver/logs' ||
+    normalized.startsWith('.copilot-deliver/logs/') ||
+    normalized === '.copilot-deliver/hooks' ||
+    normalized.startsWith('.copilot-deliver/hooks/')
   );
 }
 

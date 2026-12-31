@@ -254,6 +254,7 @@ export const SAFE_DELIVERY_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'doctor',
   'hook-stop',
   'hook-pre-tool',
+  'logs',
   '--version',
   '-v',
   '--help',
