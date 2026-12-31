@@ -2627,6 +2627,52 @@ const INLINE_COMMAND_INTERPRETERS: ReadonlySet<string> = new Set([
   'bun',
   'php',
   'lua',
+  'tclsh',
+  'expect',
+  'rscript',
+  'jruby',
+  'make',
+]);
+
+const SCRIPT_OPERAND_BASES: ReadonlySet<string> = new Set([
+  'sed',
+  'awk',
+  'gawk',
+  'mawk',
+  'python',
+  'python3',
+]);
+
+const MUTATOR_WRITE_TARGET_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-o',
+  '--output',
+  '--output-file',
+  '--target-directory',
+  '-t',
+  '--directory',
+  '-B',
+  '--backup-dir',
+  '--suffix',
+  '--log-file',
+]);
+
+const MUTATOR_IGNORED_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-s',
+  '--size',
+  '-u',
+  '--owner',
+  '--group',
+  '--reference',
+  '-p',
+  '--strip',
+  '-i',
+  '--input',
+  '-r',
+  '--reject-file',
+  '--prefix',
+  '-f',
+  '-F',
+  '--field-separator',
 ]);
 
 const PYTHON_STRING_LITERAL_REGEX = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g;
@@ -2881,7 +2927,10 @@ async function isUnauditedInterpreterInvocation(
 }
 
 function requiresOutrightDeny(base: string, tokens: readonly string[]): boolean {
-  if (base === 'env' && hasEnvSplitString(tokens)) {
+  if (
+    hasEnvSplitString(tokens) &&
+    tokens.some((tok) => extractCommandBasename(tok) === 'env')
+  ) {
     return true;
   }
   if (hasInlineCommandFlag(base, tokens)) {
@@ -2903,6 +2952,7 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
   }
   const targets: string[] = [];
   const positionals: string[] = [];
+  let inlineScript = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === undefined) {
@@ -2911,11 +2961,21 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
     if (arg === '--') {
       continue;
     }
+    if (arg === '-e' || arg === '--expression' || arg.startsWith('--expression=')) {
+      inlineScript = true;
+    }
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
+      const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+      if (MUTATOR_IGNORED_VALUE_FLAGS.has(flag)) {
+        if (eqIdx === -1) {
+          i += 1;
+        }
+        continue;
+      }
       if (eqIdx !== -1) {
         targets.push(arg.slice(eqIdx + 1));
-      } else if (MUTATOR_VALUE_FLAGS.has(arg)) {
+      } else if (MUTATOR_WRITE_TARGET_VALUE_FLAGS.has(arg)) {
         const next = args[i + 1];
         if (next !== undefined) {
           targets.push(next);
@@ -2925,33 +2985,43 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
       continue;
     }
     if (arg.startsWith('-') && arg.length > 1) {
-      if (base === 'dd' && arg.startsWith('of=')) {
-        targets.push(arg.slice(3));
-        continue;
-      }
-      if (MUTATOR_VALUE_FLAGS.has(arg)) {
-        const next = args[i + 1];
-        if (next !== undefined) {
-          targets.push(next);
+      const cluster = arg.slice(1);
+      const head = cluster.charAt(0);
+      if (MUTATOR_IGNORED_VALUE_FLAGS.has('-' + head)) {
+        if (cluster.length === 1) {
           i += 1;
         }
         continue;
       }
-      if (arg.length > 2) {
-        targets.push(arg.slice(2));
+      if (MUTATOR_WRITE_TARGET_VALUE_FLAGS.has('-' + head)) {
+        const attached = cluster.slice(1);
+        if (attached.length > 0) {
+          targets.push(attached);
+        } else {
+          const next = args[i + 1];
+          if (next !== undefined) {
+            targets.push(next);
+            i += 1;
+          }
+        }
+        continue;
       }
       continue;
     }
     positionals.push(arg);
+  }
+  if (SCRIPT_OPERAND_BASES.has(base) && !inlineScript && positionals.length > 0) {
+    // The first positional is the script/expression, not a write target.
+    positionals.shift();
   }
   if (DESTINATION_LAST_COMMANDS.has(base)) {
     const last = positionals[positionals.length - 1];
     if (last !== undefined) {
       targets.push(last);
     }
-    return targets.filter((candidate) => !/^\d+$/.test(candidate));
+    return targets;
   }
-  return [...targets, ...positionals].filter((candidate) => !/^\d+$/.test(candidate));
+  return [...targets, ...positionals];
 }
 
 function isRepoMutatingInvocation(base: string, tokens: readonly string[]): boolean {

@@ -1776,6 +1776,7 @@ describe('hooks', () => {
       'git stash show -p',
       'git worktree list --porcelain',
       'cat ' + spec + ' && dd if=/tmp/a of=/tmp/b bs=1m',
+      'cat ' + spec + ' > /tmp/a && sed -i s/x/y/ /tmp/a',
     ];
 
     for (const command of allowedCommands) {
@@ -1852,6 +1853,13 @@ describe('hooks', () => {
       'cat ' + spec + ' > /tmp/a && python3 /tmp/evil.py',
       'cat ' + spec + ' > /tmp/a && node /tmp/evil.js',
       'cat ' + spec + ' > /tmp/a && perl /tmp/evil.pl',
+      // Codex review round 5 regressions (must stay denied)
+      "cat " + spec + " && sudo env -S 'cp /tmp/a src/y.ts'",
+      "cat " + spec + " > /tmp/a && FOO=1 env -S 'cp /tmp/a src/y.ts'",
+      "cat " + spec + " > /tmp/a && timeout 5 env -S 'cp /tmp/a src/y.ts'",
+      'cat ' + spec + ' > /tmp/a && cp /tmp/a 5',
+      'cat ' + spec + ' > /tmp/a && tclsh /tmp/evil.tcl',
+      'cat ' + spec + ' > /tmp/a && make -f /tmp/evil.mk',
     ];
 
     for (const command of deniedCommands) {
