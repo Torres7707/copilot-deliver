@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] - 2026-12-30
+## [0.1.2] - 2026-12-31
 
 ### Added
 
@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `evidence-coverage-threshold-lowered` (error) when `.copilot-deliver.json` lowers or removes `evidence.unit.coverageThresholds`, sets `coverageFormat` to `none`, or drops `evidence.unit`.
   - `coverage-disabled` (error) when a test-runner config sets `coverage.enabled = false`.
 - **New `doctor` check `unit-evidence`**: reports `pass` / `warn` / `skip` and never fails a non-Vitest project.
+- **New `doctor` check `node-path`** (#8): emits a non-blocking warning on POSIX systems when the resolved `node` binary sits outside standard non-interactive `PATH` directories (`/usr/bin`, `/bin`, `/usr/local/bin`, `/opt/homebrew/bin`), helping prevent `exit 127` hook errors under GUI launchers (skipped on Windows).
 
 ### Changed
 
@@ -31,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `init` also scaffolds `.github/skills/deliver/SKILL.md`, so `/deliver` works on the VS Code 1.151+ agent runtime that ignores prompt files; `.github/prompts/deliver.prompt.md` and `.github/agents/deliver.agent.md` are kept for older runtimes. The handoff prefers the `request_agent_handoff` tool and falls back to the `handoffs` button / agent selector.
 - `deliver-verifier.agent.md` no longer pins a model id (a retired id makes the agent unselectable in newer runtimes); the `model-policy: required` contract and the read-only tool list stay, and the distinct-model guarantee moves to `runner.verifierModel` plus the agent instructions.
 - The Stage 1 / Stage 3 prompts, the `deliver-implement-guard` skill and the `deliver-pr-verifier` skill now require the verifier to open the bound test source and confirm the assertions really cover the criterion wording, and the Stage 3 order is: commit, then re-run `evidence` so the manifest binds to the delivered commit.
+- **npm Trusted Publishing via OIDC and provenance metadata** (#6, #7): switched `.github/workflows/release.yml` to npm Trusted Publishing via GitHub Actions OIDC (no static `NPM_TOKEN`), added normalized `package.json` `repository` metadata for automatic npm provenance attestation, and updated `docs/RELEASING.md`.
+
+### Fixed
+
+- **`hook-pre-tool` `toolArgs` parsing and `stderr` reporting** (#8): fixed `hook-pre-tool` silently bypassing security checks when payloads pass `toolArgs` or `tool_args` (object, JSON-encoded string, or array/non-string command values), failing closed on malformed, conflicting, or shadowed inputs; emits a single-line deny reason to `stderr` alongside structured JSON on `stdout` (`exit 2`), keeping `stderr` empty on `allow`.
+- **Handoff and anti-self-verification guardrails** (#9): updated `deliver` and `deliver-verifier` templates, generated plugin files, and Mode 1 documentation to explicitly forbid same-model subagent (`runSubagent`) or inline self-verification and document interactive VS Code handoff prerequisites (`deliver` custom agent in interactive mode rather than `Autopilot`, plus `chat.agentHost.handoffs.enabled`).
+- **`hook-pre-tool` Copilot read-only tools and `powershell` guard** (#10): added official GitHub Copilot and VS Code Agent Host strictly read-only inspection tools (`view`, `list_directory`, `copilot_readfile`, `copilot_read_file`, `copilot_listdirectory`, `copilot_findfiles`, `copilot_findtextinfiles`, `view_file_outline`, `view_code_item`, `list_code_usages`, `get_errors`, `get_changed_files`, `read_notebook`, `find_by_name`) to `READ_ONLY_TOOL_NAMES` so reading protected paths is not falsely blocked as a mutation (while keeping `.env*` secret blocking and command checks enforced first), and added `powershell` to `SHELL_TOOL_NAMES`.
 
 ### Notes
 
