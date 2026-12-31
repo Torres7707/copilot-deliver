@@ -1761,6 +1761,9 @@ describe('hooks', () => {
       'cat ' + spec + ' | head -n 10 > /tmp/out',
       'cat ' + spec + ' > /tmp/out.txt',
       'cat ' + spec + ' 2> /tmp/err.txt',
+      // read-only forms of otherwise mutating git subcommands
+      'git tag -l',
+      'git worktree list',
     ];
 
     for (const command of allowedCommands) {
@@ -1798,6 +1801,21 @@ describe('hooks', () => {
       'cat ' + spec + ' | python',
       'git show ' + ref + ' && echo x > src/csv.ts',
       'git show ' + ref + '; rm -rf ' + spec,
+      // Codex review round 1 regressions (must stay denied)
+      'cd docs && cat specs/order-export.md > src/x.ts',
+      "sed '1,5w src/x.ts' " + spec,
+      "sed '1e cp /tmp/x src/y.ts' " + spec,
+      "sed -e'/x/w src/x.ts' " + spec,
+      "sed -f/tmp/evil.sed " + spec,
+      "gawk -ii '{print}' " + spec,
+      "gawk -iinplace '{print}' " + spec,
+      'cat ' + spec + ' | python3 -c \'print(__builtins__.__dict__["op"+"en"]("src/x.ts","w").writelines(["pwn"]))\'',
+      'git show HEAD:' + spec + ' > /tmp/a && patch -o src/y.ts /tmp/orig /tmp/fix.patch',
+      'git show HEAD:' + spec + ' > /tmp/a && cp --target-directory=src /tmp/x',
+      'cat ' + spec + ' | sort -osrc/x.ts',
+      'cat ' + spec + ' | less -o /tmp/log',
+      'git -C docs show HEAD:specs/order-export.md > src/x.ts',
+      'git show HEAD:' + spec + ' > /tmp/a && timeout 5 tee src/x.ts',
     ];
 
     for (const command of deniedCommands) {

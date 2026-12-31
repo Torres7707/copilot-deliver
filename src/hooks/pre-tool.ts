@@ -161,6 +161,7 @@ const SAFE_GIT_READ_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 const GIT_MUTATING_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'checkout',
+  'checkout-index',
   'restore',
   'switch',
   'reset',
@@ -170,8 +171,10 @@ const GIT_MUTATING_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'rebase',
   'merge',
   'revert',
+  'pull',
   'mv',
   'rm',
+  'read-tree',
   'update-index',
   'update-ref',
   'worktree',
@@ -182,6 +185,8 @@ const GIT_MUTATING_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'repack',
   'tag',
   'notes',
+  'stash',
+  'submodule',
   'write-tree',
   'commit-tree',
   'hash-object',
@@ -244,11 +249,142 @@ const READ_ONLY_FILTER_BASES: ReadonlySet<string> = new Set([
   'hexdump',
 ]);
 
-const SED_WRITE_OR_EXEC_REGEX =
-  /(?:^|[;{}\s])[wWeE](?:\s|$)|s(.)(?:\\.|[^\\])*?\1(?:\\.|[^\\])*?\1[A-Za-z]*[wWeE]/;
+const SED_SAFE_COMMAND_LETTERS: ReadonlySet<string> = new Set([
+  'p',
+  'P',
+  'd',
+  'D',
+  'n',
+  'N',
+  'h',
+  'H',
+  'g',
+  'G',
+  'x',
+  'q',
+  'Q',
+  '=',
+  'l',
+  'b',
+  't',
+  'T',
+  ':',
+  '#',
+  'F',
+  'z',
+  'v',
+]);
 
-const PYTHON_WRITE_OR_EXEC_REGEX =
-  /\b(?:import|open|exec|eval|compile|os|sys|subprocess|shutil|pathlib|input|globals|locals|getattr|setattr|__import__|socket|urllib|requests|write|remove|unlink|rename|chmod|makedirs)\b/;
+const SED_ADDRESS_REGEX =
+  /^(?:\s*(?:\d+|\$|\/(?:\\.|[^\\/])*\/|\\(?:\\.|[^\\])*\\)(?:\s*[,+~]\s*(?:\d+|\$|\/(?:\\.|[^\\/])*\/|\\(?:\\.|[^\\])*\\))?\s*!?\s*)+/;
+
+const AWK_ALLOWED_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--field-separator',
+  '--assign',
+  '--posix',
+  '--traditional',
+  '--version',
+  '--help',
+  '--lint',
+  '--characters-as-bytes',
+]);
+
+const AWK_ALLOWED_SHORT_FLAGS: ReadonlySet<string> = new Set(['F', 'v']);
+
+const AWK_UNSAFE_PROGRAM_REGEX = /system|getline|close|fflush|[|><]/;
+
+const PYTHON_PRINT_ONLY_REGEX =
+  /^print\(\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\d+(?:\.\d+)?)\s*(?:,\s*)?)+\)$/;
+
+function isSafeSedScript(script: string): boolean {
+  if (script.trim().length === 0) {
+    return false;
+  }
+  const parts = script
+    .split(/[;\n{}]/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) {
+    return false;
+  }
+  for (const part of parts) {
+    if (part.startsWith('#')) {
+      continue;
+    }
+    let rest = part;
+    const addr = SED_ADDRESS_REGEX.exec(rest);
+    if (addr) {
+      rest = rest.slice(addr[0].length).trim();
+    }
+    if (rest.length === 0) {
+      return false;
+    }
+    const cmd = rest.charAt(0);
+    if (cmd === 's' || cmd === 'y') {
+      const delim = rest.charAt(1);
+      if (!delim || /[\s\\]/.test(delim)) {
+        return false;
+      }
+      let i = 2;
+      let sections = 0;
+      while (i < rest.length && sections < 2) {
+        const ch = rest.charAt(i);
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === delim) {
+          sections += 1;
+        }
+        i += 1;
+      }
+      if (sections < 2) {
+        return false;
+      }
+      const flags = rest.slice(i);
+      if (!/^[A-Za-z0-9]*$/.test(flags) || /[wWeE]/.test(flags)) {
+        return false;
+      }
+      continue;
+    }
+    if (!SED_SAFE_COMMAND_LETTERS.has(cmd)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isReadOnlyGitSubcommandForm(subcommand: string, args: readonly string[]): boolean {
+  if (subcommand === 'tag') {
+    return (
+      args.length === 0 ||
+      args.every(
+        (arg) =>
+          arg === '-l' ||
+          arg === '--list' ||
+          arg === '-n' ||
+          arg.startsWith('-n') ||
+          arg.startsWith('--contains') ||
+          arg.startsWith('--points-at') ||
+          arg.startsWith('--merged') ||
+          arg.startsWith('--no-merged') ||
+          arg.startsWith('--sort') ||
+          arg.startsWith('--format') ||
+          arg.startsWith('--column'),
+      )
+    );
+  }
+  if (subcommand === 'worktree') {
+    return args[0] === 'list';
+  }
+  if (subcommand === 'prune') {
+    return args.includes('--dry-run') || args.includes('-n');
+  }
+  if (subcommand === 'stash') {
+    return args[0] === 'list' || args[0] === 'show';
+  }
+  return false;
+}
 
 const SAFE_DELIVERY_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'verify',
@@ -1619,7 +1755,10 @@ function checkDangerousGitCommand(tokens: readonly string[]): string | null {
   if (subcommand.includes('$') || subcommand.includes('`')) {
     return 'Blocked "git" with dynamic variable or substitution subcommand inside agent tool execution.';
   }
-  if (GIT_MUTATING_SUBCOMMANDS.has(subcommand)) {
+  if (
+    GIT_MUTATING_SUBCOMMANDS.has(subcommand) &&
+    !isReadOnlyGitSubcommandForm(subcommand, args)
+  ) {
     return `Blocked mutating "git ${subcommand}" inside agent tool execution.`;
   }
 
@@ -2350,83 +2489,150 @@ function findTargetsProtectedPathCheck(tokens: readonly string[]): string[] {
 
 function isReadOnlySedInvocation(tokens: readonly string[]): boolean {
   const args = tokens.slice(1);
+  const flagScripts: string[] = [];
+  const positionals: string[] = [];
   let afterDoubleDash = false;
-  for (const arg of args) {
-    if (arg === '--') {
-      afterDoubleDash = true;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
       continue;
     }
     if (afterDoubleDash) {
       continue;
     }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
     if (arg === '--in-place' || arg.startsWith('--in-place=')) {
       return false;
     }
-    if (arg === '-f' || arg === '--file' || arg.startsWith('--file=')) {
+    if (arg === '--file' || arg.startsWith('--file=')) {
       return false;
+    }
+    if (arg === '--expression') {
+      const value = args[i + 1];
+      if (value === undefined) {
+        return false;
+      }
+      flagScripts.push(value);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--expression=')) {
+      flagScripts.push(arg.slice('--expression='.length));
+      continue;
     }
     if (arg.startsWith('--')) {
       continue;
     }
-    if (arg.startsWith('-') && arg.length > 1 && /i/.test(arg.slice(1))) {
-      return false;
-    }
-  }
-  for (const arg of args) {
-    if (arg.startsWith('-')) {
+    if (arg.startsWith('-') && arg.length > 1) {
+      const cluster = arg.slice(1);
+      if (cluster.includes('i') || cluster.includes('f')) {
+        return false;
+      }
+      const eIdx = cluster.indexOf('e');
+      if (eIdx !== -1) {
+        const attached = cluster.slice(eIdx + 1);
+        if (attached.length > 0) {
+          flagScripts.push(attached);
+        } else {
+          const value = args[i + 1];
+          if (value === undefined) {
+            return false;
+          }
+          flagScripts.push(value);
+          i += 1;
+        }
+      }
       continue;
     }
-    if (SED_WRITE_OR_EXEC_REGEX.test(arg)) {
+    positionals.push(arg);
+  }
+  const scripts = [...flagScripts];
+  if (flagScripts.length === 0) {
+    const first = positionals.shift();
+    if (first === undefined) {
       return false;
     }
+    scripts.push(first);
   }
-  return true;
+  if (scripts.length === 0) {
+    return false;
+  }
+  return scripts.every((script) => isSafeSedScript(script));
 }
 
 function isReadOnlyAwkInvocation(tokens: readonly string[]): boolean {
   const args = tokens.slice(1);
-  for (const arg of args) {
-    if (
-      arg === '-f' ||
-      arg === '--file' ||
-      arg.startsWith('--file=') ||
-      arg === '-i' ||
-      arg === '--inplace' ||
-      arg.startsWith('--inplace=')
-    ) {
-      return false;
-    }
-  }
-  for (const arg of args) {
-    if (arg.startsWith('-')) {
+  const programs: string[] = [];
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
       continue;
     }
-    if (/system\s*\(/.test(arg) || /[|>]/.test(arg)) {
+    if (afterDoubleDash) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      const base = arg.split('=')[0] ?? arg;
+      if (!AWK_ALLOWED_LONG_FLAGS.has(base)) {
+        return false;
+      }
+      if (!arg.includes('=') && (base === '--field-separator' || base === '--assign')) {
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      const cluster = arg.slice(1);
+      for (const ch of cluster) {
+        if (!AWK_ALLOWED_SHORT_FLAGS.has(ch)) {
+          return false;
+        }
+      }
+      const last = cluster.charAt(cluster.length - 1);
+      if ((last === 'F' || last === 'v') && cluster.length === 1) {
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  if (programs.length === 0) {
+    const first = positionals.shift();
+    if (first === undefined) {
       return false;
     }
+    programs.push(first);
   }
-  return true;
+  return programs.every((program) => !AWK_UNSAFE_PROGRAM_REGEX.test(program));
 }
 
 function isReadOnlyPythonInvocation(tokens: readonly string[]): boolean {
   const args = tokens.slice(1);
-  const cIndex = args.findIndex((arg) => arg === '-c');
-  if (cIndex === -1) {
+  if (args.length !== 2 || args[0] !== '-c') {
     return false;
   }
-  for (const arg of args) {
-    if (arg.startsWith('-') && arg !== '-c') {
-      return false;
-    }
-  }
-  const code = args[cIndex + 1];
+  const code = args[1];
   if (code === undefined || code.trim().length === 0) {
     return false;
   }
-  if (!/\bprint\s*\(/.test(code)) {
+  const statements = code
+    .split(/[;\n]/)
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0);
+  if (statements.length === 0) {
     return false;
   }
-  return !PYTHON_WRITE_OR_EXEC_REGEX.test(code);
+  return statements.every((statement) => PYTHON_PRINT_ONLY_REGEX.test(statement));
 }
 
 function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
@@ -2452,12 +2658,24 @@ function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
     return !args.some((arg) => arg === '--pre' || arg.startsWith('--pre='));
   }
   if (base === 'sort') {
-    return !args.some((arg) => arg === '-o' || arg === '--output' || arg.startsWith('--output='));
+    return !args.some(
+      (arg) =>
+        arg === '-o' ||
+        arg === '--output' ||
+        arg.startsWith('--output=') ||
+        arg === '-T' ||
+        arg === '--temporary-directory' ||
+        arg.startsWith('--temporary-directory=') ||
+        (/^-[a-zA-Z]*[oT]/.test(arg) && arg.length > 2),
+    );
   }
   if (base === 'uniq') {
     const nonFlagArgs = args.filter((arg) => arg !== '--' && !arg.startsWith('-'));
     const dashCount = args.filter((arg) => arg === '-').length;
     return nonFlagArgs.length === 0 && dashCount === 0;
+  }
+  if (base === 'less' || base === 'more') {
+    return !args.some((arg) => /^-[oO]/.test(arg) || /^--log-file/i.test(arg));
   }
   return true;
 }
@@ -2907,26 +3125,10 @@ async function evaluateShellCommand(
   const segments = parseShellCommand(command);
   const inheritedStdinPiped = evalOptions?.stdinPiped === true;
 
-  // Pre-pass: does any segment of this command reference a protected path?
-  // When it does, no segment may write into the repository working tree.
-  let commandReferencesProtected = false;
-  for (const preSegment of segments) {
-    for (const candidate of extractSegmentPathCandidates(preSegment, realCwd)) {
-      const preMatched = await matchesAnyProtectedPath(
-        realCwd,
-        realRepoRoot,
-        candidate,
-        protectedPaths,
-      );
-      if (preMatched) {
-        commandReferencesProtected = true;
-        break;
-      }
-    }
-    if (commandReferencesProtected) {
-      break;
-    }
-  }
+  // Deferred repo-write denial: once any segment references a protected path (resolved with
+  // that segment's own cwd), no segment of the same command may write into the repository.
+  let anyProtectedReference = false;
+  let pendingRepoWriteDeny: string | null = null;
   let effectiveCwd = realCwd;
   let previousCwd = realCwd;
   const dirStack: string[] = [];
@@ -3048,13 +3250,10 @@ async function evaluateShellCommand(
           );
         }
         if (
-          commandReferencesProtected &&
+          pendingRepoWriteDeny === null &&
           (await isPathInsideRepo(segmentCwd, realRepoRoot, target))
         ) {
-          return toResult(
-            'deny',
-            `Blocked shell redirect writing into repository path "${target}" while the command reads a protected path.`,
-          );
+          pendingRepoWriteDeny = `Blocked shell redirect writing into repository path "${target}" while the command reads a protected path.`;
         }
       }
     }
@@ -3704,20 +3903,12 @@ async function evaluateShellCommand(
       }
     }
 
-    // 7b. When the command reads a protected path, no segment may mutate a path inside the repository.
-    if (commandReferencesProtected && isRepoMutatingInvocation(dangerBase, dangerTokens)) {
-      for (const arg of dangerTokens.slice(1)) {
-        if (arg === '--' || arg.startsWith('-')) {
-          continue;
-        }
-        const cleaned = stripShellPathPrefixes(arg, segmentCwd);
-        if (await isPathInsideRepo(segmentCwd, realRepoRoot, cleaned)) {
-          return toResult(
-            'deny',
-            `Blocked "${dangerBase}" writing into repository path "${cleaned}" while the command reads a protected path.`,
-          );
-        }
-      }
+    // 7b. When the command reads a protected path, no segment may run a repo-mutating command.
+    if (
+      pendingRepoWriteDeny === null &&
+      isRepoMutatingInvocation(dangerBase, dangerTokens)
+    ) {
+      pendingRepoWriteDeny = `Blocked "${dangerBase}" inside a command that reads a protected path.`;
     }
 
     // 8. Check `echo`/`printf` or here-strings piped directly into a shell, eval, or source.
@@ -3772,17 +3963,37 @@ async function evaluateShellCommand(
 
     // 9. Determine whether this segment references any protected path.
     const segmentCandidates = extractSegmentPathCandidates(segment, segmentCwd);
+    let gitCwdForCandidates: string | null = null;
+    if (dangerBase === 'git') {
+      const parsedForCwd = parseGitInvocation(dangerTokens);
+      let gitCwd = segmentCwd;
+      for (const dir of parsedForCwd.cdArgs) {
+        gitCwd = path.resolve(gitCwd, dir);
+      }
+      gitCwdForCandidates = gitCwd;
+    }
     let referencedProtected: string | null = null;
     for (const candidate of segmentCandidates) {
       const matched =
         (await matchesAnyProtectedPath(segmentCwd, realRepoRoot, candidate, protectedPaths)) ??
-        (await matchesAnyProtectedPath(realCwd, realRepoRoot, candidate, protectedPaths));
+        (await matchesAnyProtectedPath(realCwd, realRepoRoot, candidate, protectedPaths)) ??
+        (gitCwdForCandidates === null
+          ? null
+          : await matchesAnyProtectedPath(
+              gitCwdForCandidates,
+              realRepoRoot,
+              candidate,
+              protectedPaths,
+            ));
       if (matched) {
         referencedProtected = `${candidate} (matched "${matched}")`;
         break;
       }
     }
     const segmentTouchesProtected = referencedProtected !== null;
+    if (segmentTouchesProtected || pipelineTouchesProtected) {
+      anyProtectedReference = true;
+    }
 
     // 10. Downstream pipe taint rule: anything piped from a protected path may only hit safe read-only filters.
     if (pipelineTouchesProtected) {
@@ -3964,6 +4175,10 @@ async function evaluateShellCommand(
     ) {
       pipedCompoundDepth = Math.max(0, pipedCompoundDepth - 1);
     }
+  }
+
+  if (anyProtectedReference && pendingRepoWriteDeny !== null) {
+    return toResult('deny', pendingRepoWriteDeny);
   }
 
   return null;
