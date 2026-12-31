@@ -1,4 +1,4 @@
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   isE2eDirectoryPattern,
@@ -16,9 +16,9 @@ import {
   SINGLE_PATH_KEYS,
 } from './constants.js';
 import { evaluateShellCommand } from './shell-eval.js';
+import { resolveDeliveryBaseRef } from './git-policy.js';
 import {
   decodeCandidatePath,
-  entryExistsOnDisk,
   findForbiddenEnvRef,
   isForbiddenEnvPath,
   loadProtectedPaths,
@@ -46,6 +46,11 @@ function extractPatchPaths(text: string): string[] {
       paths.push(moveMatch[1].trim());
       continue;
     }
+    const renameMatch = /^(?:rename from|rename to)[ \t]+(.+)$/i.exec(line);
+    if (renameMatch && renameMatch[1]) {
+      paths.push(renameMatch[1].trim());
+      continue;
+    }
     const unifiedMatch = /^(?:\+\+\+|---)\s+(.+)$/.exec(line);
     if (unifiedMatch && unifiedMatch[1]) {
       const target = unifiedMatch[1].trim().split('\t')[0]?.trim() ?? '';
@@ -63,7 +68,20 @@ function extractPatchPaths(text: string): string[] {
   return paths;
 }
 
-function extractNonAddPatchPaths(
+function parseDiffHeaderPath(rawPath: string, prefix: 'a/' | 'b/'): string {
+  const withoutTimestamp = rawPath.split('\t')[0]?.trim() ?? '';
+  if (withoutTimestamp.length === 0) {
+    return '';
+  }
+  if (withoutTimestamp === '/dev/null') {
+    return '/dev/null';
+  }
+  return withoutTimestamp.startsWith(prefix)
+    ? withoutTimestamp.slice(prefix.length)
+    : withoutTimestamp;
+}
+
+function extractDeleteOrMovePatchPaths(
   input: Record<string, unknown>,
   normalizedTool: string,
 ): string[] {
@@ -85,37 +103,117 @@ function extractNonAddPatchPaths(
 
   const paths: string[] = [];
   for (const text of texts) {
+    let currentUpdatePath: string | null = null;
+    let pendingMinusPath: string | null = null;
+    let currentDiffPaths: string[] = [];
+    const flushPendingMinus = (): void => {
+      if (pendingMinusPath !== null) {
+        paths.push(pendingMinusPath);
+        pendingMinusPath = null;
+      }
+    };
+
     for (const rawLine of text.split(/\r?\n/)) {
       const line = rawLine.trim();
-      const codexMatch = /^\*\*\*\s+(?:Update|Delete)\s+File:\s*(.+)$/i.exec(line);
-      if (codexMatch && codexMatch[1]) {
-        paths.push(codexMatch[1].trim());
+      const diffGitMatch = /^diff --git a\/(.+?)\s+b\/(.+)$/.exec(line);
+      if (diffGitMatch) {
+        flushPendingMinus();
+        const p1 = diffGitMatch[1]?.trim() ?? '';
+        const p2 = diffGitMatch[2]?.trim() ?? '';
+        currentDiffPaths = [];
+        if (p1.length > 0) {
+          currentDiffPaths.push(p1);
+        }
+        if (p2.length > 0 && p2 !== p1) {
+          currentDiffPaths.push(p2);
+        }
+        if (p1.length > 0 && p2.length > 0 && p1 !== p2) {
+          paths.push(p1);
+          paths.push(p2);
+        }
+        currentUpdatePath = null;
+        continue;
+      }
+      const codexUpdateMatch = /^\*\*\*\s+Update\s+File:\s*(.+)$/i.exec(line);
+      if (codexUpdateMatch && codexUpdateMatch[1]) {
+        currentUpdatePath = codexUpdateMatch[1].trim();
+        continue;
+      }
+      const codexDeleteMatch = /^\*\*\*\s+Delete\s+File:\s*(.+)$/i.exec(line);
+      if (codexDeleteMatch && codexDeleteMatch[1]) {
+        paths.push(codexDeleteMatch[1].trim());
+        currentUpdatePath = null;
+        continue;
+      }
+      const codexAddMatch = /^\*\*\*\s+Add\s+File:\s*(.+)$/i.exec(line);
+      if (codexAddMatch) {
+        currentUpdatePath = null;
         continue;
       }
       const moveMatch = /^\*\*\*\s+Move to:\s*(.+)$/i.exec(line);
       if (moveMatch && moveMatch[1]) {
         paths.push(moveMatch[1].trim());
+        if (currentUpdatePath !== null) {
+          paths.push(currentUpdatePath);
+        }
+        currentUpdatePath = null;
         continue;
       }
-      const minusMatch = /^---\s+a\/(.+)$/.exec(line);
-      if (minusMatch && minusMatch[1]) {
-        const target = minusMatch[1].trim().split('\t')[0]?.trim() ?? '';
-        if (target.length > 0 && target !== '/dev/null') {
-          paths.push(target);
+      const renameMatch = /^(?:rename from|rename to)[ \t]+(.+)$/i.exec(line);
+      if (renameMatch && renameMatch[1]) {
+        const renamePath = renameMatch[1].trim();
+        if (renamePath.length > 0) {
+          paths.push(renamePath);
         }
+        continue;
+      }
+      if (/^deleted file mode\b/i.test(line)) {
+        for (const diffPath of currentDiffPaths) {
+          paths.push(diffPath);
+        }
+        continue;
+      }
+      const minusMatch = /^---[ \t]+(.+)$/.exec(line);
+      if (minusMatch && minusMatch[1]) {
+        flushPendingMinus();
+        const minusPath = parseDiffHeaderPath(minusMatch[1], 'a/');
+        if (minusPath.length > 0 && minusPath !== '/dev/null') {
+          pendingMinusPath = minusPath;
+        }
+        continue;
+      }
+      const plusMatch = /^\+\+\+[ \t]+(.+)$/.exec(line);
+      if (plusMatch && plusMatch[1]) {
+        const plusPath = parseDiffHeaderPath(plusMatch[1], 'b/');
+        if (plusPath === '/dev/null') {
+          if (pendingMinusPath !== null) {
+            paths.push(pendingMinusPath);
+            pendingMinusPath = null;
+          }
+        } else if (pendingMinusPath !== null) {
+          if (plusPath.length === 0) {
+            paths.push(pendingMinusPath);
+          } else if (plusPath !== pendingMinusPath) {
+            paths.push(pendingMinusPath);
+            paths.push(plusPath);
+          }
+          pendingMinusPath = null;
+        }
+        continue;
       }
     }
+    flushPendingMinus();
   }
   return paths;
 }
 
-async function isAllowedNewE2eTestCreation(params: {
+async function isAllowedNewE2eTestMutation(params: {
   realCwd: string;
   realRepoRoot: string;
   target: string;
   normalizedTool: string;
   protectedPaths: readonly string[];
-  nonAddPatchRelPaths: Set<string>;
+  deleteOrMovePatchRelPaths: Set<string>;
 }): Promise<boolean> {
   const {
     realCwd,
@@ -123,7 +221,7 @@ async function isAllowedNewE2eTestCreation(params: {
     target,
     normalizedTool,
     protectedPaths,
-    nonAddPatchRelPaths,
+    deleteOrMovePatchRelPaths,
   } = params;
 
   // 1. Disallow delete/remove/unlink tools.
@@ -131,7 +229,7 @@ async function isAllowedNewE2eTestCreation(params: {
     return false;
   }
 
-  // 2. Resolve strictly inside realRepoRoot.
+  // 2. Guard symlinks and non-regular files at the raw target path before resolving.
   const decoded = decodeCandidatePath(target);
   if (decoded.length === 0) {
     return false;
@@ -139,6 +237,26 @@ async function isAllowedNewE2eTestCreation(params: {
   const abs = path.isAbsolute(decoded)
     ? path.resolve(decoded)
     : path.resolve(realCwd, decoded);
+  let existsOnDisk = false;
+  try {
+    const stat = await lstat(abs);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return false;
+    }
+    existsOnDisk = true;
+  } catch (err) {
+    if (
+      typeof err !== 'object' ||
+      err === null ||
+      !('code' in err) ||
+      err.code !== 'ENOENT'
+    ) {
+      return false;
+    }
+    existsOnDisk = false;
+  }
+
+  // 3. Resolve strictly inside realRepoRoot.
   const resolvedAbsPath = await resolveWithExistingParent(abs);
   const relRaw = path.relative(realRepoRoot, resolvedAbsPath).replaceAll('\\', '/');
   if (
@@ -154,17 +272,22 @@ async function isAllowedNewE2eTestCreation(params: {
     return false;
   }
 
-  // Also block if patch/diff input updates, deletes, or moves this path.
-  if (nonAddPatchRelPaths.has(relPath)) {
+  // Also block if patch/diff input deletes or moves this path.
+  const normalizedRawCandidate = normalizeRepoPath(decoded);
+  if (
+    deleteOrMovePatchRelPaths.has(relPath) ||
+    (normalizedRawCandidate.length > 0 &&
+      deleteOrMovePatchRelPaths.has(normalizedRawCandidate))
+  ) {
     return false;
   }
 
-  // 3. Path must be a test file under tests/e2e/.
+  // 4. Path must be a test file under tests/e2e/.
   if (!matchesPathPattern(relPath, 'tests/e2e/') || !isTestFile(relPath)) {
     return false;
   }
 
-  // 4. Every matching pattern in protectedPaths (and raw candidate paths) must be an e2e dir pattern.
+  // 5. Every matching pattern in protectedPaths (and raw candidate paths) must be an e2e dir pattern.
   const matchedPatterns = protectedPaths.filter((pattern) =>
     matchesPathPattern(relPath, pattern),
   );
@@ -180,19 +303,23 @@ async function isAllowedNewE2eTestCreation(params: {
     }
   }
 
-  // 5. Must not exist on disk (including dangling symlinks) or at HEAD in git.
-  if (await entryExistsOnDisk(resolvedAbsPath)) {
-    return false;
-  }
+  // 6. Base-ref guard: tests that already exist on the delivery base ref stay unmodifiable,
+  //    while newly created tests for the current delivery can be iterated on and committed.
   const git = new ExecGitClient();
   if (await git.isGitRepo(realRepoRoot)) {
-    const headSha = await git.resolveRef(realRepoRoot, 'HEAD');
-    if (headSha !== null) {
-      const existingAtHead = await git.getFileAtRef(realRepoRoot, 'HEAD', relPath);
-      if (existingAtHead !== null) {
+    const baseRef = await resolveDeliveryBaseRef(git, realRepoRoot);
+    const comparisonRef =
+      baseRef ??
+      ((await git.resolveRef(realRepoRoot, 'HEAD')) !== null ? 'HEAD' : null);
+    if (comparisonRef !== null) {
+      const existingAtBase = await git.getFileAtRef(realRepoRoot, comparisonRef, relPath);
+      if (existingAtBase !== null) {
         return false;
       }
     }
+  } else if (existsOnDisk) {
+    // Not inside a git repo: fail closed to creation-only.
+    return false;
   }
 
   return true;
@@ -552,12 +679,12 @@ export async function runHookPreTool(
   }
 
   // 4. Every non-read-only tool (including unknown/custom tools & patch tools) with any path is checked.
-  const nonAddPatchPaths: string[] = [];
+  const deleteOrMovePatchPaths: string[] = [];
   for (const input of toolInputs) {
-    nonAddPatchPaths.push(...extractNonAddPatchPaths(input, normalizedTool));
+    deleteOrMovePatchPaths.push(...extractDeleteOrMovePatchPaths(input, normalizedTool));
   }
-  const nonAddPatchRelPaths = new Set<string>();
-  for (const patchPath of nonAddPatchPaths) {
+  const deleteOrMovePatchRelPaths = new Set<string>();
+  for (const patchPath of deleteOrMovePatchPaths) {
     const decodedPatch = decodeCandidatePath(patchPath);
     if (decodedPatch.length === 0) {
       continue;
@@ -573,11 +700,11 @@ export async function runHookPreTool(
       !relPatchRaw.startsWith('../') &&
       !path.isAbsolute(relPatchRaw)
     ) {
-      nonAddPatchRelPaths.add(normalizeRepoPath(relPatchRaw));
+      deleteOrMovePatchRelPaths.add(normalizeRepoPath(relPatchRaw));
     }
     const normalizedPatch = normalizeRepoPath(decodedPatch);
     if (normalizedPatch.length > 0) {
-      nonAddPatchRelPaths.add(normalizedPatch);
+      deleteOrMovePatchRelPaths.add(normalizedPatch);
     }
   }
 
@@ -589,13 +716,13 @@ export async function runHookPreTool(
       protectedPaths,
     );
     if (matched) {
-      const allowedNewE2e = await isAllowedNewE2eTestCreation({
+      const allowedNewE2e = await isAllowedNewE2eTestMutation({
         realCwd,
         realRepoRoot,
         target,
         normalizedTool,
         protectedPaths,
-        nonAddPatchRelPaths,
+        deleteOrMovePatchRelPaths,
       });
       if (allowedNewE2e) {
         continue;

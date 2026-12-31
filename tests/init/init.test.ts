@@ -1269,6 +1269,12 @@ describe('unit test runner detection (evidence.unit)', () => {
       expect(content, `${doc.label} should show git add --dry-run`).toContain(
         'git add --dry-run',
       );
+      expect(content, `${doc.label} should mention iterative editing of new e2e tests`).toContain(
+        'iteratively edited',
+      );
+      expect(content, `${doc.label} should mention base ref test protection`).toContain(
+        'base ref',
+      );
     }
   });
 });
