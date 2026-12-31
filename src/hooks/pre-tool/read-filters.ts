@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   AWK_ALLOWED_LONG_FLAGS,
   AWK_ALLOWED_SHORT_FLAGS,
@@ -326,12 +327,458 @@ export function isReadOnlyPythonInvocation(tokens: readonly string[]): boolean {
   return statements.every((statement) => isSafePythonPrintStatement(statement));
 }
 
+const JQ_ALLOWED_SHORT_FLAGS: ReadonlySet<string> = new Set([
+  'n',
+  'R',
+  's',
+  'c',
+  'r',
+  'j',
+  'a',
+  'S',
+  'C',
+  'M',
+  'e',
+]);
+
+const JQ_ALLOWED_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--null-input',
+  '--raw-input',
+  '--slurp',
+  '--compact-output',
+  '--raw-output',
+  '--raw-output0',
+  '--join-output',
+  '--ascii-output',
+  '--sort-keys',
+  '--color-output',
+  '--monochrome-output',
+  '--tab',
+  '--unbuffered',
+  '--stream',
+  '--stream-errors',
+  '--seq',
+  '--exit-status',
+]);
+
+const JQ_MAX_PROGRAM_LENGTH = 8192;
+const JQ_MAX_NESTING_DEPTH = 8;
+
+const JQ_FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
+  'input',
+  'inputs',
+  'input_filename',
+  'input_line_number',
+  'env',
+  'getenv',
+  'getpath',
+  'setpath',
+  'delpaths',
+  'del',
+  'include',
+  'import',
+  'module',
+  'modulemeta',
+  'builtins',
+  'debug',
+  'stderr',
+  'halt',
+  'halt_error',
+  'now',
+  'gmtime',
+  'localtime',
+  'mktime',
+  'strftime',
+  'strflocaltime',
+]);
+
+const JQ_FORBIDDEN_VARIABLE_NAMES: ReadonlySet<string> = new Set([
+  'ENV',
+  'ARGS',
+]);
+
+const JQ_ASSIGNMENT_PUNCTUATION: ReadonlySet<string> = new Set([
+  '=',
+  '|=',
+  '+=',
+  '-=',
+  '*=',
+  '/=',
+  '%=',
+  '//=',
+]);
+
+function normalizeJqPathArgument(arg: string): string {
+  let normalized = path.posix.normalize(arg);
+  normalized = normalized.replace(/^\/+/, '/');
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return normalized;
+}
+
+function isJqStdinInputOperand(arg: string): boolean {
+  if (arg === '-') {
+    return true;
+  }
+  if (!arg.includes('/')) {
+    return false;
+  }
+  const normalized = normalizeJqPathArgument(arg);
+  const relative = normalized.replace(/^\/+/, '');
+  if (relative === 'dev/stdin') {
+    return true;
+  }
+  if (relative.startsWith('dev/fd/')) {
+    const fd = relative.slice('dev/fd/'.length);
+    return /^\d+$/.test(fd) && Number(fd) === 0;
+  }
+  // Fail closed on every `/proc` operand (absolute or cwd-relative): proc-root,
+  // task, cwd, and fd symlinks cannot be audited reliably by lexical inspection.
+  return /^(?:\.\.\/)*proc(?:\/|$)/.test(relative);
+}
+
+const JQ_MULTI_CHAR_PUNCTUATION: readonly string[] = [
+  '//=',
+  '|=',
+  '+=',
+  '-=',
+  '*=',
+  '/=',
+  '%=',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  '//',
+  '..',
+];
+
+const JQ_SINGLE_CHAR_PUNCTUATION: ReadonlySet<string> = new Set([
+  '|',
+  ',',
+  ';',
+  ':',
+  '(',
+  ')',
+  '[',
+  ']',
+  '{',
+  '}',
+  '.',
+  '?',
+  '+',
+  '-',
+  '*',
+  '/',
+  '%',
+  '<',
+  '>',
+  '=',
+]);
+
+interface JqToken {
+  kind: 'ident' | 'variable' | 'number' | 'string' | 'format' | 'punct';
+  value: string;
+  start: number;
+  end: number;
+}
+
+interface JqExpressionScan {
+  tokens: JqToken[];
+  next: number;
+}
+
+function scanJqExpression(
+  source: string,
+  startIndex: number,
+  stopAtClosingParen: boolean,
+  depth: number,
+): JqExpressionScan | null {
+  if (depth > JQ_MAX_NESTING_DEPTH) {
+    return null;
+  }
+  const tokens: JqToken[] = [];
+  let parenDepth = 0;
+  let i = startIndex;
+  while (i < source.length) {
+    const ch = source.charAt(i);
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < source.length && source.charAt(i) !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      const next = scanJqString(source, i, depth);
+      if (next === null) {
+        return null;
+      }
+      tokens.push({ kind: 'string', value: '', start: i, end: next });
+      i = next;
+      continue;
+    }
+    if (ch === '$') {
+      const match = /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(source.slice(i));
+      if (!match || !match[1]) {
+        return null;
+      }
+      tokens.push({ kind: 'variable', value: match[1], start: i, end: i + match[0].length });
+      i += match[0].length;
+      continue;
+    }
+    if (ch === '@') {
+      const match = /^@([A-Za-z_][A-Za-z0-9_]*)/.exec(source.slice(i));
+      if (!match || !match[1]) {
+        return null;
+      }
+      tokens.push({ kind: 'format', value: match[1], start: i, end: i + match[0].length });
+      i += match[0].length;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i));
+      if (!match) {
+        return null;
+      }
+      const end = i + match[0].length;
+      if (source.startsWith('::', end)) {
+        return null;
+      }
+      tokens.push({ kind: 'ident', value: match[0], start: i, end });
+      i = end;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      const match = /^(?:0[xX][0-9A-Fa-f]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(
+        source.slice(i),
+      );
+      if (!match) {
+        return null;
+      }
+      tokens.push({ kind: 'number', value: match[0], start: i, end: i + match[0].length });
+      i += match[0].length;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      tokens.push({ kind: 'punct', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth === 0) {
+        if (stopAtClosingParen) {
+          return { tokens, next: i + 1 };
+        }
+        return null;
+      }
+      parenDepth -= 1;
+      tokens.push({ kind: 'punct', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === ':' && source.startsWith('::', i)) {
+      return null;
+    }
+    let matchedOperator: string | null = null;
+    for (const operator of JQ_MULTI_CHAR_PUNCTUATION) {
+      if (source.startsWith(operator, i)) {
+        matchedOperator = operator;
+        break;
+      }
+    }
+    if (matchedOperator !== null) {
+      tokens.push({
+        kind: 'punct',
+        value: matchedOperator,
+        start: i,
+        end: i + matchedOperator.length,
+      });
+      i += matchedOperator.length;
+      continue;
+    }
+    if (JQ_SINGLE_CHAR_PUNCTUATION.has(ch)) {
+      tokens.push({ kind: 'punct', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    return null;
+  }
+  if (stopAtClosingParen) {
+    return null;
+  }
+  return { tokens, next: i };
+}
+
+function scanJqString(source: string, start: number, depth: number): number | null {
+  let i = start + 1;
+  while (i < source.length) {
+    const ch = source.charAt(i);
+    if (ch === '"') {
+      return i + 1;
+    }
+    if (ch === '\\') {
+      if (i + 1 >= source.length) {
+        return null;
+      }
+      if (source.charAt(i + 1) === '(') {
+        const inner = scanJqExpression(source, i + 2, true, depth + 1);
+        if (inner === null || !areSafeJqTokens(inner.tokens)) {
+          return null;
+        }
+        i = inner.next;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function areSafeJqTokens(tokens: readonly JqToken[]): boolean {
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const token = tokens[idx];
+    if (!token) {
+      continue;
+    }
+    if (token.kind === 'punct' && JQ_ASSIGNMENT_PUNCTUATION.has(token.value)) {
+      return false;
+    }
+    if (token.kind === 'variable') {
+      const upper = token.value.toUpperCase();
+      if (
+        JQ_FORBIDDEN_VARIABLE_NAMES.has(upper) ||
+        token.value.toLowerCase() === 'env' ||
+        token.value.startsWith('__')
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (token.kind === 'ident' && JQ_FORBIDDEN_IDENTIFIERS.has(token.value)) {
+      const prev = tokens[idx - 1];
+      const next = tokens[idx + 1];
+      const isFieldAccess =
+        prev !== undefined && prev.kind === 'punct' && prev.value === '.' && prev.end === token.start;
+      const isObjectKey =
+        next !== undefined && next.kind === 'punct' && next.value === ':';
+      if (!isFieldAccess && !isObjectKey) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function isSafeJqProgram(program: string): boolean {
+  if (program.length === 0 || program.length > JQ_MAX_PROGRAM_LENGTH) {
+    return false;
+  }
+  if (program.trim().length === 0) {
+    return false;
+  }
+  const scanned = scanJqExpression(program, 0, false, 0);
+  if (scanned === null || scanned.tokens.length === 0) {
+    return false;
+  }
+  return areSafeJqTokens(scanned.tokens);
+}
+
+export interface ReadOnlyJqInvocationAnalysis {
+  operands: string[];
+}
+
+export function analyzeReadOnlyJqInvocation(
+  tokens: readonly string[],
+): ReadOnlyJqInvocationAnalysis | null {
+  const args = tokens.slice(1);
+  if (args.length === 0) {
+    return null;
+  }
+  let program: string | null = null;
+  let optionsEnded = false;
+  const operands: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (isJqStdinInputOperand(arg)) {
+      return null;
+    }
+    if (program === null) {
+      if (!optionsEnded && arg === '--') {
+        optionsEnded = true;
+        continue;
+      }
+      if (!optionsEnded && arg.startsWith('--')) {
+        const eqIdx = arg.indexOf('=');
+        const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+        if (flag === '--indent') {
+          let raw = eqIdx === -1 ? undefined : arg.slice(eqIdx + 1);
+          if (raw === undefined) {
+            raw = args[i + 1];
+            if (raw === undefined) {
+              return null;
+            }
+            i += 1;
+          }
+          if (!/^[0-7]$/.test(raw)) {
+            return null;
+          }
+          continue;
+        }
+        if (eqIdx !== -1 || !JQ_ALLOWED_LONG_FLAGS.has(flag)) {
+          return null;
+        }
+        continue;
+      }
+      if (!optionsEnded && arg.startsWith('-') && arg.length > 1) {
+        const cluster = arg.slice(1);
+        for (const flag of cluster) {
+          if (!JQ_ALLOWED_SHORT_FLAGS.has(flag)) {
+            return null;
+          }
+        }
+        continue;
+      }
+      program = arg;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return null;
+    }
+    operands.push(arg);
+  }
+  if (program === null || program.trim().length === 0) {
+    return null;
+  }
+  if (!isSafeJqProgram(program)) {
+    return null;
+  }
+  return { operands };
+}
+
+export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
+  return analyzeReadOnlyJqInvocation(tokens) !== null;
+}
+
 export function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
   const first = tokens[0];
   if (!first) {
     return false;
   }
   const base = extractCommandBasename(first);
+  if (base === 'jq') {
+    return isReadOnlyJqInvocation(tokens);
+  }
   if (base === 'sed') {
     return isReadOnlySedInvocation(tokens);
   }

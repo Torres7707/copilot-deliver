@@ -17,8 +17,17 @@ import {
   parseGitCommitFlags,
   parseGitInvocation,
 } from './git-policy.js';
-import { isStrictRepoScript, matchesProtectedOrAncestor } from './paths.js';
-import { isReadOnlyFilterCommand, isSafeFindInvocation } from './read-filters.js';
+import {
+  decodeCandidatePath,
+  isStrictRepoScript,
+  matchesProtectedOrAncestor,
+  resolveWithExistingParent,
+} from './paths.js';
+import {
+  analyzeReadOnlyJqInvocation,
+  isReadOnlyFilterCommand,
+  isSafeFindInvocation,
+} from './read-filters.js';
 import { extractCommandBasename } from './shell-wrappers.js';
 
 export function hasUnsafePkgRunnerFlag(args: readonly string[]): boolean {
@@ -279,6 +288,62 @@ export async function isSafeReadOnlyToolRunner(
   return false;
 }
 
+async function isProtectedSpecOperand(
+  operand: string,
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+): Promise<boolean> {
+  const decoded = decodeCandidatePath(operand);
+  for (const cwd of [effectiveCwd, realCwd]) {
+    const abs = path.isAbsolute(decoded) ? path.resolve(decoded) : path.resolve(cwd, decoded);
+    const resolved = await resolveWithExistingParent(abs);
+    const rel = path.relative(realRepoRoot, resolved).replaceAll('\\', '/');
+    if (rel.startsWith('docs/specs/') && !rel.endsWith('/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function isSafeJqCommandForProtectedPath(
+  tokens: readonly string[],
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<boolean> {
+  const analysis = analyzeReadOnlyJqInvocation(tokens);
+  if (!analysis) {
+    return false;
+  }
+  for (const operand of analysis.operands) {
+    const matched =
+      (await matchesProtectedOrAncestor(
+        effectiveCwd,
+        realRepoRoot,
+        operand,
+        protectedPaths,
+        protectedAncestors,
+      )) ??
+      (await matchesProtectedOrAncestor(
+        realCwd,
+        realRepoRoot,
+        operand,
+        protectedPaths,
+        protectedAncestors,
+      ));
+    if (matched === null) {
+      continue;
+    }
+    if (!(await isProtectedSpecOperand(operand, effectiveCwd, realCwd, realRepoRoot))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function isAuditedSafeCommandForProtectedPath(
   rawTokens: readonly string[],
   effectiveCwd: string,
@@ -395,6 +460,16 @@ export async function isAuditedSafeCommandForProtectedPath(
   }
 
   // Family D2: pure read-only filters and inspection commands (sed without -i, awk, python -c printing only, ...).
+  if (base === 'jq') {
+    return isSafeJqCommandForProtectedPath(
+      tokens,
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    );
+  }
   if (isReadOnlyFilterCommand(tokens)) {
     return true;
   }

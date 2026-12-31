@@ -426,4 +426,184 @@ describe('hooks', () => {
     expect(ancestorGuidedDeny.reason).toContain('node -e');
     expect(ancestorGuidedDeny.reason).toContain('copilot-deliver logs --json');
   });
+
+  it('runHookPreTool validates jq invocations fail-closed on protected paths and allows read-only jq queries', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export\n', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}', 'utf8');
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const spec = 'docs/specs/order-export.md';
+    const specAbs = path.join(repo, spec);
+    const baselineTest = 'tests/e2e/orders-console.spec.ts';
+
+    const allowedCommands = [
+      // Sanitized evidence summary and read-only formatting flags.
+      `./node_modules/.bin/copilot-deliver evidence --spec ${spec} --json > /tmp/evidence-out.json; jq '{ok, summary: .manifest.summary, commitSha: .manifest.commitSha}' /tmp/evidence-out.json`,
+      "jq -r '.manifest.summary' /tmp/evidence-out.json",
+      "jq -c '.acs[] | {id: .id, status: .status}' /tmp/evidence-out.json",
+      "jq --tab '.a' /tmp/evidence-out.json",
+      "jq --indent 2 '.a' /tmp/evidence-out.json",
+      "jq -S '.a' /tmp/evidence-out.json",
+      // Protected ancestor names and path-like strings inside the program are data, not file reads.
+      "jq '{ok, tests: .manifest.tests, scripts: .scripts, docs: .docs}' /tmp/evidence-out.json",
+      `jq '{spec: "${spec}", ok: .ok}' /tmp/evidence-out.json`,
+      // Direct read-only queries of a protected spec file.
+      `jq . ${spec}`,
+      `jq -r '.title' ${spec}`,
+      `jq -c '.acceptanceCriteria[] | {id: .id, title: .title}' ${spec}`,
+      `cat ${spec} | jq -r '.name'`,
+    ];
+
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected allow for: ' + command + ' (reason: ' + res.reason + ')').toBe('allow');
+      expect(res.exitCode, 'expected exit 0 for: ' + command).toBe(0);
+      expect(res.stderr, 'expected empty stderr for: ' + command).toBe('');
+    }
+
+    const deniedCommands = [
+      // File-based program, auxiliary input reads, library path, arg modes, output flags, unknown flags.
+      `jq -f /tmp/evil.jq ${spec}`,
+      `jq --from-file /tmp/evil.jq ${spec}`,
+      `jq --from-file=/tmp/evil.jq ${spec}`,
+      `jq -f/tmp/evil.jq ${spec}`,
+      `jq -rf /tmp/evil.jq ${spec}`,
+      `jq -L /tmp/modules '.a' ${spec}`,
+      `jq --library-path=/tmp/modules '.a' ${spec}`,
+      `jq --rawfile x /tmp/data.json '.x' ${spec}`,
+      `jq --slurpfile x /tmp/data.json '.x' ${spec}`,
+      `jq --argfile x /tmp/data.json '.x' ${spec}`,
+      `jq --args . ${spec}`,
+      `jq --jsonargs . ${spec}`,
+      `jq --output /tmp/out.json . ${spec}`,
+      `jq -o /tmp/out.json . ${spec}`,
+      `jq --unknown-flag . ${spec}`,
+      `jq . --args ${spec}`,
+      // Stdin input operands and their normalized path/descriptor aliases are rejected in every position and form.
+      'jq . -',
+      'jq . /dev/stdin',
+      'jq . //dev/stdin',
+      'jq . /dev/./stdin',
+      'jq . /dev//stdin',
+      'jq . /dev/fd/00',
+      'jq . /proc/self/fd/00',
+      'jq . //proc//self/./fd//000',
+      `jq . ${spec} -`,
+      `jq . - ${spec}`,
+      `jq -- . -`,
+      `jq . - < ${spec}`,
+      `cat ${spec} | jq . -`,
+      `git show HEAD:${spec} | jq . -`,
+      `cat ${spec} | jq . //dev/stdin`,
+      `cat ${spec} | jq . /dev/./stdin`,
+      `cat ${spec} | jq . /dev//stdin`,
+      `cat ${spec} | jq . /dev/fd/00`,
+      `cat ${spec} | jq . /proc/self/fd/00`,
+      `cat ${spec} | jq . //proc//self/./fd//000`,
+      // Cwd-relative stdin aliases are rejected regardless of cwd.
+      'jq . dev/stdin',
+      'jq . ./dev/stdin',
+      'jq . dev//stdin',
+      'jq . dev/./stdin',
+      'jq . dev/fd/00',
+      'jq . proc/self/fd/00',
+      'jq . ./proc/./self//fd//00',
+      'jq . proc/thread-self/fd/000',
+      'jq . proc/123/fd/0',
+      `cat ${spec} | jq . dev/stdin`,
+      `cat ${spec} | jq . proc/self/fd/00`,
+      'cd /; true | jq . dev/stdin',
+      'cd /; true | jq . proc/self/fd/0',
+      'cd /; cat /tmp/evidence-out.json | jq . proc/self/fd/0',
+      `cd /; cat ${specAbs} | jq . proc/self/fd/0`,
+      `cd /; cat ${specAbs} | jq . ./proc/./self//fd//000`,
+      // Proc-root and other /proc operands fail closed.
+      'jq . /proc/self/root/dev/stdin',
+      'jq . proc/self/root/dev/stdin',
+      'jq . /proc/123/root/dev/stdin',
+      'jq . /proc/self/task/456/root/dev/stdin',
+      'jq . /proc/123/task/456/root/dev/stdin',
+      'jq . /proc/thread-self/root/dev/stdin',
+      'jq . //proc//self/./root/dev//stdin',
+      'jq . proc/self/root/dev/fd/0',
+      'jq . /proc/self/root/dev/fd/00',
+      'jq . /proc/self/cwd/dev/stdin',
+      `cat ${spec} | jq . /proc/self/root/dev/stdin`,
+      `cat ${spec} | jq . proc/self/root/dev/stdin`,
+      `cd /; cat ${specAbs} | jq . proc/self/root/dev/stdin`,
+      `cd /; cat ${specAbs} | jq . /proc/123/task/456/root/dev/stdin`,
+      // External-input, environment, module, path/write/update, and ambiguous program constructs.
+      `jq 'input' ${spec}`,
+      `jq 'inputs' ${spec}`,
+      `jq 'input_filename' ${spec}`,
+      `jq 'input_line_number' ${spec}`,
+      `jq 'env' ${spec}`,
+      `jq '$ENV' ${spec}`,
+      `jq '.a = 1' ${spec}`,
+      `jq '.a |= . + 1' ${spec}`,
+      `jq '.a += 1' ${spec}`,
+      `jq '.a -= 1' ${spec}`,
+      `jq '.a *= 2' ${spec}`,
+      `jq '.a /= 2' ${spec}`,
+      `jq '.a %= 2' ${spec}`,
+      `jq '.a //= 1' ${spec}`,
+      `jq 'getpath(["a"])' ${spec}`,
+      `jq 'setpath(["a"]; 1)' ${spec}`,
+      `jq 'delpaths([["a"]])' ${spec}`,
+      `jq 'del(.a)' ${spec}`,
+      `jq 'include "evil"; .' ${spec}`,
+      `jq 'import "evil" as e; .' ${spec}`,
+      `jq '"\\(input)"' ${spec}`,
+      // Unsafe jq inside an evidence chain that reads a protected spec.
+      `./node_modules/.bin/copilot-deliver evidence --spec ${spec} --json > /tmp/evidence-out.json; jq -f /tmp/evil.jq /tmp/evidence-out.json`,
+      `./node_modules/.bin/copilot-deliver evidence --spec ${spec} --json > /tmp/evidence-out.json; jq 'env' /tmp/evidence-out.json`,
+      // Secret environment file reads.
+      'jq . .env',
+      `jq . .env ${spec}`,
+      // Redirects targeting protected paths remain denied.
+      `jq . ${spec} > ${spec}`,
+      `jq . ${spec} > .copilot-deliver.json`,
+      `jq . /tmp/evidence-out.json > ${baselineTest}`,
+      `jq . ${spec} > .github/hooks/hooks.json`,
+      // Safe jq queries of baseline tests/e2e and governance files remain denied.
+      `jq . ${baselineTest}`,
+      `jq -r '.name' ${baselineTest}`,
+      'jq . .copilot-deliver.json',
+      'jq . .github/hooks/hooks.json',
+      'jq . scripts/verify.sh',
+      // Unsafe jq reads of baseline tests/e2e and governance files.
+      `jq 'input' ${baselineTest}`,
+      `jq '$ENV' .copilot-deliver.json`,
+      `jq -f ${baselineTest} .`,
+      `jq --rawfile x .github/hooks/hooks.json .`,
+      `jq 'env' scripts/verify.sh`,
+    ];
+
+    for (const command of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected deny for: ' + command + ' (reason: ' + res.reason + ')').toBe('deny');
+      expect(res.exitCode, 'expected deny exit 2 for: ' + command).toBe(2);
+      expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
+    }
+  });
 });

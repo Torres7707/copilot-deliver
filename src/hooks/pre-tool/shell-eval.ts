@@ -1683,6 +1683,13 @@ async function evaluateSegmentGuards(
   } = analysis;
   const dangerBase = extractCommandBasename(dangerTokens[0] ?? '');
 
+  if (dangerBase === 'jq' && !isReadOnlyFilterCommand(dangerTokens)) {
+    return toResult(
+      'deny',
+      'Blocked jq invocation: only a direct inline jq program with read-only formatting flags is allowed; file, argument, stdout, and stdin input options plus external-input or environment/system-access program constructs are rejected.',
+    );
+  }
+
   const nodeGuardDecision = evaluateNodeFlagGuard(ctx, dangerBase, dangerTokens, segmentCwd);
   if (nodeGuardDecision) {
     return nodeGuardDecision;
