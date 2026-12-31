@@ -855,4 +855,252 @@ describe('hooks', () => {
     expect((JSON.parse(stdout) as { permissionDecision: string }).permissionDecision).toBe('allow');
     expect(stderr).toBe('');
   });
+
+  it('runHookPreTool allows official Copilot read-only tools (view, etc.) on protected paths while keeping .env, command, and powershell guards enforced', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const repo = await makeTempDir();
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, '.github', 'workflows'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Export Spec\n', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await writeFile(path.join(repo, '.github', 'workflows', 'ci.yml'), 'name: CI\n', 'utf8');
+    await writeFile(path.join(repo, '.env'), 'SECRET=placeholder\n', 'utf8');
+    await writeFile(path.join(repo, '.env.example'), 'SECRET=\n', 'utf8');
+
+    const protectedTargets = [
+      'tests/e2e/orders-console.spec.ts',
+      'docs/specs/order-export.md',
+      '.copilot-deliver.json',
+      '.github/workflows/ci.yml',
+    ];
+
+    // Allow matrix: toolName 'view' with both JSON string and object toolArgs on protected paths
+    for (const target of protectedTargets) {
+      for (const form of ['string', 'object'] as const) {
+        const toolArgs = form === 'string' ? JSON.stringify({ path: target }) : { path: target };
+        const res = await runHookPreTool({
+          cwd: repo,
+          stdinText: JSON.stringify({ toolName: 'view', toolArgs }),
+        });
+        expect(res.exitCode, `expected exit 0 for view (${form}) ${target}`).toBe(0);
+        expect(res.decision, `expected allow for view (${form}) ${target}`).toBe('allow');
+        expect(res.stderr, `expected empty stderr for view (${form}) ${target}`).toBe('');
+      }
+    }
+
+    // Allow matrix: additional strictly read-only Copilot / VS Code Agent Host tools
+    const addedReadOnlyTools = [
+      'list_directory',
+      'copilot_readfile',
+      'copilot_readFile',
+      'copilot_read_file',
+      'copilot_listdirectory',
+      'copilot_findfiles',
+      'copilot_findtextinfiles',
+      'view_file_outline',
+      'view_code_item',
+      'list_code_usages',
+      'get_errors',
+      'get_changed_files',
+      'read_notebook',
+      'find_by_name',
+    ];
+    for (const toolName of addedReadOnlyTools) {
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify({
+          toolName,
+          toolArgs: JSON.stringify({ path: '.copilot-deliver.json' }),
+        }),
+      });
+      expect(res.exitCode, `expected exit 0 for ${toolName}`).toBe(0);
+      expect(res.decision, `expected allow for ${toolName}`).toBe('allow');
+      expect(res.stderr, `expected empty stderr for ${toolName}`).toBe('');
+    }
+
+    // Deny matrix: .env secret blocking still runs before read-only allow-list
+    for (const form of ['string', 'object'] as const) {
+      const toolArgs = form === 'string' ? JSON.stringify({ path: '.env' }) : { path: '.env' };
+      const res = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify({ toolName: 'view', toolArgs }),
+      });
+      expect(res.exitCode, `expected exit 2 for view (${form}) .env`).toBe(2);
+      expect(res.decision, `expected deny for view (${form}) .env`).toBe('deny');
+      expect(res.stderr.length, `expected non-empty stderr for view (${form}) .env`).toBeGreaterThan(0);
+      expect(res.stderr).toBe(res.output.permissionDecisionReason);
+    }
+
+    const envReadOnlyDenied: Array<{ label: string; payload: Record<string, unknown> }> = [
+      {
+        label: 'copilot_readfile .env',
+        payload: { toolName: 'copilot_readfile', toolArgs: JSON.stringify({ path: '.env' }) },
+      },
+      {
+        label: 'copilot_findtextinfiles .env',
+        payload: { toolName: 'copilot_findtextinfiles', toolArgs: JSON.stringify({ query: 'SECRET', include: '**/.env' }) },
+      },
+      {
+        label: 'find_by_name .env',
+        payload: { toolName: 'find_by_name', toolArgs: JSON.stringify({ pattern: '.env' }) },
+      },
+      {
+        label: 'list_directory .env',
+        payload: { toolName: 'list_directory', toolArgs: JSON.stringify({ path: '.env' }) },
+      },
+    ];
+    for (const tc of envReadOnlyDenied) {
+      const res = await runHookPreTool({ cwd: repo, stdinText: JSON.stringify(tc.payload) });
+      expect(res.exitCode, `expected exit 2 for ${tc.label}`).toBe(2);
+      expect(res.decision, `expected deny for ${tc.label}`).toBe('deny');
+      expect(res.stderr.length, `expected non-empty stderr for ${tc.label}`).toBeGreaterThan(0);
+    }
+
+    // Sanity check: .env.example stays readable with view
+    const envExample = await runHookPreTool({
+      cwd: repo,
+      stdinText: JSON.stringify({ toolName: 'view', toolArgs: JSON.stringify({ path: '.env.example' }) }),
+    });
+    expect(envExample.exitCode).toBe(0);
+    expect(envExample.decision).toBe('allow');
+    expect(envExample.stderr).toBe('');
+
+    // Deny matrix: view with a sneaky command field must NOT bypass shell/write checks
+    for (const form of ['string', 'object'] as const) {
+      for (const command of ['git push origin main', 'echo hi']) {
+        const rawArgs = { path: 'tests/e2e/orders-console.spec.ts', command };
+        const toolArgs = form === 'string' ? JSON.stringify(rawArgs) : rawArgs;
+        const res = await runHookPreTool({
+          cwd: repo,
+          stdinText: JSON.stringify({ toolName: 'view', toolArgs }),
+        });
+        expect(res.exitCode, `expected exit 2 for view (${form}) command=${command}`).toBe(2);
+        expect(res.decision, `expected deny for view (${form}) command=${command}`).toBe('deny');
+        expect(res.stderr.length).toBeGreaterThan(0);
+      }
+    }
+
+    // Deny matrix: powershell shell guard (both JSON string and object toolArgs)
+    for (const form of ['string', 'object'] as const) {
+      for (const command of [
+        'git push origin main',
+        "Set-Content .copilot-deliver.json '{}'",
+        'Get-Content .env',
+      ]) {
+        const rawArgs = { command };
+        const toolArgs = form === 'string' ? JSON.stringify(rawArgs) : rawArgs;
+        const res = await runHookPreTool({
+          cwd: repo,
+          stdinText: JSON.stringify({ toolName: 'powershell', toolArgs }),
+        });
+        expect(res.exitCode, `expected exit 2 for powershell (${form}) ${command}`).toBe(2);
+        expect(res.decision, `expected deny for powershell (${form}) ${command}`).toBe('deny');
+        expect(res.stderr.length).toBeGreaterThan(0);
+      }
+    }
+
+    // In-process CLI piped-stdin verification for view allow & .env deny
+    let stdout = '';
+    let stderr = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderr += String(chunk);
+      return true;
+    });
+
+    const originalStdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin');
+    const runWithStdin = async (payload: Record<string, unknown>): Promise<number> => {
+      const stream = Readable.from([JSON.stringify(payload)]);
+      Object.defineProperty(process, 'stdin', {
+        value: stream,
+        configurable: true,
+        enumerable: true,
+      });
+      try {
+        return await runCli(['node', 'copilot-deliver', 'hook-pre-tool', '--cwd', repo]);
+      } finally {
+        if (originalStdinDescriptor) {
+          Object.defineProperty(process, 'stdin', originalStdinDescriptor);
+        }
+      }
+    };
+
+    const viewAllowExit = await runWithStdin({
+      toolName: 'view',
+      toolArgs: JSON.stringify({ path: 'tests/e2e/orders-console.spec.ts' }),
+    });
+    expect(viewAllowExit).toBe(0);
+    expect((JSON.parse(stdout) as { permissionDecision: string }).permissionDecision).toBe('allow');
+    expect(stderr).toBe('');
+
+    stdout = '';
+    stderr = '';
+    const viewDenyExit = await runWithStdin({
+      toolName: 'view',
+      toolArgs: JSON.stringify({ path: '.env' }),
+    });
+    expect(viewDenyExit).toBe(2);
+    expect((JSON.parse(stdout) as { permissionDecision: string }).permissionDecision).toBe('deny');
+    expect(stderr.endsWith('\n')).toBe(true);
+    expect(stderr.trimEnd().split('\n')).toHaveLength(1);
+    expect(stderr.trimEnd().length).toBeGreaterThan(0);
+  });
+
+  it('runHookPreTool allows view and brand-new create on tests/e2e while blocking edit on existing tests/e2e via toolArgs', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    for (const form of ['string', 'object'] as const) {
+      const existingArgs =
+        form === 'string'
+          ? JSON.stringify({ path: 'tests/e2e/orders-console.spec.ts' })
+          : { path: 'tests/e2e/orders-console.spec.ts' };
+      const newArgs =
+        form === 'string'
+          ? JSON.stringify({ path: 'tests/e2e/order-export.spec.ts' })
+          : { path: 'tests/e2e/order-export.spec.ts' };
+
+      const viewRes = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify({ toolName: 'view', toolArgs: existingArgs }),
+      });
+      expect(viewRes.exitCode, `expected exit 0 for view (${form})`).toBe(0);
+      expect(viewRes.decision, `expected allow for view (${form})`).toBe('allow');
+      expect(viewRes.stderr, `expected empty stderr for view (${form})`).toBe('');
+
+      const editRes = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify({ toolName: 'edit', toolArgs: existingArgs }),
+      });
+      expect(editRes.exitCode, `expected exit 2 for edit (${form})`).toBe(2);
+      expect(editRes.decision, `expected deny for edit (${form})`).toBe('deny');
+      expect(editRes.stderr.length, `expected non-empty stderr for edit (${form})`).toBeGreaterThan(0);
+
+      const createRes = await runHookPreTool({
+        cwd: repo,
+        stdinText: JSON.stringify({ toolName: 'create', toolArgs: newArgs }),
+      });
+      expect(createRes.exitCode, `expected exit 0 for create (${form})`).toBe(0);
+      expect(createRes.decision, `expected allow for create (${form})`).toBe('allow');
+      expect(createRes.stderr, `expected empty stderr for create (${form})`).toBe('');
+    }
+  });
 });
