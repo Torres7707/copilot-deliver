@@ -15,6 +15,7 @@ import {
   SHELL_TOOL_NAMES,
   SINGLE_PATH_KEYS,
 } from './constants.js';
+import { recordPreToolAudit } from './audit-log.js';
 import { evaluateShellCommand } from './shell-eval.js';
 import { resolveDeliveryBaseRef } from './git-policy.js';
 import {
@@ -565,6 +566,21 @@ export async function runHookPreTool(
 
   let toolName = options.tool;
   const toolInputs: Record<string, unknown>[] = options.input ? [{ ...options.input }] : [];
+  const candidatePaths: string[] = [];
+  const searchFields: string[] = [];
+  const commands: string[] = [];
+
+  const finish = async (result: HookPreToolResult): Promise<HookPreToolResult> => {
+    await recordPreToolAudit({
+      realCwd,
+      realRepoRoot,
+      tool: toolName,
+      path: candidatePaths[0],
+      command: commands[0],
+      result,
+    });
+    return result;
+  };
 
   if (
     toolName === undefined &&
@@ -580,34 +596,35 @@ export async function runHookPreTool(
       try {
         parsed = JSON.parse(stdinText);
       } catch {
-        return toResult(
-          'deny',
-          'Blocked tool invocation: malformed or truncated JSON hook payload on stdin.',
+        return finish(
+          toResult(
+            'deny',
+            'Blocked tool invocation: malformed or truncated JSON hook payload on stdin.',
+          ),
         );
       }
       if (!isPlainObject(parsed)) {
-        return toResult(
-          'deny',
-          'Blocked tool invocation: expected JSON object hook payload on stdin.',
+        return finish(
+          toResult(
+            'deny',
+            'Blocked tool invocation: expected JSON object hook payload on stdin.',
+          ),
         );
       }
       const parsedToolName = parsePayloadToolName(parsed);
       if (!parsedToolName.ok) {
-        return toResult('deny', parsedToolName.reason);
+        return finish(toResult('deny', parsedToolName.reason));
       }
       toolName = parsedToolName.toolName;
       const parsedInputs = parseHookPayloadInputs(parsed);
       if (!parsedInputs.ok) {
-        return toResult('deny', parsedInputs.reason);
+        return finish(toResult('deny', parsedInputs.reason));
       }
       toolInputs.push(...parsedInputs.inputs);
     }
   }
 
   const normalizedTool = toolName?.trim().toLowerCase() ?? '';
-  const candidatePaths: string[] = [];
-  const searchFields: string[] = [];
-  const commands: string[] = [];
   if (options.command !== undefined && options.command.trim().length > 0) {
     commands.push(options.command);
   }
@@ -619,7 +636,7 @@ export async function runHookPreTool(
     searchFields.push(...extractSearchFields(input));
     const extractedCommands = extractCommands(input, normalizedTool);
     if (!extractedCommands.ok) {
-      return toResult('deny', extractedCommands.reason);
+      return finish(toResult('deny', extractedCommands.reason));
     }
     commands.push(...extractedCommands.commands);
   }
@@ -633,25 +650,31 @@ export async function runHookPreTool(
   // 1. Secret .env* check applies to EVERY tool (paths AND search/grep fields).
   for (const target of candidatePaths) {
     if (isForbiddenEnvPath(target)) {
-      return toResult(
-        'deny',
-        `Blocked access to secret environment file "${target}" (.env.example is allowed).`,
+      return finish(
+        toResult(
+          'deny',
+          `Blocked access to secret environment file "${target}" (.env.example is allowed).`,
+        ),
       );
     }
     const envInPath = findForbiddenEnvRef(target);
     if (envInPath) {
-      return toResult(
-        'deny',
-        `Blocked access matching secret environment pattern "${envInPath}" (.env.example is allowed).`,
+      return finish(
+        toResult(
+          'deny',
+          `Blocked access matching secret environment pattern "${envInPath}" (.env.example is allowed).`,
+        ),
       );
     }
   }
   for (const field of searchFields) {
     const envRef = findForbiddenEnvRef(field);
     if (envRef) {
-      return toResult(
-        'deny',
-        `Blocked search/query referencing secret environment file "${envRef}" (.env.example is allowed).`,
+      return finish(
+        toResult(
+          'deny',
+          `Blocked search/query referencing secret environment file "${envRef}" (.env.example is allowed).`,
+        ),
       );
     }
   }
@@ -668,14 +691,14 @@ export async function runHookPreTool(
         protectedAncestors,
       );
       if (shellDecision) {
-        return shellDecision;
+        return finish(shellDecision);
       }
     }
   }
 
   // 3. Strict read-only allow-list: ONLY known read-only tools with NO command may skip write checks.
   if (READ_ONLY_TOOL_NAMES.has(normalizedTool) && commands.length === 0) {
-    return toResult('allow', `Read-only tool "${toolName ?? ''}" allowed.`);
+    return finish(toResult('allow', `Read-only tool "${toolName ?? ''}" allowed.`));
   }
 
   // 4. Every non-read-only tool (including unknown/custom tools & patch tools) with any path is checked.
@@ -727,12 +750,16 @@ export async function runHookPreTool(
       if (allowedNewE2e) {
         continue;
       }
-      return toResult(
-        'deny',
-        `Blocked mutation of protected path "${target}" (matched "${matched}").`,
+      return finish(
+        toResult(
+          'deny',
+          `Blocked mutation of protected path "${target}" (matched "${matched}").`,
+        ),
       );
     }
   }
 
-  return toResult('allow', 'Tool invocation permitted by copilot-deliver preToolUse policy.');
+  return finish(
+    toResult('allow', 'Tool invocation permitted by copilot-deliver preToolUse policy.'),
+  );
 }
