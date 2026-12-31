@@ -314,6 +314,87 @@ describe('hooks audit log', () => {
     expect(log.raw).not.toContain('const token');
   }, 20000);
 
+  it('redacts secret .env directory prefixes from deny reasons, stderr, JSONL, and webhook payloads', async () => {
+    const server = await startTestServer({ status: 200 });
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    process.env.COPILOT_DELIVER_DENY_WEBHOOK = server.url;
+
+    const cases: Array<{
+      label: string;
+      options: Parameters<typeof runHookPreTool>[0];
+      expectedEnvName: string;
+    }> = [
+      {
+        label: 'read_file absolute env path',
+        options: { cwd: repo, tool: 'read_file', path: '/secret-dir/.env.production' },
+        expectedEnvName: '.env.production',
+      },
+      {
+        label: 'read_file file URI env path',
+        options: { cwd: repo, tool: 'read_file', path: 'file:///secret-dir/.env.local' },
+        expectedEnvName: '.env.local',
+      },
+      {
+        label: 'bash cat env path',
+        options: { cwd: repo, tool: 'bash', command: 'cat /secret-dir/.env.local' },
+        expectedEnvName: '.env.local',
+      },
+      {
+        label: 'bash redirect env path',
+        options: { cwd: repo, tool: 'bash', command: 'echo x > /secret-dir/.env.local' },
+        expectedEnvName: '.env.local',
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = await runHookPreTool(tc.options);
+      expect(res.decision, `expected deny for: ${tc.label}`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${tc.label}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${tc.label}`).toBeGreaterThan(0);
+      expect(res.stderr, `expected single-line stderr for: ${tc.label}`).not.toMatch(/[\r\n]/);
+      expect(res.stderr, `stderr must not leak directory for: ${tc.label}`).not.toContain(
+        '/secret-dir',
+      );
+      expect(res.reason, `reason must not leak directory for: ${tc.label}`).not.toContain(
+        '/secret-dir',
+      );
+      expect(
+        res.output.permissionDecisionReason,
+        `output reason must not leak directory for: ${tc.label}`,
+      ).not.toContain('/secret-dir');
+      expect(res.stderr, `stderr should mention env file for: ${tc.label}`).toContain(
+        tc.expectedEnvName,
+      );
+      expect(res.reason, `reason should mention env file for: ${tc.label}`).toContain(
+        tc.expectedEnvName,
+      );
+      expect(
+        res.reason,
+        `reason should mention .env.example guidance for: ${tc.label}`,
+      ).toContain('.env.example is allowed');
+    }
+
+    expect(server.requests).toHaveLength(cases.length);
+    for (let i = 0; i < cases.length; i += 1) {
+      const req = server.requests[i];
+      expect(req?.body).not.toContain('/secret-dir');
+      expect(req?.body).toContain('.env.example is allowed');
+      const body = JSON.parse(req?.body ?? '{}') as Record<string, unknown>;
+      expect(body.decision).toBe('deny');
+      expect(body.exitCode).toBe(2);
+      expect(String(body.reason)).toContain(cases[i]?.expectedEnvName ?? '');
+    }
+
+    const { raw, entries } = await readAuditLog(repo);
+    expect(entries).toHaveLength(cases.length);
+    expect(raw).not.toContain('/secret-dir');
+    for (const entry of entries) {
+      expect(entry.reason).not.toContain('/secret-dir');
+      expect(entry.reason).toContain('.env.example is allowed');
+    }
+  }, 20000);
+
   it('silently degrades when the audit log path cannot be written', async () => {
     const good = await makeTempDir();
     await writeFile(path.join(good, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');

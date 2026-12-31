@@ -15,7 +15,7 @@ import {
   SHELL_TOOL_NAMES,
   SINGLE_PATH_KEYS,
 } from './constants.js';
-import { recordPreToolAudit } from './audit-log.js';
+import { recordPreToolAudit, sanitizeEnvPath } from './audit-log.js';
 import { evaluateShellCommand } from './shell-eval.js';
 import { resolveDeliveryBaseRef } from './git-policy.js';
 import {
@@ -33,53 +33,341 @@ import { toResult } from './result.js';
 import { formatArgvCommand } from './shell-wrappers.js';
 import type { HookPreToolOptions, HookPreToolResult } from './types.js';
 
+function extractLeadingQuotedToken(raw: string): string | null {
+  const trimmed = raw.trimStart();
+  if (!trimmed.startsWith('"')) {
+    return null;
+  }
+  let escaped = false;
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      return trimmed.slice(0, i + 1);
+    }
+  }
+  return null;
+}
+
+export function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch !== '\\') {
+      const codePoint = inner.codePointAt(i) ?? 0;
+      const literal = String.fromCodePoint(codePoint);
+      for (const byte of Buffer.from(literal, 'utf8')) {
+        bytes.push(byte);
+      }
+      if (codePoint > 0xffff) {
+        i += 1;
+      }
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) {
+      bytes.push(0x5c);
+      break;
+    }
+    i += 1;
+    switch (next) {
+      case '\\':
+        bytes.push(0x5c);
+        break;
+      case '"':
+        bytes.push(0x22);
+        break;
+      case 'a':
+        bytes.push(0x07);
+        break;
+      case 'b':
+        bytes.push(0x08);
+        break;
+      case 'f':
+        bytes.push(0x0c);
+        break;
+      case 'n':
+        bytes.push(0x0a);
+        break;
+      case 'r':
+        bytes.push(0x0d);
+        break;
+      case 't':
+        bytes.push(0x09);
+        break;
+      case 'v':
+        bytes.push(0x0b);
+        break;
+      default: {
+        if (next >= '0' && next <= '7') {
+          let octal = next;
+          while (octal.length < 3) {
+            const peek = inner[i + 1];
+            if (peek === undefined || peek < '0' || peek > '7') {
+              break;
+            }
+            i += 1;
+            octal += peek;
+          }
+          bytes.push(Number.parseInt(octal, 8) & 0xff);
+        } else {
+          const codePoint = inner.codePointAt(i) ?? 0;
+          const escaped = String.fromCodePoint(codePoint);
+          if (codePoint > 0xffff) {
+            i += 1;
+          }
+          for (const byte of Buffer.from(escaped, 'utf8')) {
+            bytes.push(byte);
+          }
+        }
+      }
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+export function parseDiffHeaderPath(rawPath: string, prefix: 'a/' | 'b/'): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  let token: string;
+  if (trimmed.startsWith('"')) {
+    const quoted = extractLeadingQuotedToken(trimmed);
+    token = quoted ?? trimmed;
+  } else {
+    token = trimmed.split('\t')[0]?.trim() ?? '';
+  }
+  const unquoted = unquoteGitPath(token);
+  if (unquoted === '/dev/null') {
+    return '/dev/null';
+  }
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
+}
+
+export function parseDiffGitHeader(line: string): { p1: string; p2: string } | null {
+  const trimmed = line.trim();
+  const headerPrefix = 'diff --git ';
+  if (!trimmed.startsWith(headerPrefix)) {
+    return null;
+  }
+  const rest = trimmed.slice(headerPrefix.length).trim();
+  if (rest.length === 0) {
+    return null;
+  }
+  let p1Raw: string;
+  let p2Raw: string;
+  if (rest.startsWith('"')) {
+    const firstQuoted = extractLeadingQuotedToken(rest);
+    if (firstQuoted === null) {
+      return null;
+    }
+    const afterFirst = rest.slice(firstQuoted.length);
+    if (afterFirst.length === 0 || !/^[ \t]+/.test(afterFirst)) {
+      return null;
+    }
+    const remainder = afterFirst.trimStart();
+    if (remainder.length === 0) {
+      return null;
+    }
+    p1Raw = firstQuoted;
+    if (remainder.startsWith('"')) {
+      const secondQuoted = extractLeadingQuotedToken(remainder);
+      if (secondQuoted === null) {
+        return null;
+      }
+      if (remainder.slice(secondQuoted.length).trim().length !== 0) {
+        return null;
+      }
+      p2Raw = secondQuoted;
+    } else {
+      p2Raw = remainder.trim();
+    }
+  } else {
+    const quoteIdx = rest.indexOf('"');
+    if (quoteIdx !== -1) {
+      const before = rest.slice(0, quoteIdx);
+      const p1Candidate = before.trimEnd();
+      if (
+        p1Candidate.length === 0 ||
+        before.length === p1Candidate.length ||
+        !/^[ \t]+$/.test(before.slice(p1Candidate.length))
+      ) {
+        return null;
+      }
+      const secondQuoted = extractLeadingQuotedToken(rest.slice(quoteIdx));
+      if (secondQuoted === null) {
+        return null;
+      }
+      if (rest.slice(quoteIdx + secondQuoted.length).trim().length !== 0) {
+        return null;
+      }
+      p1Raw = p1Candidate;
+      p2Raw = secondQuoted;
+    } else {
+      const match = /^(.*?)[ \t]+b\/(.*)$/.exec(rest);
+      if (!match || !match[1] || match[2] === undefined) {
+        return null;
+      }
+      p1Raw = match[1].trim();
+      p2Raw = `b/${match[2]}`;
+      if (p1Raw.length === 0 || match[2].length === 0) {
+        return null;
+      }
+    }
+  }
+  const p1Unquoted = unquoteGitPath(p1Raw);
+  const p2Unquoted = unquoteGitPath(p2Raw);
+  if (p1Unquoted.length === 0 || p2Unquoted.length === 0) {
+    return null;
+  }
+  const p1 = p1Unquoted.startsWith('a/') ? p1Unquoted.slice(2) : p1Unquoted;
+  const p2 = p2Unquoted.startsWith('b/') ? p2Unquoted.slice(2) : p2Unquoted;
+  return { p1, p2 };
+}
+
+function extractDiffHeaderFallbackPaths(line: string): string[] {
+  const remainder = line.replace(/^diff --git[ \t]*/i, '');
+  const rawTokens: string[] = [];
+  let idx = 0;
+  while (idx < remainder.length) {
+    while (idx < remainder.length && /[ \t]/.test(remainder[idx] ?? '')) {
+      idx += 1;
+    }
+    if (idx >= remainder.length) {
+      break;
+    }
+    if (remainder[idx] === '"') {
+      let escaped = false;
+      let end = -1;
+      for (let i = idx + 1; i < remainder.length; i += 1) {
+        const ch = remainder[i];
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          end = i;
+          break;
+        }
+      }
+      if (end === -1) {
+        rawTokens.push(`"${remainder.slice(idx + 1)}"`);
+        idx = remainder.length;
+      } else {
+        rawTokens.push(remainder.slice(idx, end + 1));
+        idx = end + 1;
+      }
+    } else {
+      let end = idx;
+      while (end < remainder.length && !/[ \t]/.test(remainder[end] ?? '')) {
+        end += 1;
+      }
+      rawTokens.push(remainder.slice(idx, end));
+      idx = end;
+    }
+  }
+  const candidates = new Set<string>();
+  const addCandidate = (value: string): void => {
+    const unquoted = unquoteGitPath(value);
+    if (unquoted.length === 0) {
+      return;
+    }
+    const normalized =
+      unquoted.startsWith('a/') || unquoted.startsWith('b/')
+        ? unquoted.slice(2)
+        : unquoted;
+    if (normalized.length > 0) {
+      candidates.add(normalized);
+    }
+  };
+  for (const token of rawTokens) {
+    addCandidate(token);
+    const unquoted = unquoteGitPath(token);
+    const separatorMatch = /^(.*?)[ \t]+b\/(.*)$/.exec(unquoted);
+    if (separatorMatch && separatorMatch[1] && separatorMatch[2] !== undefined) {
+      addCandidate(separatorMatch[1]);
+      addCandidate(`b/${separatorMatch[2]}`);
+    }
+  }
+  return [...candidates];
+}
+
 function extractPatchPaths(text: string): string[] {
   const paths: string[] = [];
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     const codexMatch = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/i.exec(line);
     if (codexMatch && codexMatch[1]) {
-      paths.push(codexMatch[1].trim());
+      const target = unquoteGitPath(codexMatch[1]);
+      if (target.length > 0) {
+        paths.push(target);
+      }
       continue;
     }
     const moveMatch = /^\*\*\*\s+Move to:\s*(.+)$/i.exec(line);
     if (moveMatch && moveMatch[1]) {
-      paths.push(moveMatch[1].trim());
+      const target = unquoteGitPath(moveMatch[1]);
+      if (target.length > 0) {
+        paths.push(target);
+      }
       continue;
     }
     const renameMatch = /^(?:rename from|rename to)[ \t]+(.+)$/i.exec(line);
     if (renameMatch && renameMatch[1]) {
-      paths.push(renameMatch[1].trim());
-      continue;
-    }
-    const unifiedMatch = /^(?:\+\+\+|---)\s+(.+)$/.exec(line);
-    if (unifiedMatch && unifiedMatch[1]) {
-      const target = unifiedMatch[1].trim().split('\t')[0]?.trim() ?? '';
-      if (target.length > 0 && target !== '/dev/null') {
-        paths.push(target.replace(/^[ab]\//, ''));
+      const target = unquoteGitPath(renameMatch[1]);
+      if (target.length > 0) {
+        paths.push(target);
       }
       continue;
     }
-    const diffGitMatch = /^diff --git a\/(.+?)\s+b\/(.+)$/.exec(line);
-    if (diffGitMatch) {
-      if (diffGitMatch[1]) paths.push(diffGitMatch[1].trim());
-      if (diffGitMatch[2]) paths.push(diffGitMatch[2].trim());
+    const minusMatch = /^---[ \t]+(.+)$/.exec(line);
+    if (minusMatch && minusMatch[1]) {
+      const target = parseDiffHeaderPath(minusMatch[1], 'a/');
+      if (target.length > 0 && target !== '/dev/null') {
+        paths.push(target);
+      }
+      continue;
+    }
+    const plusMatch = /^\+\+\+[ \t]+(.+)$/.exec(line);
+    if (plusMatch && plusMatch[1]) {
+      const target = parseDiffHeaderPath(plusMatch[1], 'b/');
+      if (target.length > 0 && target !== '/dev/null') {
+        paths.push(target);
+      }
+      continue;
+    }
+    if (/^diff --git(?:\s|$)/i.test(line)) {
+      const parsed = parseDiffGitHeader(line);
+      if (parsed) {
+        if (parsed.p1.length > 0) {
+          paths.push(parsed.p1);
+        }
+        if (parsed.p2.length > 0) {
+          paths.push(parsed.p2);
+        }
+      } else {
+        paths.push(...extractDiffHeaderFallbackPaths(line));
+      }
     }
   }
   return paths;
-}
-
-function parseDiffHeaderPath(rawPath: string, prefix: 'a/' | 'b/'): string {
-  const withoutTimestamp = rawPath.split('\t')[0]?.trim() ?? '';
-  if (withoutTimestamp.length === 0) {
-    return '';
-  }
-  if (withoutTimestamp === '/dev/null') {
-    return '/dev/null';
-  }
-  return withoutTimestamp.startsWith(prefix)
-    ? withoutTimestamp.slice(prefix.length)
-    : withoutTimestamp;
 }
 
 function extractDeleteOrMovePatchPaths(
@@ -116,33 +404,43 @@ function extractDeleteOrMovePatchPaths(
 
     for (const rawLine of text.split(/\r?\n/)) {
       const line = rawLine.trim();
-      const diffGitMatch = /^diff --git a\/(.+?)\s+b\/(.+)$/.exec(line);
-      if (diffGitMatch) {
+      if (/^diff --git(?:\s|$)/i.test(line)) {
         flushPendingMinus();
-        const p1 = diffGitMatch[1]?.trim() ?? '';
-        const p2 = diffGitMatch[2]?.trim() ?? '';
         currentDiffPaths = [];
-        if (p1.length > 0) {
-          currentDiffPaths.push(p1);
-        }
-        if (p2.length > 0 && p2 !== p1) {
-          currentDiffPaths.push(p2);
-        }
-        if (p1.length > 0 && p2.length > 0 && p1 !== p2) {
-          paths.push(p1);
-          paths.push(p2);
+        const parsed = parseDiffGitHeader(line);
+        if (parsed) {
+          const { p1, p2 } = parsed;
+          if (p1.length > 0) {
+            currentDiffPaths.push(p1);
+          }
+          if (p2.length > 0 && p2 !== p1) {
+            currentDiffPaths.push(p2);
+          }
+          if (p1.length > 0 && p2.length > 0 && p1 !== p2) {
+            paths.push(p1);
+            paths.push(p2);
+          }
+        } else {
+          for (const candidate of extractDiffHeaderFallbackPaths(line)) {
+            currentDiffPaths.push(candidate);
+            paths.push(candidate);
+          }
         }
         currentUpdatePath = null;
         continue;
       }
       const codexUpdateMatch = /^\*\*\*\s+Update\s+File:\s*(.+)$/i.exec(line);
       if (codexUpdateMatch && codexUpdateMatch[1]) {
-        currentUpdatePath = codexUpdateMatch[1].trim();
+        const updatePath = unquoteGitPath(codexUpdateMatch[1]);
+        currentUpdatePath = updatePath.length > 0 ? updatePath : null;
         continue;
       }
       const codexDeleteMatch = /^\*\*\*\s+Delete\s+File:\s*(.+)$/i.exec(line);
       if (codexDeleteMatch && codexDeleteMatch[1]) {
-        paths.push(codexDeleteMatch[1].trim());
+        const deletePath = unquoteGitPath(codexDeleteMatch[1]);
+        if (deletePath.length > 0) {
+          paths.push(deletePath);
+        }
         currentUpdatePath = null;
         continue;
       }
@@ -153,7 +451,10 @@ function extractDeleteOrMovePatchPaths(
       }
       const moveMatch = /^\*\*\*\s+Move to:\s*(.+)$/i.exec(line);
       if (moveMatch && moveMatch[1]) {
-        paths.push(moveMatch[1].trim());
+        const movePath = unquoteGitPath(moveMatch[1]);
+        if (movePath.length > 0) {
+          paths.push(movePath);
+        }
         if (currentUpdatePath !== null) {
           paths.push(currentUpdatePath);
         }
@@ -162,7 +463,7 @@ function extractDeleteOrMovePatchPaths(
       }
       const renameMatch = /^(?:rename from|rename to)[ \t]+(.+)$/i.exec(line);
       if (renameMatch && renameMatch[1]) {
-        const renamePath = renameMatch[1].trim();
+        const renamePath = unquoteGitPath(renameMatch[1]);
         if (renamePath.length > 0) {
           paths.push(renamePath);
         }
@@ -653,7 +954,7 @@ export async function runHookPreTool(
       return finish(
         toResult(
           'deny',
-          `Blocked access to secret environment file "${target}" (.env.example is allowed).`,
+          `Blocked access to secret environment file "${sanitizeEnvPath(target)}" (.env.example is allowed).`,
         ),
       );
     }
@@ -662,7 +963,7 @@ export async function runHookPreTool(
       return finish(
         toResult(
           'deny',
-          `Blocked access matching secret environment pattern "${envInPath}" (.env.example is allowed).`,
+          `Blocked access matching secret environment pattern "${sanitizeEnvPath(envInPath)}" (.env.example is allowed).`,
         ),
       );
     }
@@ -673,7 +974,7 @@ export async function runHookPreTool(
       return finish(
         toResult(
           'deny',
-          `Blocked search/query referencing secret environment file "${envRef}" (.env.example is allowed).`,
+          `Blocked search/query referencing secret environment file "${sanitizeEnvPath(envRef)}" (.env.example is allowed).`,
         ),
       );
     }

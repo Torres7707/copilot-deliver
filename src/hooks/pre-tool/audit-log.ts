@@ -1,6 +1,6 @@
 import { access, appendFile, mkdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { findForbiddenEnvRef, isForbiddenEnvPath } from './paths.js';
+import { decodeCandidatePath, findForbiddenEnvRef, isForbiddenEnvPath } from './paths.js';
 import type { HookPreToolResult, PreToolDecision } from './types.js';
 
 export interface PreToolAuditEntry {
@@ -59,8 +59,9 @@ function sanitizeEnvBasename(basename: string): string {
     : '[redacted: secret .env path]';
 }
 
-function sanitizeEnvPath(rawPath: string): string {
-  const normalized = rawPath.replaceAll('\\', '/');
+export function sanitizeEnvPath(rawPath: string): string {
+  const decoded = decodeCandidatePath(rawPath);
+  const normalized = decoded.replaceAll('\\', '/');
   const basename = normalized.slice(normalized.lastIndexOf('/') + 1);
   return sanitizeEnvBasename(basename);
 }

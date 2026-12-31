@@ -30,6 +30,7 @@ import {
   parseGitCommitFlags,
   parseGitInvocation,
 } from './git-policy.js';
+import { sanitizeEnvPath } from './audit-log.js';
 import {
   findForbiddenEnvRef,
   isForbiddenEnvPath,
@@ -181,7 +182,7 @@ function validateSegmentTokens(segment: ParsedShellSegment): HookPreToolResult |
     if (isForbiddenEnvPath(tok.value) || findForbiddenEnvRef(tok.value)) {
       return toResult(
         'deny',
-        `Blocked shell access to secret environment file "${tok.value}" (.env.example is allowed).`,
+        `Blocked shell access to secret environment file "${sanitizeEnvPath(tok.value)}" (.env.example is allowed).`,
       );
     }
   }
@@ -277,7 +278,10 @@ async function evaluateSegmentRedirects(
     }
     const target = stripShellPathPrefixes(redirect.rawTarget, segmentCwd);
     if (isForbiddenEnvPath(target) || findForbiddenEnvRef(target)) {
-      return toResult('deny', `Blocked shell redirect targeting "${target}".`);
+      return toResult(
+        'deny',
+        `Blocked shell redirect targeting secret environment file "${sanitizeEnvPath(target)}" (.env.example is allowed).`,
+      );
     }
     if (redirect.isFileMutating) {
       const matched =
@@ -844,7 +848,10 @@ async function evaluateXargsGuard(
   const { targetTokens, argFile } = parseXargsTarget(dangerTokens);
   if (argFile) {
     if (isForbiddenEnvPath(argFile) || findForbiddenEnvRef(argFile)) {
-      return toResult('deny', `Blocked "xargs --arg-file" targeting "${argFile}".`);
+      return toResult(
+        'deny',
+        `Blocked "xargs --arg-file" targeting secret environment file "${sanitizeEnvPath(argFile)}" (.env.example is allowed).`,
+      );
     }
     const matched =
       (await matchesProtectedOrAncestor(
@@ -913,7 +920,10 @@ async function evaluateParallelGuard(
     if (tok.startsWith('--arg-file=') || tok.startsWith('--afile=')) {
       const argFile = tok.slice(tok.indexOf('=') + 1);
       if (isForbiddenEnvPath(argFile) || findForbiddenEnvRef(argFile)) {
-        return toResult('deny', `Blocked "parallel" arg-file targeting "${argFile}".`);
+        return toResult(
+          'deny',
+          `Blocked "parallel" arg-file targeting secret environment file "${sanitizeEnvPath(argFile)}" (.env.example is allowed).`,
+        );
       }
       const matched =
         (await matchesProtectedOrAncestor(
@@ -942,7 +952,10 @@ async function evaluateParallelGuard(
       const argFile = args[i + 1];
       if (argFile !== undefined) {
         if (isForbiddenEnvPath(argFile) || findForbiddenEnvRef(argFile)) {
-          return toResult('deny', `Blocked "parallel" arg-file targeting "${argFile}".`);
+          return toResult(
+            'deny',
+            `Blocked "parallel" arg-file targeting secret environment file "${sanitizeEnvPath(argFile)}" (.env.example is allowed).`,
+          );
         }
         const matched =
           (await matchesProtectedOrAncestor(
@@ -1843,7 +1856,7 @@ export async function evaluateShellCommand(
   if (forbiddenEnv) {
     return toResult(
       'deny',
-      `Blocked shell access to secret environment file "${forbiddenEnv}" (.env.example is allowed).`,
+      `Blocked shell access to secret environment file "${sanitizeEnvPath(forbiddenEnv)}" (.env.example is allowed).`,
     );
   }
 
