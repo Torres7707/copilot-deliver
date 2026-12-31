@@ -10,6 +10,7 @@ import {
   WRITE_STAGE_PIPE_BASES,
 } from './constants.js';
 import { isCopilotDeliverDistBinToken } from './delivery-policy.js';
+import { analyzeReadOnlyNodeInvocation } from './node-readonly.js';
 import {
   isPathInsideRepo,
   isStrictRepoScript,
@@ -213,6 +214,9 @@ export async function isUnauditedInterpreterInvocation(
   if ((base === 'python' || base === 'python3') && isReadOnlyFilterCommand(tokens)) {
     return false;
   }
+  if (base === 'node' && analyzeReadOnlyNodeInvocation(tokens) !== null) {
+    return false;
+  }
   if (hasInlineCommandFlag(base, tokens)) {
     return true;
   }
@@ -257,6 +261,9 @@ export function requiresOutrightDeny(base: string, tokens: readonly string[]): b
     return true;
   }
   if (hasInlineCommandFlag(base, tokens)) {
+    if (base === 'node' && analyzeReadOnlyNodeInvocation(tokens) !== null) {
+      return false;
+    }
     return true;
   }
   if (base === 'xargs' || base === 'parallel' || base === 'eval' || base === 'source' || base === '.') {
@@ -385,6 +392,9 @@ export function isRepoMutatingInvocation(base: string, tokens: readonly string[]
     return !isReadOnlyFilterCommand(tokens);
   }
   if (hasInlineCommandFlag(base, tokens)) {
+    if (base === 'node' && analyzeReadOnlyNodeInvocation(tokens) !== null) {
+      return false;
+    }
     return true;
   }
   return false;

@@ -31,6 +31,7 @@ import {
   parseGitInvocation,
 } from './git-policy.js';
 import { sanitizeEnvPath } from './audit-log.js';
+import { analyzeReadOnlyNodeInvocation } from './node-readonly.js';
 import {
   findForbiddenEnvRef,
   isForbiddenEnvPath,
@@ -413,7 +414,11 @@ function applyOutrightDenyForPendingWrite(
   if (state.pendingRepoWriteDeny === null) {
     const preBase = extractCommandBasename(rawTokenValues[0] ?? '');
     if (requiresOutrightDeny(preBase, rawTokenValues)) {
-      state.pendingRepoWriteDeny = `Blocked "${preBase}" inside a command that reads a protected path.`;
+      const hint =
+        preBase === 'node'
+          ? ' Put JSON parsing into a single read-only "node -e" call or use "copilot-deliver logs --json".'
+          : '';
+      state.pendingRepoWriteDeny = `Blocked "${preBase}" inside a command that reads a protected path.${hint}`;
     }
   }
 }
@@ -1109,7 +1114,11 @@ async function evaluatePendingRepoWritePolicy(
     requiresOutrightDeny(dangerBase, dangerTokens) ||
     requiresOutrightDeny(rawBase, rawTokenValues)
   ) {
-    state.pendingRepoWriteDeny = `Blocked "${rawBase}" inside a command that reads a protected path.`;
+    const hint =
+      rawBase === 'node' || dangerBase === 'node'
+        ? ' Put JSON parsing into a single read-only "node -e" call or use "copilot-deliver logs --json".'
+        : '';
+    state.pendingRepoWriteDeny = `Blocked "${rawBase}" inside a command that reads a protected path.${hint}`;
   } else if (
     await isUnauditedInterpreterInvocation(
       dangerBase,
@@ -1118,7 +1127,11 @@ async function evaluatePendingRepoWritePolicy(
       ctx.realRepoRoot,
     )
   ) {
-    state.pendingRepoWriteDeny = `Blocked "${dangerBase}" running an unaudited script inside a command that reads a protected path.`;
+    const hint =
+      dangerBase === 'node'
+        ? ' Put JSON parsing into a single read-only "node -e" call or use "copilot-deliver logs --json".'
+        : '';
+    state.pendingRepoWriteDeny = `Blocked "${dangerBase}" running an unaudited script inside a command that reads a protected path.${hint}`;
   } else if (isRepoMutatingInvocation(dangerBase, dangerTokens)) {
     if (usesExternalScriptFile(dangerBase, dangerTokens)) {
       state.pendingRepoWriteDeny = `Blocked "${dangerBase}" running an external script while the command reads a protected path.`;
@@ -1372,6 +1385,7 @@ async function evaluateMutatorAncestorGuard(
   segment: ParsedShellSegment,
   dangerBase: string,
   cmdTokens: readonly string[],
+  dangerTokens: readonly string[],
   segmentCandidates: readonly string[],
   auditedSafe: boolean,
   segmentCwd: string,
@@ -1379,6 +1393,46 @@ async function evaluateMutatorAncestorGuard(
 ): Promise<HookPreToolResult | null> {
   // 12. Block mutators/interpreters touching protected ancestors (unless explicitly audited safe).
   if (auditedSafe || !SHELL_MUTATORS_OR_INTERPRETERS.has(dangerBase)) {
+    return null;
+  }
+  const readOnlyNode =
+    dangerBase === 'node' &&
+    extractCommandBasename(cmdTokens[0] ?? '') === 'node' &&
+    !segment.hasCommandSubstitution &&
+    !segment.hasSubshellGrouping &&
+    !hasDangerousEnvVar
+      ? analyzeReadOnlyNodeInvocation(dangerTokens)
+      : null;
+  if (readOnlyNode !== null) {
+    for (const fsPath of readOnlyNode.fsPaths) {
+      if (isForbiddenEnvPath(fsPath) || findForbiddenEnvRef(fsPath)) {
+        return toResult(
+          'deny',
+          `Blocked "node" accessing secret environment file "${sanitizeEnvPath(fsPath)}" (.env.example is allowed).`,
+        );
+      }
+      const matched =
+        (await matchesProtectedOrAncestor(
+          segmentCwd,
+          ctx.realRepoRoot,
+          fsPath,
+          ctx.protectedPaths,
+          ctx.protectedAncestors,
+        )) ??
+        (await matchesProtectedOrAncestor(
+          ctx.realCwd,
+          ctx.realRepoRoot,
+          fsPath,
+          ctx.protectedPaths,
+          ctx.protectedAncestors,
+        ));
+      if (matched) {
+        return toResult(
+          'deny',
+          `Blocked "node" targeting protected path or ancestor "${fsPath}" (matched "${matched}"). Only provably read-only inline "node -e/-p/--print" commands reading non-protected paths are allowed; put JSON parsing into a single read-only "node -e" call or use "copilot-deliver logs --json".`,
+        );
+      }
+    }
     return null;
   }
   let ancestorMatched: string | null = null;
@@ -1420,9 +1474,13 @@ async function evaluateMutatorAncestorGuard(
         ctx.protectedAncestors,
       ));
     if (!allowScriptWrapper) {
+      const hint =
+        dangerBase === 'node'
+          ? ' Only provably read-only inline "node -e/-p/--print" commands reading non-protected paths are allowed; put JSON parsing into a single read-only "node -e" call or use "copilot-deliver logs --json".'
+          : '';
       return toResult(
         'deny',
-        `Blocked "${dangerBase}" targeting protected path or ancestor "${ancestorCandidate}" (matched "${ancestorMatched}").`,
+        `Blocked "${dangerBase}" targeting protected path or ancestor "${ancestorCandidate}" (matched "${ancestorMatched}").${hint}`,
       );
     }
   }
@@ -1788,6 +1846,7 @@ async function evaluateSegmentPolicy(
     segment,
     dangerBase,
     cmdTokens,
+    dangerTokens,
     referenceAnalysis.segmentCandidates,
     auditResult.auditedSafe,
     segmentCwd,

@@ -230,6 +230,13 @@ export async function matchesProtectedOrAncestor(
   if (direct) {
     return direct;
   }
+  const decoded = decodeCandidatePath(rawPath);
+  if (
+    path.isAbsolute(decoded) &&
+    !(await isPathInsideRepo(realCwd, realRepoRoot, decoded))
+  ) {
+    return null;
+  }
   const candidates = await toRepoRelativeCandidates(realCwd, realRepoRoot, rawPath);
   for (const candidate of candidates) {
     const clean = candidate.replace(/\/+$/, '');
