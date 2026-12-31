@@ -407,6 +407,13 @@ const JQ_ASSIGNMENT_PUNCTUATION: ReadonlySet<string> = new Set([
   '//=',
 ]);
 
+const JQ_STDIN_INPUT_OPERANDS: ReadonlySet<string> = new Set([
+  '-',
+  '/dev/stdin',
+  '/dev/fd/0',
+  '/proc/self/fd/0',
+]);
+
 const JQ_MULTI_CHAR_PUNCTUATION: readonly string[] = [
   '//=',
   '|=',
@@ -672,6 +679,9 @@ export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
     if (arg === undefined) {
       continue;
     }
+    if (JQ_STDIN_INPUT_OPERANDS.has(arg)) {
+      return false;
+    }
     if (program === null) {
       if (!optionsEnded && arg === '--') {
         optionsEnded = true;
@@ -711,11 +721,11 @@ export function isReadOnlyJqInvocation(tokens: readonly string[]): boolean {
       program = arg;
       continue;
     }
-    if (arg.startsWith('-') && arg !== '-') {
+    if (arg.startsWith('-')) {
       return false;
     }
   }
-  if (program === null || program === '-' || program.trim().length === 0) {
+  if (program === null || program.trim().length === 0) {
     return false;
   }
   return isSafeJqProgram(program);
