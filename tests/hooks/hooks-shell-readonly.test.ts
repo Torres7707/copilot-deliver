@@ -1,0 +1,305 @@
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { runHookPreTool } from '../../src/hooks/index.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanupTempDirs, makeTempDir } from './hooks-test-helpers.js';
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await cleanupTempDirs();
+});
+
+describe('hooks', () => {
+  it('runHookPreTool allows exact VS Code Copilot Stage 0 screenshot commands with quoted semicolons and benign redirects', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const repo = await makeTempDir();
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export\n', 'utf8');
+
+    const screenshotCommands = [
+      'copilot-deliver checkpoint --run feat-20261231 --stage 0 --status clear --summary "Spec clear: 4 ACs (summary bar aggregates, CSV export of visible rows, CSV escaping, disabled/unavailable export control), all UI states and both viewports defined. Reuses existing GET /api/orders and Order schema; no contract change. New lib module for CSV + new SummaryBar/ExportControl components." --spec docs/specs/order-export.md',
+      'node_modules/.bin/copilot-deliver hook-pre-tool --tool bash --command "./node_modules/.bin/copilot-deliver checkpoint --run feat-20261231 --stage 0 --status clear --summary test --spec docs/specs/order-export.md" 2>&1',
+      'node_modules/.bin/copilot-deliver hook-pre-tool --tool bash --command "copilot-deliver checkpoint --run r1 --stage 0 --status clear --summary s --spec docs/specs/order-export.md" 2>&1; echo "exit=$?"',
+      'node_modules/.bin/copilot-deliver hook-pre-tool --tool bash --command "./node_modules/.bin/copilot-deliver checkpoint --run r1 --stage 0 --status clear --summary s --spec docs/specs/order-export.md" 2>&1; echo "exit=$?"',
+    ];
+
+    for (const command of screenshotCommands) {
+      const direct = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(direct.decision, `expected allow (direct) for: ${command}`).toBe('allow');
+      expect(direct.exitCode, `expected exit 0 (direct) for: ${command}`).toBe(0);
+      expect(direct.stderr, `expected empty stderr (direct) for: ${command}`).toBe('');
+
+      for (const form of ['string', 'object'] as const) {
+        const toolArgs = form === 'string' ? JSON.stringify({ command }) : { command };
+        const res = await runHookPreTool({
+          cwd: repo,
+          stdinText: JSON.stringify({ toolName: 'bash', toolArgs }),
+        });
+        expect(res.decision, `expected allow (${form}) for: ${command}`).toBe('allow');
+        expect(res.exitCode, `expected exit 0 (${form}) for: ${command}`).toBe(0);
+        expect(res.stderr, `expected empty stderr (${form}) for: ${command}`).toBe('');
+      }
+    }
+  });
+
+  it('runHookPreTool allows pure read-only commands on protected paths and blocks every repo mutation', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, '.github', 'hooks'), { recursive: true });
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};', 'utf8');
+    await writeFile(path.join(repo, '.github', 'hooks', 'hooks.json'), '{}', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}', 'utf8');
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const spec = 'tests/e2e/orders-console.spec.ts';
+    const ref = 'feat/order-export-csv:' + spec;
+
+    const allowedCommands = [
+      // The two dogfood false denials
+      "git show " + ref + " | sed -n '251,570p'",
+      'git show ' + ref + ' > /tmp/export-e2e.txt && wc -l /tmp/export-e2e.txt',
+      // read-only git reads on protected paths piped into read-only filters
+      'git show ' + ref + ' | head -50',
+      'git show ' + ref + ' | tail -20',
+      'git show ' + ref + ' | grep -n export',
+      'git show ' + ref + ' | wc -l',
+      "git show " + ref + " | awk '{print $1}'",
+      'git show ' + ref + ' | cut -d: -f1',
+      'git show ' + ref + ' | less',
+      'git show ' + ref + ' | cat',
+      'git show ' + ref + ' | column -t',
+      'git show ' + ref + ' | nl',
+      'git show ' + ref + ' | od -c',
+      'git show ' + ref + ' | xxd',
+      'git show ' + ref + ' | tr a-z A-Z',
+      'git show ' + ref + ' | sort',
+      'git show ' + ref + ' | uniq',
+      'git show ' + ref + ' | diff - /dev/null',
+      'git show ' + ref + ' | comm - /dev/null',
+      'git show ' + ref + ' | jq .',
+      "git show " + ref + " | python -c 'print(1)'",
+      // redirects outside the repo from a read command
+      'git show ' + spec + ' > /tmp/x',
+      'git show ' + ref + ' 2> /tmp/err.txt',
+      'git cat-file -p HEAD:' + spec + ' | head -20',
+      'git diff main...feat/order-export-csv -- ' + spec + ' | head -50',
+      'git log -p -- ' + spec,
+      'git blame ' + spec + ' | head -20',
+      "sed -n '1,50p' " + spec,
+      'cat ' + spec + ' | wc -l',
+      'cat ' + spec + ' | head -n 10 > /tmp/out',
+      'cat ' + spec + ' > /tmp/out.txt',
+      'cat ' + spec + ' 2> /tmp/err.txt',
+      // read-only forms of otherwise mutating git subcommands
+      'git tag -l',
+      'git worktree list',
+      // read-only forms re-verified after the strict validators
+      "awk -F: '{print $1}' " + spec,
+      "sed -n '2{s/a/b/;p}' " + spec,
+      "cat " + spec + " | python3 -c 'print(1 + 1)'",
+      "sed -n '/export/{s/a/b/;p}' " + spec,
+      'cat ' + spec + ' && cp /tmp/a /tmp/b',
+      // read-only forms confirmed after round 4
+      'git show ' + ref + ' | base64',
+      'git tag -l v1',
+      'git stash show -p',
+      'git worktree list --porcelain',
+      'cat ' + spec + ' && dd if=/tmp/a of=/tmp/b bs=1m',
+      'cat ' + spec + ' > /tmp/a && sed -i s/x/y/ /tmp/a',
+    ];
+
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected allow for: ' + command + ' (reason: ' + res.reason + ')').toBe('allow');
+      expect(res.exitCode, 'expected exit 0 for: ' + command).toBe(0);
+      expect(res.stderr, 'expected empty stderr for: ' + command).toBe('');
+    }
+
+    const deniedCommands = [
+      "sed -i 's/a/b/' " + spec,
+      "sed -i.bak 's/a/b/' " + spec,
+      'echo x > ' + spec,
+      'cat ' + spec + ' | tee ' + spec,
+      'git show ' + ref + ' | tee ' + spec,
+      'git show ' + ref + ' | tee src/csv.ts',
+      'git show ' + ref + ' > .github/hooks/x',
+      'cp /tmp/x ' + spec,
+      'mv /tmp/x ' + spec,
+      'git show ' + ref + ' && mv /tmp/x src/csv.ts',
+      'rm ' + spec,
+      'chmod +x scripts/verify.sh',
+      'git checkout -- ' + spec,
+      'git restore ' + spec,
+      'git switch main',
+      'git reset HEAD~1',
+      'git clean -fd',
+      'git apply /tmp/fix.patch',
+      'patch ' + spec + ' /tmp/fix.patch',
+      'git show $(echo ' + ref + ')',
+      "git show `echo " + ref + "`",
+      'sh -c "cat ' + spec + '"',
+      'eval "cat ' + spec + '"',
+      'cat ' + spec + ' | xargs sh',
+      'cat ' + spec + ' | python',
+      'git show ' + ref + ' && echo x > src/csv.ts',
+      'git show ' + ref + '; rm -rf ' + spec,
+      // Codex review round 1 regressions (must stay denied)
+      'cd docs && cat specs/order-export.md > src/x.ts',
+      "sed '1,5w src/x.ts' " + spec,
+      "sed '1e cp /tmp/x src/y.ts' " + spec,
+      "sed -e'/x/w src/x.ts' " + spec,
+      "sed -f/tmp/evil.sed " + spec,
+      "gawk -ii '{print}' " + spec,
+      "gawk -iinplace '{print}' " + spec,
+      'cat ' + spec + ' | python3 -c \'print(__builtins__.__dict__["op"+"en"]("src/x.ts","w").writelines(["pwn"]))\'',
+      'git show HEAD:' + spec + ' > /tmp/a && patch -o src/y.ts /tmp/orig /tmp/fix.patch',
+      'git show HEAD:' + spec + ' > /tmp/a && cp --target-directory=src /tmp/x',
+      'cat ' + spec + ' | sort -osrc/x.ts',
+      'cat ' + spec + ' | less -o /tmp/log',
+      'git -C docs show HEAD:specs/order-export.md > src/x.ts',
+      'git show HEAD:' + spec + ' > /tmp/a && timeout 5 tee src/x.ts',
+      // Codex review round 2 + 3 regressions (must stay denied)
+      'git show HEAD:' + spec + ' | xxd -p | xxd -r -p - src/csv.ts',
+      'cat ' + spec + ' | base64 -d -o src/newfile.txt',
+      "cat " + spec + " && bash -c 'echo x > src/csv.ts'",
+      'git show HEAD:' + spec + ' && node -e \'require("fs").writeFileSync("src/csv.ts","x")\'',
+      'git stash list drop',
+      'git worktree list add /tmp/wt',
+      'gawk \'@include "/tmp/e.awk"\' ' + spec,
+      'git show ' + ref + ' | gawk \'@load "/tmp/evil.so"\'',
+      "cat " + spec + " > /tmp/a && sh -c 'cp /tmp/a src/y.ts'",
+      'cat ' + spec + ' > /tmp/a && find /tmp -name a -exec cp {} src/y.ts ;',
+      "LESSOPEN='|/tmp/evil %s' less " + spec,
+      'cat ' + spec + ' | sort --compress-program=/tmp/evil',
+      // Codex review round 4 regressions (must stay denied)
+      "cat " + spec + " | awk '{print $0 > (\"src/x.ts\")}'",
+      "git show " + ref + " | awk '{print $0 | (\"cat > src/x.ts\")}'",
+      "cat " + spec + " | awk '{print $0 |& \"sh\"}'",
+      "awk 'NR>1' " + spec,
+      "cat " + spec + " > /tmp/a && env -S 'cp /tmp/a src/y.ts'",
+      'cat ' + spec + ' > /tmp/a && bash /tmp/evil.sh',
+      'cat ' + spec + ' > /tmp/a && sh /tmp/evil.sh',
+      'cat ' + spec + ' > /tmp/a && python3 /tmp/evil.py',
+      'cat ' + spec + ' > /tmp/a && node /tmp/evil.js',
+      'cat ' + spec + ' > /tmp/a && perl /tmp/evil.pl',
+      // Codex review round 5 regressions (must stay denied)
+      "cat " + spec + " && sudo env -S 'cp /tmp/a src/y.ts'",
+      "cat " + spec + " > /tmp/a && FOO=1 env -S 'cp /tmp/a src/y.ts'",
+      "cat " + spec + " > /tmp/a && timeout 5 env -S 'cp /tmp/a src/y.ts'",
+      'cat ' + spec + ' > /tmp/a && cp /tmp/a 5',
+      'cat ' + spec + ' > /tmp/a && tclsh /tmp/evil.tcl',
+      'cat ' + spec + ' > /tmp/a && make -f /tmp/evil.mk',
+      // Codex review round 6 regressions (must stay denied)
+      'cat ' + spec + ' > /tmp/a && chmod -f src/x',
+      'cat ' + spec + ' > /tmp/a && rm -f src/x',
+      'cat ' + spec + ' > /tmp/a && mkdir -p src/x',
+      'cat ' + spec + ' > /tmp/a && sed -i s/x/y/ src/x.ts',
+      'cat ' + spec + ' > /tmp/a && cp -T src /tmp/a',
+      'cat ' + spec + ' > /tmp/a && mv -T src /tmp/a',
+      'cat ' + spec + ' > /tmp/a && cp -t src /tmp/a',
+      'cat ' + spec + ' > /tmp/a && sort -o src/x /tmp/a',
+      'cat ' + spec + ' > /tmp/a && less -o src/x /tmp/a',
+      'cat ' + spec + ' > /tmp/a && awk -f /tmp/evil.awk',
+      'cat ' + spec + ' > /tmp/a && sed -f /tmp/evil.sed /tmp/a',
+      "cat " + spec + " > /tmp/a && sed 'w src/x' /tmp/a",
+      'cat ' + spec + ' > /tmp/a && xxd -r /tmp/a src/x',
+      'cat ' + spec + ' > /tmp/a && patch -r src/x -i /tmp/p',
+      'cat ' + spec + ' && chmod -R 755 src/x',
+      // Codex review round 7 regressions (must stay denied)
+      'cat ' + spec + ' && mv src/x /tmp/b',
+      'cat ' + spec + ' && rsync -a --backup --backup-dir=src /tmp/a/ /tmp/b/',
+      "cat " + spec + " && rsync -a -e \"sh -c 'cp /tmp/a src/x'\" /tmp/a/ /tmp/b/",
+      'cat ' + spec + ' && rmdir --ignore-fail-on-non-empty src',
+      'cat ' + spec + ' && chown -R u src/x',
+      // Codex review round 8 regressions (must stay denied)
+      'cat ' + spec + ' && cp /tmp/a -- -victim',
+      'cat ' + spec + ' && rsync --remove-source-files src/x /tmp/dest/',
+    ];
+
+    for (const command of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected deny for: ' + command + ' (reason: ' + res.reason + ')').toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+      expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
+    }
+  }, 20000);
+
+  it('runHookPreTool allows write-capable pipe stages only when every target stays outside the repository', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const ref = 'feat/order-export-csv:tests/e2e/orders-console.spec.ts';
+
+    const allowedCommands = [
+      'git show ' + ref + ' | tee /tmp/x',
+      'cat tests/e2e/orders-console.spec.ts | tee /tmp/a',
+      'git show ' + ref + ' | tee /tmp/x /tmp/y',
+      'cat docs/specs/order-export.md | tee /tmp/spec.txt',
+      'cat tests/e2e/orders-console.spec.ts | tee',
+      'cat tests/e2e/orders-console.spec.ts | cp /dev/stdin /tmp/x',
+      'cat tests/e2e/orders-console.spec.ts | install /dev/stdin /tmp/x',
+      'cat tests/e2e/orders-console.spec.ts | dd of=/tmp/x',
+    ];
+
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected allow for: ' + command + ' (reason: ' + res.reason + ')').toBe('allow');
+      expect(res.exitCode, 'expected exit 0 for: ' + command).toBe(0);
+      expect(res.stderr, 'expected empty stderr for: ' + command).toBe('');
+    }
+
+    const deniedCommands = [
+      'git show ' + ref + ' | tee docs/specs/order-export.md',
+      'git show ' + ref + ' | tee .github/hooks/hooks.json',
+      'git show ' + ref + ' | tee src/csv.ts',
+      'git show ' + ref + ' | tee tests/e2e/orders-console.spec.ts',
+      'cat tests/e2e/orders-console.spec.ts | tee docs/specs/order-export.md',
+      'git show ' + ref + ' | tee /tmp/x src/csv.ts',
+      'git show ' + ref + ' | tee /tmp/x docs/specs/order-export.md',
+      'cat tests/e2e/orders-console.spec.ts | cp /dev/stdin src/x',
+      'cat tests/e2e/orders-console.spec.ts | install /dev/stdin src/x',
+      'cat tests/e2e/orders-console.spec.ts | dd of=src/x',
+      'cat tests/e2e/orders-console.spec.ts | install -d -m 000 src /tmp/y',
+      'cat tests/e2e/orders-console.spec.ts | tee /tmp/$OUT',
+    ];
+
+    for (const command of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected deny for: ' + command + ' (reason: ' + res.reason + ')').toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+      expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
+    }
+  });
+});
