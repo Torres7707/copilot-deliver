@@ -1860,6 +1860,22 @@ describe('hooks', () => {
       'cat ' + spec + ' > /tmp/a && cp /tmp/a 5',
       'cat ' + spec + ' > /tmp/a && tclsh /tmp/evil.tcl',
       'cat ' + spec + ' > /tmp/a && make -f /tmp/evil.mk',
+      // Codex review round 6 regressions (must stay denied)
+      'cat ' + spec + ' > /tmp/a && chmod -f src/x',
+      'cat ' + spec + ' > /tmp/a && rm -f src/x',
+      'cat ' + spec + ' > /tmp/a && mkdir -p src/x',
+      'cat ' + spec + ' > /tmp/a && sed -i s/x/y/ src/x.ts',
+      'cat ' + spec + ' > /tmp/a && cp -T src /tmp/a',
+      'cat ' + spec + ' > /tmp/a && mv -T src /tmp/a',
+      'cat ' + spec + ' > /tmp/a && cp -t src /tmp/a',
+      'cat ' + spec + ' > /tmp/a && sort -o src/x /tmp/a',
+      'cat ' + spec + ' > /tmp/a && less -o src/x /tmp/a',
+      'cat ' + spec + ' > /tmp/a && awk -f /tmp/evil.awk',
+      'cat ' + spec + ' > /tmp/a && sed -f /tmp/evil.sed /tmp/a',
+      "cat " + spec + " > /tmp/a && sed 'w src/x' /tmp/a",
+      'cat ' + spec + ' > /tmp/a && xxd -r /tmp/a src/x',
+      'cat ' + spec + ' > /tmp/a && patch -r src/x -i /tmp/p',
+      'cat ' + spec + ' && chmod -R 755 src/x',
     ];
 
     for (const command of deniedCommands) {
