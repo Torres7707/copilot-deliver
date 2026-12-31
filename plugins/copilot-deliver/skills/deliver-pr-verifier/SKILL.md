@@ -7,6 +7,11 @@ description: Perform strictly read-only pull request verification covering visua
 
 Use this skill during Stage 3 independent verification. Stay strictly read-only: do not edit files, create commits, or execute mutating shell commands.
 
+## Independent Session Requirement
+- Verification must run in a fresh, strictly read-only `deliver-verifier` session on a distinct model from the implementer.
+- **FORBIDDEN — subagent / same-model verification**: NEVER invoke `deliver-verifier` via `runSubagent` or a background sub-agent, and NEVER execute `deliver-pr-verifier` inline inside the implementer's own session or model. `.github/agents/deliver-verifier.agent.md` intentionally pins no `model:` field, so calling it as a subagent or inside an automated/`Autopilot` run inherits the implementer's model and silently defeats the distinct-model verification guarantee.
+- The implementer must stop at `Pending read-only verifier` and never self-report `Verdict: APPROVE`. If verification is attempted inline inside the implementer's session or via a same-model subagent, refuse to emit `APPROVE` and instruct the user to open a fresh interactive `deliver-verifier` session on a distinct model from their own catalog.
+
 ## Verification Checklist
 1. **Cleanliness & scope**: Confirm the diff stays within the spec scope, touches no forbidden or protected paths, and leaves the working tree clean.
 2. **Minimal visual summary**: Summarize what changed in at most 5 short bullets plus one concise ASCII flow or file impact map when helpful.

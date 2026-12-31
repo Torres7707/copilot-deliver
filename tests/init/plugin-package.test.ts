@@ -163,4 +163,32 @@ describe('awesome-copilot plugin package', () => {
       expect(pluginSkill).toContain(`name: ${skill.skillName}`);
     }
   });
+
+  it('includes anti-subagent self-verification guardrails and interactive non-Autopilot guidance with zero hardcoded model ids', async () => {
+    const verifierSkill = await readPluginFile('skills/deliver-pr-verifier/SKILL.md');
+    expect(verifierSkill).toMatch(/runSubagent/i);
+    expect(verifierSkill).toMatch(/sub-?agent/i);
+    expect(verifierSkill).toMatch(/inline/i);
+    expect(verifierSkill).toContain('Pending read-only verifier');
+    expect(verifierSkill).toMatch(/never.*APPROVE/i);
+    expect(verifierSkill).toMatch(/no\s+`?model:`?/i);
+    expect(verifierSkill).toMatch(/inherits?\s+the\s+implementer/i);
+    expect(verifierSkill).toMatch(/Autopilot/i);
+
+    const readme = await readPluginFile('README.md');
+    expect(readme).toMatch(/`deliver` custom agent/i);
+    expect(readme).toMatch(/interactive mode/i);
+    expect(readme).toMatch(/Autopilot/i);
+    expect(readme).toContain('chat.agentHost.handoffs.enabled');
+    expect(readme).toContain('Pending read-only verifier');
+    expect(readme).toMatch(/sub-?agent/i);
+
+    const { version } = await readJson<{ version: string }>('package.json');
+    const vendorModelIdRegex =
+      /\b(gpt-[0-9]|claude-[0-9]|claude-(sonnet|opus|haiku)|gemini-[0-9]|o[134]-mini|o[134]\b|deepseek-|llama-[0-9]|qwen[0-9]|grok-[0-9])/i;
+    for (const file of buildPluginFiles(version)) {
+      expect(file.content).not.toMatch(/^\s*model:\s*\S+/im);
+      expect(file.content).not.toMatch(vendorModelIdRegex);
+    }
+  });
 });
