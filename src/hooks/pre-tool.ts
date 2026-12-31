@@ -13,6 +13,7 @@ import {
   loadConfig,
 } from '../core/config.js';
 import { ExecGitClient } from '../core/git.js';
+import { type ParsedShellSegment, parseShellCommand } from './shell-parser.js';
 import { readOptionalStdin } from './stdin.js';
 
 export type PreToolDecision = 'allow' | 'deny';
@@ -49,6 +50,7 @@ export interface HookPreToolResult {
 const ALWAYS_PROTECTED_PATHS: readonly string[] = [
   '.github/hooks/',
   '.github/workflows/',
+  '.git/',
   'schemas/',
   'scripts/verify.sh',
   '.copilot-deliver.json',
@@ -57,6 +59,7 @@ const ALWAYS_PROTECTED_PATHS: readonly string[] = [
 
 const ALWAYS_PROTECTED_ANCESTORS: readonly string[] = [
   '.github',
+  '.git',
   'scripts',
   'schemas',
   'docs',
@@ -94,6 +97,7 @@ const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'get_errors',
   'get_changed_files',
   'read_notebook',
+  'ask_user',
 ]);
 
 const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -105,6 +109,7 @@ const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'terminal',
   'run_command',
   'run_in_terminal',
+  'run_program',
   'execute',
   'exec',
   'command',
@@ -120,6 +125,35 @@ const SIMPLE_READ_COMMANDS: ReadonlySet<string> = new Set([
   'wc',
   'grep',
   'rg',
+  'nl',
+  'diff',
+  'file',
+  'echo',
+  'printf',
+  'test',
+  '[',
+  'pwd',
+  'which',
+  'cd',
+]);
+
+const SAFE_PIPE_READ_FILTERS: ReadonlySet<string> = new Set([
+  'head',
+  'tail',
+  'grep',
+  'rg',
+  'wc',
+  'sort',
+  'uniq',
+  'cut',
+  'tr',
+  'jq',
+  'nl',
+  'cat',
+  'less',
+  'more',
+  'echo',
+  'printf',
 ]);
 
 const SAFE_GIT_READ_SUBCOMMANDS: ReadonlySet<string> = new Set([
@@ -127,6 +161,11 @@ const SAFE_GIT_READ_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'status',
   'log',
   'show',
+  'rev-parse',
+  'ls-files',
+  'check-ignore',
+  'merge-base',
+  'branch',
 ]);
 
 const SAFE_DELIVERY_SUBCOMMANDS: ReadonlySet<string> = new Set([
@@ -135,7 +174,30 @@ const SAFE_DELIVERY_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'evidence',
   'checkpoint',
   'doctor',
+  'hook-pre-tool',
+  '--version',
+  '-v',
+  '--help',
+  '-h',
 ]);
+
+const ALLOWED_NODE_GATE_SCRIPTS: ReadonlySet<string> = new Set([
+  'scripts/audit-gate.mjs',
+  'scripts/verify-evidence.mjs',
+  'scripts/ensure-copilot-deliver.mjs',
+]);
+
+const SAFE_PKG_SCRIPTS: ReadonlySet<string> = new Set([
+  'test',
+  'test:e2e',
+  'test:unit',
+  'verify',
+  'typecheck',
+  'lint',
+  'build',
+]);
+
+const PKG_MANAGERS: ReadonlySet<string> = new Set(['pnpm', 'npm', 'yarn', 'bun']);
 
 const SHELL_MUTATORS_OR_INTERPRETERS: ReadonlySet<string> = new Set([
   'python',
@@ -146,6 +208,11 @@ const SHELL_MUTATORS_OR_INTERPRETERS: ReadonlySet<string> = new Set([
   'sh',
   'bash',
   'zsh',
+  'dash',
+  'ksh',
+  'eval',
+  'xargs',
+  'source',
   'dd',
   'ln',
   'install',
@@ -161,6 +228,174 @@ const SHELL_MUTATORS_OR_INTERPRETERS: ReadonlySet<string> = new Set([
   'truncate',
   'patch',
 ]);
+
+const DANGEROUS_ENV_VAR_NAMES: ReadonlySet<string> = new Set([
+  'PATH',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'BASH_ENV',
+  'ENV',
+  'IFS',
+  'PROMPT_COMMAND',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'PS4',
+  'GIT_SSH_COMMAND',
+  'GIT_SSH',
+  'GIT_EXEC_PATH',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_SEQUENCE_EDITOR',
+  'GIT_EDITOR',
+  'EDITOR',
+  'VISUAL',
+  'GIT_PAGER',
+  'PAGER',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_ASKPASS',
+  'PERL5OPT',
+  'PERL5LIB',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'RUBYLIB',
+  'NPM_CONFIG_SCRIPT_SHELL',
+]);
+
+const SAFE_GIT_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'core.quotepath',
+  'color.ui',
+  'user.name',
+  'user.email',
+  'commit.gpgsign',
+  'diff.colormoved',
+]);
+
+const NESTED_POSIX_SHELLS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'ash',
+]);
+
+const NESTED_PWSH_SHELLS: ReadonlySet<string> = new Set(['pwsh', 'powershell']);
+const SHELL_OR_EVAL_BASES: ReadonlySet<string> = new Set([
+  ...NESTED_POSIX_SHELLS,
+  ...NESTED_PWSH_SHELLS,
+  'eval',
+  'source',
+  '.',
+  'busybox',
+  'toybox',
+]);
+const PIPED_PASSTHROUGH_WRAPPERS: ReadonlySet<string> = new Set([
+  'ssh',
+  'docker',
+  'podman',
+  'kubectl',
+  'script',
+]);
+const COMPOUND_START_KEYWORDS: ReadonlySet<string> = new Set([
+  'if',
+  'while',
+  'until',
+  'for',
+  'case',
+  'select',
+]);
+const COMPOUND_END_KEYWORDS: ReadonlySet<string> = new Set(['fi', 'done', 'esac']);
+const SHELL_CONTROL_KEYWORDS: ReadonlySet<string> = new Set([
+  'do',
+  'then',
+  'else',
+  'elif',
+  'if',
+  'while',
+  'until',
+]);
+const DANGEROUS_INDIRECT_TARGETS: ReadonlySet<string> = new Set([
+  'git',
+  'rm',
+  'eval',
+  'find',
+  'env',
+  'sudo',
+  'doas',
+  'xargs',
+  'parallel',
+  'busybox',
+  'toybox',
+  ...NESTED_POSIX_SHELLS,
+  ...NESTED_PWSH_SHELLS,
+  ...SHELL_MUTATORS_OR_INTERPRETERS,
+  ...PIPED_PASSTHROUGH_WRAPPERS,
+]);
+const SHELL_META_OR_SPACE_REGEX = /[\s;&|<>`$()]/;
+const VERSIONED_DELIVERY_BASENAME_REGEX = /^copilot-deliver(?:@[^/]+)?$/i;
+
+const FIND_DANGEROUS_FLAGS: ReadonlySet<string> = new Set([
+  '-exec',
+  '-execdir',
+  '-ok',
+  '-okdir',
+  '-delete',
+  '-fprint',
+  '-fprint0',
+  '-fprintf',
+  '-fls',
+]);
+
+const GIT_COMMIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  '-m',
+  '-F',
+  '-C',
+  '-c',
+  '-t',
+  '-u',
+  '-S',
+  '--message',
+  '--file',
+  '--reuse-message',
+  '--reedit-message',
+  '--template',
+  '--untracked-files',
+  '--gpg-sign',
+  '--author',
+  '--date',
+  '--cleanup',
+  '--fixup',
+  '--squash',
+  '--trailer',
+  '--pathspec-from-file',
+]);
+
+const GIT_BRANCH_MUTATING_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--force',
+  '--delete',
+  '--move',
+  '--copy',
+  '--edit-description',
+  '--set-upstream-to',
+  '--unset-upstream',
+]);
+
+const ENV_ASSIGNMENT_REGEX = /^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$/;
+const ENV_DECL_NAME_REGEX = /^([A-Za-z_][A-Za-z0-9_]*)(?:\+?=.*)?$/;
+const ENV_DECLARATION_COMMANDS: ReadonlySet<string> = new Set([
+  'export',
+  'declare',
+  'typeset',
+  'local',
+  'readonly',
+]);
+const GLOB_OR_MAGIC_PATH_REGEX = /[*?[\]]/;
 
 const SINGLE_PATH_KEYS: readonly string[] = [
   'path',
@@ -196,8 +431,6 @@ const SEARCH_FIELD_KEYS: readonly string[] = [
 const ENV_BASENAME_REGEX = /^\.env(?:\..+)?$/i;
 const ENV_REF_REGEX =
   /(?:^|[\s"'`=:(/\\*{,])(\.env(?:\.(?:\*|[A-Za-z0-9._-]+))?)(?=$|[\s"'`):;,&|<>*},/])/gi;
-const SHELL_REDIRECT_REGEX = /(?:^|[\s])(?:[0-9]&|&)?(?:>>?|\|>|>\|)/;
-const SHELL_CHAIN_OR_SUBSHELL_REGEX = /(?:&&|\|\||;|\||`|\$\(|\r?\n)/;
 
 function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
@@ -465,22 +698,6 @@ async function matchesProtectedOrAncestor(
   return null;
 }
 
-function tokenizeShellSegment(segment: string): string[] {
-  const tokens: string[] = [];
-  const regex = /"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(segment)) !== null) {
-    const value =
-      match[1] !== undefined
-        ? match[1].replace(/\\(["\\$`])/g, '$1')
-        : (match[2] ?? match[3]);
-    if (value !== undefined) {
-      tokens.push(value);
-    }
-  }
-  return tokens;
-}
-
 function stripShellPathPrefixes(token: string, realCwd: string): string {
   let value = token.trim().replace(/^['"]|['"]$/g, '');
   const eqMatch = /^(?:if|of|src|dest|target|path|file)=(.+)$/i.exec(value);
@@ -499,65 +716,487 @@ function stripShellPathPrefixes(token: string, realCwd: string): string {
   return value;
 }
 
-function splitShellSegments(command: string): string[] {
-  const segments: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command.charAt(i);
-    const next = command.charAt(i + 1);
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && !inSingle) {
-      current += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      current += ch;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      current += ch;
-      continue;
-    }
-    if (!inSingle && !inDouble) {
-      if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-        if (current.trim().length > 0) {
-          segments.push(current.trim());
-        }
-        current = '';
-        i += 1;
-        continue;
-      }
-      if (ch === ';' || ch === '|' || ch === '\n' || ch === '\r') {
-        if (current.trim().length > 0) {
-          segments.push(current.trim());
-        }
-        current = '';
-        continue;
-      }
-    }
-    current += ch;
-  }
-
-  if (current.trim().length > 0) {
-    segments.push(current.trim());
-  }
-  return segments;
-}
-
 function extractCommandBasename(token: string): string {
   const stripped = token.replace(/^['"]|['"]$/g, '').replaceAll('\\', '/');
   return path.posix.basename(stripped).toLowerCase();
+}
+
+function stripPipelinePrefixKeywords(tokens: readonly string[]): string[] {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok) {
+      break;
+    }
+    if (tok === '!') {
+      idx += 1;
+      continue;
+    }
+    if (extractCommandBasename(tok) === 'time') {
+      idx += 1;
+      while (idx < tokens.length && (tokens[idx] === '-p' || tokens[idx] === '--')) {
+        const flag = tokens[idx];
+        idx += 1;
+        if (flag === '--') {
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(idx);
+}
+
+function splitLeadingEnvAssignments(tokens: readonly string[]): {
+  rest: string[];
+  hasDangerousEnvVar: boolean;
+} {
+  let idx = 0;
+  let hasDangerousEnvVar = false;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok) {
+      break;
+    }
+    const match = ENV_ASSIGNMENT_REGEX.exec(tok);
+    if (!match || !match[1]) {
+      break;
+    }
+    if (DANGEROUS_ENV_VAR_NAMES.has(match[1].toUpperCase())) {
+      hasDangerousEnvVar = true;
+    }
+    idx += 1;
+  }
+  return { rest: tokens.slice(idx), hasDangerousEnvVar };
+}
+
+function unwrapDangerWrappers(tokens: readonly string[]): {
+  tokens: string[];
+  hasDangerousEnvVar: boolean;
+  envSplitStrings: string[];
+  chdirArgs: string[];
+} {
+  let current = [...tokens];
+  let hasDangerousEnvVar = false;
+  const envSplitStrings: string[] = [];
+  const chdirArgs: string[] = [];
+
+  for (let i = 0; i < 8; i += 1) {
+    const envSplit = splitLeadingEnvAssignments(current);
+    if (envSplit.hasDangerousEnvVar) {
+      hasDangerousEnvVar = true;
+    }
+    current = envSplit.rest;
+    const first = current[0];
+    if (!first) {
+      break;
+    }
+    if (first === '!' || SHELL_CONTROL_KEYWORDS.has(first)) {
+      current = current.slice(1);
+      continue;
+    }
+    const base = extractCommandBasename(first);
+    if (base === 'corepack') {
+      current = current.slice(1);
+      continue;
+    }
+    if (base === 'busybox' || base === 'toybox') {
+      let idx = 1;
+      if (current[idx] === '--') {
+        idx += 1;
+      }
+      if (idx < current.length) {
+        current = current.slice(idx);
+        continue;
+      }
+      break;
+    }
+    if (base === 'env') {
+      let idx = 1;
+      const splitParts: string[] = [];
+      while (idx < current.length) {
+        const tok = current[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '--unset') {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('--unset=')) {
+          idx += 1;
+          continue;
+        }
+        if (tok === '--chdir') {
+          const dir = current[idx + 1];
+          if (dir !== undefined) {
+            chdirArgs.push(dir);
+          }
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('--chdir=')) {
+          chdirArgs.push(tok.slice('--chdir='.length));
+          idx += 1;
+          continue;
+        }
+        if (tok === '--split-string') {
+          splitParts.push(current[idx + 1] ?? '');
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('--split-string=')) {
+          splitParts.push(tok.slice('--split-string='.length));
+          idx += 1;
+          continue;
+        }
+        if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 1) {
+          const cluster = tok.slice(1);
+          if (!/^[i0v]*(?:[uCS].*)?$/.test(cluster)) {
+            break;
+          }
+          let consumedNext = false;
+          for (let j = 0; j < cluster.length; j += 1) {
+            const flag = cluster.charAt(j);
+            if (flag === 'u') {
+              if (j === cluster.length - 1) {
+                consumedNext = true;
+              }
+              break;
+            }
+            if (flag === 'C') {
+              const attached = cluster.slice(j + 1);
+              if (attached.length > 0) {
+                chdirArgs.push(attached);
+              } else {
+                const dir = current[idx + 1];
+                if (dir !== undefined) {
+                  chdirArgs.push(dir);
+                }
+                consumedNext = true;
+              }
+              break;
+            }
+            if (flag === 'S') {
+              const attached = cluster.slice(j + 1);
+              const payload = attached.length > 0 ? attached : (current[idx + 1] ?? '');
+              if (attached.length === 0) {
+                consumedNext = true;
+              }
+              splitParts.push(payload);
+              break;
+            }
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          if (
+            tok === '--ignore-environment' ||
+            tok === '--null' ||
+            tok === '--debug' ||
+            tok === '--help' ||
+            tok === '--version'
+          ) {
+            idx += 1;
+            continue;
+          }
+          break;
+        }
+        const assign = ENV_ASSIGNMENT_REGEX.exec(tok);
+        if (assign && assign[1]) {
+          if (DANGEROUS_ENV_VAR_NAMES.has(assign[1].toUpperCase())) {
+            hasDangerousEnvVar = true;
+          }
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (splitParts.length > 0) {
+        if (splitParts.length > 1 || !splitParts[0]) {
+          envSplitStrings.push('');
+        } else {
+          const remaining = current.slice(idx);
+          envSplitStrings.push(
+            remaining.length > 0
+              ? `${splitParts[0]} ${formatArgvCommand(remaining)}`
+              : splitParts[0],
+          );
+        }
+        current = [];
+        break;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    if (base === 'command') {
+      let idx = 1;
+      let isLookupOnly = false;
+      while (idx < current.length) {
+        const tok = current[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '-v' || tok === '-V') {
+          isLookupOnly = true;
+          break;
+        }
+        if (tok === '-p') {
+          idx += 1;
+          continue;
+        }
+        if (tok.startsWith('-') && !tok.startsWith('--') && /[vV]/.test(tok)) {
+          isLookupOnly = true;
+          break;
+        }
+        break;
+      }
+      if (isLookupOnly) {
+        break;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    if (base === 'builtin' || base === 'exec' || base === 'nohup' || base === 'time') {
+      let idx = 1;
+      while (idx < current.length) {
+        const tok = current[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok.startsWith('-')) {
+          if (base === 'exec' && tok === '-a') {
+            idx += 2;
+            continue;
+          }
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    if (base === 'sudo' || base === 'doas') {
+      let idx = 1;
+      while (idx < current.length) {
+        const tok = current[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '-u' || tok === '-g' || tok === '-C' || tok === '-p') {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    if (base === 'nice') {
+      let idx = 1;
+      if (current[idx] === '-n' && idx + 1 < current.length) {
+        idx += 2;
+      } else if (current[idx]?.startsWith('-n')) {
+        idx += 1;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    if (base === 'timeout') {
+      let idx = 1;
+      while (idx < current.length) {
+        const tok = current[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '-k' || tok === '--kill-after' || tok === '-s' || tok === '--signal') {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      // Skip duration positional argument.
+      if (idx < current.length) {
+        idx += 1;
+      }
+      current = current.slice(idx);
+      continue;
+    }
+    break;
+  }
+
+  return { tokens: current, hasDangerousEnvVar, envSplitStrings, chdirArgs };
+}
+
+function findDangerousEnvDeclaration(tokens: readonly string[]): string | null {
+  const first = tokens[0];
+  if (!first) {
+    return null;
+  }
+  const base = extractCommandBasename(first);
+  if (ENV_DECLARATION_COMMANDS.has(base)) {
+    let afterDoubleDash = false;
+    for (const arg of tokens.slice(1)) {
+      if (afterDoubleDash) {
+        const match = ENV_DECL_NAME_REGEX.exec(arg);
+        if (match && match[1] && DANGEROUS_ENV_VAR_NAMES.has(match[1].toUpperCase())) {
+          return match[1];
+        }
+        continue;
+      }
+      if (arg === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (arg.startsWith('-') || arg.startsWith('+')) {
+        continue;
+      }
+      const match = ENV_DECL_NAME_REGEX.exec(arg);
+      if (match && match[1] && DANGEROUS_ENV_VAR_NAMES.has(match[1].toUpperCase())) {
+        return match[1];
+      }
+    }
+    return null;
+  }
+  if (base === 'set') {
+    let isExport = false;
+    for (const arg of tokens.slice(1)) {
+      if (arg === '--') {
+        continue;
+      }
+      if (arg === '--export' || (arg.startsWith('-') && !arg.startsWith('--') && arg.slice(1).includes('x'))) {
+        isExport = true;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        continue;
+      }
+      if (isExport) {
+        const match = ENV_DECL_NAME_REGEX.exec(arg);
+        if (match && match[1] && DANGEROUS_ENV_VAR_NAMES.has(match[1].toUpperCase())) {
+          return match[1];
+        }
+      }
+      break;
+    }
+  }
+  return null;
+}
+
+function parseXargsTarget(tokens: readonly string[]): {
+  targetTokens: string[];
+  argFile: string | null;
+} {
+  const valueFlags = new Set([
+    '-n',
+    '-I',
+    '-L',
+    '-P',
+    '-d',
+    '-E',
+    '-e',
+    '-s',
+    '-a',
+    '-J',
+    '-R',
+    '-S',
+    '-O',
+    '--max-args',
+    '--replace',
+    '--max-replace-args',
+    '--max-lines',
+    '--max-procs',
+    '--delimiter',
+    '--eof',
+    '--max-chars',
+    '--arg-file',
+  ]);
+  const shortValueFlags = new Set(['n', 'I', 'L', 'P', 'd', 'E', 'e', 's', 'a', 'J', 'R', 'S', 'O']);
+  let argFile: string | null = null;
+  let idx = 1;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok) {
+      break;
+    }
+    if (tok === '--') {
+      idx += 1;
+      break;
+    }
+    if (!tok.startsWith('-') || tok === '-') {
+      break;
+    }
+    if (tok.startsWith('--')) {
+      const eqIdx = tok.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = tok.slice(0, eqIdx);
+        if (key === '--arg-file') {
+          argFile = tok.slice(eqIdx + 1);
+        }
+        idx += 1;
+        continue;
+      }
+      if (valueFlags.has(tok)) {
+        if (tok === '--arg-file' && tokens[idx + 1] !== undefined) {
+          argFile = tokens[idx + 1] ?? null;
+        }
+        idx += 2;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+    const cluster = tok.slice(1);
+    let consumedNext = false;
+    for (let j = 0; j < cluster.length; j += 1) {
+      const ch = cluster.charAt(j);
+      if (shortValueFlags.has(ch)) {
+        const attached = cluster.slice(j + 1);
+        if (ch === 'a') {
+          argFile = attached.length > 0 ? attached : (tokens[idx + 1] ?? null);
+        }
+        if (attached.length === 0) {
+          consumedNext = true;
+        }
+        break;
+      }
+    }
+    idx += consumedNext ? 2 : 1;
+  }
+
+  return { targetTokens: tokens.slice(idx), argFile };
 }
 
 function isDangerousRmFlags(tokens: readonly string[]): { recursive: boolean; force: boolean } {
@@ -605,6 +1244,274 @@ function isDangerousRmTarget(target: string): boolean {
   );
 }
 
+interface ParsedGitInvocation {
+  subcommand: string | null;
+  args: string[];
+  cdArgs: string[];
+  hasUnsafeGlobalConfig: boolean;
+  unsafeConfigReason: string | null;
+}
+
+function parseGitInvocation(tokens: readonly string[]): ParsedGitInvocation {
+  const cdArgs: string[] = [];
+  let hasUnsafeGlobalConfig = false;
+  let unsafeConfigReason: string | null = null;
+  let idx = 1;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok || !tok.startsWith('-')) {
+      break;
+    }
+    if (tok === '--') {
+      idx += 1;
+      break;
+    }
+    if (tok === '-C') {
+      const dir = tokens[idx + 1];
+      if (dir !== undefined) {
+        cdArgs.push(dir);
+      } else {
+        hasUnsafeGlobalConfig = true;
+        unsafeConfigReason = 'missing argument for git -C';
+      }
+      idx += 2;
+      continue;
+    }
+    if (tok === '-c') {
+      const kv = tokens[idx + 1];
+      if (kv === undefined) {
+        hasUnsafeGlobalConfig = true;
+        unsafeConfigReason = 'missing argument for git -c';
+      } else {
+        const eqIdx = kv.indexOf('=');
+        const key = (eqIdx === -1 ? kv : kv.slice(0, eqIdx)).trim().toLowerCase();
+        if (!SAFE_GIT_CONFIG_KEYS.has(key)) {
+          hasUnsafeGlobalConfig = true;
+          unsafeConfigReason = `unsafe git -c key "${key}"`;
+        }
+      }
+      idx += 2;
+      continue;
+    }
+    if (tok.startsWith('--config-env')) {
+      hasUnsafeGlobalConfig = true;
+      unsafeConfigReason = 'disallowed git --config-env';
+      idx += tok.includes('=') ? 1 : 2;
+      continue;
+    }
+    if (tok.startsWith('--exec-path')) {
+      hasUnsafeGlobalConfig = true;
+      unsafeConfigReason = 'disallowed git --exec-path';
+      idx += tok.includes('=') ? 1 : 2;
+      continue;
+    }
+    if (tok === '--git-dir' || tok === '--work-tree' || tok === '--namespace' || tok === '--super-prefix') {
+      idx += 2;
+      continue;
+    }
+    if (
+      tok.startsWith('--git-dir=') ||
+      tok.startsWith('--work-tree=') ||
+      tok.startsWith('--namespace=') ||
+      tok.startsWith('--super-prefix=') ||
+      tok === '--no-pager' ||
+      tok === '-P' ||
+      tok === '--literal-pathspecs' ||
+      tok === '--glob-pathspecs' ||
+      tok === '--noglob-pathspecs' ||
+      tok === '--icase-pathspecs' ||
+      tok === '--no-replace-objects' ||
+      tok === '--bare'
+    ) {
+      idx += 1;
+      continue;
+    }
+    hasUnsafeGlobalConfig = true;
+    unsafeConfigReason = `disallowed git global flag "${tok}"`;
+    idx += 1;
+  }
+
+  const subcommand = tokens[idx]?.toLowerCase() ?? null;
+  return {
+    subcommand,
+    args: tokens.slice(idx + 1),
+    cdArgs,
+    hasUnsafeGlobalConfig,
+    unsafeConfigReason,
+  };
+}
+
+function parseGitCommitFlags(args: readonly string[]): {
+  hasNoVerify: boolean;
+  hasPathspecFromFile: boolean;
+  hasAll: boolean;
+  pathspecs: string[];
+} {
+  let hasNoVerify = false;
+  let hasPathspecFromFile = false;
+  let hasAll = false;
+  const pathspecs: string[] = [];
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (afterDoubleDash) {
+      pathspecs.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (arg === '--no-verify') {
+      hasNoVerify = true;
+      continue;
+    }
+    if (arg === '--all') {
+      hasAll = true;
+      continue;
+    }
+    if (arg === '--pathspec-from-file' || arg.startsWith('--pathspec-from-file=')) {
+      hasPathspecFromFile = true;
+      if (arg === '--pathspec-from-file') {
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx === -1 && GIT_COMMIT_VALUE_OPTIONS.has(arg)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      const cluster = arg.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const flag = `-${cluster.charAt(j)}`;
+        if (flag === '-n') {
+          hasNoVerify = true;
+        } else if (flag === '-a') {
+          hasAll = true;
+        } else if (GIT_COMMIT_VALUE_OPTIONS.has(flag)) {
+          if (j === cluster.length - 1) {
+            i += 1;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+    pathspecs.push(arg);
+  }
+
+  return { hasNoVerify, hasPathspecFromFile, hasAll, pathspecs };
+}
+
+function isReadOnlyGitConfig(args: readonly string[]): boolean {
+  const readFlags = new Set([
+    '--get',
+    '--get-all',
+    '--get-regexp',
+    '--get-urlmatch',
+    '-l',
+    '--list',
+  ]);
+  const writeFlags = new Set([
+    '--add',
+    '--replace-all',
+    '--unset',
+    '--unset-all',
+    '--rename-section',
+    '--remove-section',
+    '-e',
+    '--edit',
+    '--fixed-value',
+  ]);
+  let sawList = false;
+  let sawGet = false;
+  let positionalCount = 0;
+  let afterDoubleDash = false;
+
+  for (const arg of args) {
+    if (afterDoubleDash) {
+      positionalCount += 1;
+      continue;
+    }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (writeFlags.has(arg)) {
+      return false;
+    }
+    if (arg === '-l' || arg === '--list') {
+      sawList = true;
+      continue;
+    }
+    if (readFlags.has(arg)) {
+      sawGet = true;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      continue;
+    }
+    positionalCount += 1;
+  }
+
+  if (sawList) {
+    return !sawGet && positionalCount === 0;
+  }
+  if (sawGet) {
+    return positionalCount >= 1 && positionalCount <= 2;
+  }
+  return false;
+}
+
+function hasGitCleanDryRun(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--') {
+      break;
+    }
+    if (arg === '--dry-run') {
+      return true;
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      if (arg.slice(1).includes('n')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasGitBranchMutatingFlags(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg || arg === '--') {
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const baseFlag = arg.split('=')[0] ?? arg;
+      if (GIT_BRANCH_MUTATING_LONG_FLAGS.has(baseFlag)) {
+        return true;
+      }
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      const flags = arg.slice(1);
+      if (/[fDdmMcCu]/.test(flags)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function checkDangerousGitCommand(tokens: readonly string[]): string | null {
   let gitIndex = -1;
   for (let i = 0; i < tokens.length; i += 1) {
@@ -618,120 +1525,1128 @@ function checkDangerousGitCommand(tokens: readonly string[]): string | null {
     return null;
   }
 
-  // Skip leading git global flags (-C <dir>, -c <k=v>, --git-dir <dir>, etc.)
-  let idx = gitIndex + 1;
-  while (idx < tokens.length) {
-    const tok = tokens[idx];
-    if (!tok || !tok.startsWith('-')) {
-      break;
-    }
-    if (
-      tok === '-C' ||
-      tok === '-c' ||
-      tok === '--git-dir' ||
-      tok === '--work-tree' ||
-      tok === '--namespace'
-    ) {
-      idx += 2;
-      continue;
-    }
-    idx += 1;
+  const parsed = parseGitInvocation(tokens.slice(gitIndex));
+  if (parsed.hasUnsafeGlobalConfig) {
+    return `Blocked git command with ${parsed.unsafeConfigReason ?? 'unsafe global options'}.`;
   }
 
-  const subcommand = tokens[idx]?.toLowerCase();
-  const rest = tokens.slice(idx + 1);
+  const { subcommand, args } = parsed;
   if (!subcommand) {
     return null;
+  }
+  if (subcommand.includes('$') || subcommand.includes('`')) {
+    return 'Blocked "git" with dynamic variable or substitution subcommand inside agent tool execution.';
   }
 
   if (subcommand === 'push') {
     return 'Blocked "git push" inside agent tool execution.';
   }
-  if (subcommand === 'reset' && rest.includes('--hard')) {
+  if (subcommand === 'reset' && args.includes('--hard')) {
     return 'Blocked destructive "git reset --hard" inside agent tool execution.';
   }
-  if (
-    subcommand === 'branch' &&
-    rest.some((arg) => arg === '-f' || arg === '--force' || arg === '-D')
-  ) {
-    return 'Blocked destructive "git branch -f/-D" inside agent tool execution.';
+  if (subcommand === 'branch' && hasGitBranchMutatingFlags(args)) {
+    return 'Blocked destructive or mutating "git branch" flag inside agent tool execution.';
   }
   if (subcommand === 'apply') {
     return 'Blocked "git apply" inside agent tool execution.';
   }
   if (
     subcommand === 'stash' &&
-    rest.length > 0 &&
-    (rest[0] === 'pop' || rest[0] === 'drop' || rest[0] === 'clear')
+    args.length > 0 &&
+    (args[0] === 'pop' || args[0] === 'drop' || args[0] === 'clear')
   ) {
-    return `Blocked destructive "git stash ${rest[0]}" inside agent tool execution.`;
+    return `Blocked destructive "git stash ${args[0]}" inside agent tool execution.`;
+  }
+  if (subcommand === 'commit') {
+    const commitFlags = parseGitCommitFlags(args);
+    if (commitFlags.hasNoVerify) {
+      return 'Blocked "git commit --no-verify/-n" inside agent tool execution.';
+    }
+    if (commitFlags.hasAll) {
+      return 'Blocked "git commit -a/--all" inside agent tool execution; stage explicit paths first.';
+    }
+    if (commitFlags.hasPathspecFromFile) {
+      return 'Blocked "git commit --pathspec-from-file" inside agent tool execution.';
+    }
+  }
+  if (subcommand === 'config' && !isReadOnlyGitConfig(args)) {
+    return 'Blocked mutating "git config" inside agent tool execution.';
+  }
+  if (subcommand === 'clean' && !hasGitCleanDryRun(args)) {
+    return 'Blocked destructive "git clean" without --dry-run/-n inside agent tool execution.';
   }
 
   return null;
 }
 
-function getGitSubcommand(tokens: readonly string[]): string | null {
-  let idx = 1;
-  while (idx < tokens.length) {
-    const tok = tokens[idx];
-    if (!tok || !tok.startsWith('-')) {
-      break;
+function extractSegmentPathCandidates(
+  segment: ParsedShellSegment,
+  realCwd: string,
+): string[] {
+  const expanded = new Set<string>();
+  const addText = (text: string): void => {
+    const cleanedWhole = stripShellPathPrefixes(text, realCwd);
+    if (cleanedWhole.length > 0) {
+      expanded.add(cleanedWhole);
     }
-    if (
-      tok === '-C' ||
-      tok === '-c' ||
-      tok === '--git-dir' ||
-      tok === '--work-tree' ||
-      tok === '--namespace'
-    ) {
-      idx += 2;
-      continue;
+    for (const part of text.split(/[\s"'`=(),;&|<>:[\]{}]+/)) {
+      const cleaned = stripShellPathPrefixes(part, realCwd);
+      if (cleaned.length > 0) {
+        expanded.add(cleaned);
+      }
     }
-    idx += 1;
-  }
-  return tokens[idx]?.toLowerCase() ?? null;
-}
+  };
 
-function extractShellPathTokens(command: string, realCwd: string): string[] {
-  const rawTokens = command
-    .split(/[\s"'`=(),;&|<>]+/)
-    .map((part) => stripShellPathPrefixes(part, realCwd))
-    .filter((part) => part.length > 0);
-  const expanded = new Set<string>(rawTokens);
-  for (const token of tokenizeShellSegment(command)) {
-    const cleaned = stripShellPathPrefixes(token, realCwd);
-    if (cleaned.length > 0) {
-      expanded.add(cleaned);
+  for (const token of segment.tokens) {
+    addText(token.value);
+  }
+  for (const redirect of segment.redirects) {
+    if (!redirect.isBenign && redirect.rawTarget) {
+      addText(redirect.rawTarget);
     }
   }
   return [...expanded];
 }
 
-function isSimpleAllowedCommandForProtectedPath(tokens: readonly string[]): boolean {
+function isStrictRepoScript(
+  effectiveCwd: string,
+  realRepoRoot: string,
+  rawPath: string,
+  allowedRepoRelPaths: ReadonlySet<string>,
+): boolean {
+  const decoded = decodeCandidatePath(rawPath);
+  if (decoded.length === 0) {
+    return false;
+  }
+  const abs = path.isAbsolute(decoded)
+    ? path.resolve(decoded)
+    : path.resolve(effectiveCwd, decoded);
+  const rel = path.relative(realRepoRoot, abs).replaceAll('\\', '/');
+  if (rel.length === 0 || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+    return false;
+  }
+  return allowedRepoRelPaths.has(normalizeRepoPath(rel));
+}
+
+function isCopilotDeliverBinaryToken(token: string): boolean {
+  const normalized = token.replaceAll('\\', '/').replace(/\/+$/, '');
+  return (
+    normalized.toLowerCase() === 'copilot-deliver' ||
+    normalized === 'node_modules/.bin/copilot-deliver' ||
+    normalized === './node_modules/.bin/copilot-deliver' ||
+    normalized.endsWith('/node_modules/.bin/copilot-deliver')
+  );
+}
+
+function isCopilotDeliverVersionedSpec(token: string): boolean {
+  const normalized = token.replaceAll('\\', '/').replace(/\/+$/, '');
+  const base = path.posix.basename(normalized);
+  return VERSIONED_DELIVERY_BASENAME_REGEX.test(base);
+}
+
+function resolveDeliverySubcommand(args: readonly string[]): {
+  subcommand: string | undefined;
+  rest: string[];
+} {
+  let idx = 0;
+  if (args[idx] === '--') {
+    idx += 1;
+  }
+  const first = args[idx]?.toLowerCase();
+  if (first && SAFE_DELIVERY_SUBCOMMANDS.has(first)) {
+    return { subcommand: first, rest: args.slice(idx + 1) };
+  }
+  // Scan past leading flags (e.g. `copilot-deliver --json init`) so `init` is always detected.
+  let scan = idx;
+  while (scan < args.length) {
+    const tok = args[scan];
+    if (!tok) {
+      break;
+    }
+    if (tok === '--') {
+      scan += 1;
+      if (args[scan]?.toLowerCase() === 'init') {
+        return { subcommand: 'init', rest: args.slice(scan + 1) };
+      }
+      break;
+    }
+    if (tok === '--cwd' || tok === '--config') {
+      scan += 2;
+      continue;
+    }
+    if (tok.startsWith('-')) {
+      scan += 1;
+      continue;
+    }
+    if (tok.toLowerCase() === 'init') {
+      return { subcommand: 'init', rest: args.slice(scan + 1) };
+    }
+    break;
+  }
+  return { subcommand: first, rest: args.slice(idx + 1) };
+}
+
+function skipGlobalPmFlags(tokens: readonly string[], startIndex: number): {
+  index: number;
+  hasScopedFlag: boolean;
+} {
+  const valueFlags = new Set(['--reporter', '-C', '--dir', '--prefix', '--cwd', '--filter']);
+  let idx = startIndex;
+  let hasScopedFlag = false;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (!tok || !tok.startsWith('-') || tok === '--') {
+      break;
+    }
+    if (tok === '-s' || tok === '--silent' || tok === '--verbose' || tok === '-w' || tok === '--workspace-root' || tok === '--no-color') {
+      idx += 1;
+      continue;
+    }
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx !== -1) {
+      const key = tok.slice(0, eqIdx);
+      if (key === '--dir' || key === '--prefix' || key === '--cwd' || key === '--filter') {
+        hasScopedFlag = true;
+      }
+      if (valueFlags.has(key)) {
+        idx += 1;
+        continue;
+      }
+    }
+    if (valueFlags.has(tok)) {
+      if (tok === '-C' || tok === '--dir' || tok === '--prefix' || tok === '--cwd' || tok === '--filter') {
+        hasScopedFlag = true;
+      }
+      idx += 2;
+      continue;
+    }
+    idx += 1;
+  }
+  return { index: idx, hasScopedFlag };
+}
+
+function isCopilotDeliverDistBinToken(token: string): boolean {
+  const normalized = token.replaceAll('\\', '/').replace(/\/+$/, '');
+  return (
+    normalized === 'node_modules/copilot-deliver/dist/bin/copilot-deliver.js' ||
+    normalized === './node_modules/copilot-deliver/dist/bin/copilot-deliver.js' ||
+    normalized.endsWith('/node_modules/copilot-deliver/dist/bin/copilot-deliver.js')
+  );
+}
+
+function extractCopilotDeliverInvocation(tokens: readonly string[]): {
+  isDelivery: boolean;
+  allowListEligible: boolean;
+  subcommand: string | undefined;
+  args: string[];
+} {
+  const none = {
+    isDelivery: false,
+    allowListEligible: false,
+    subcommand: undefined,
+    args: [] as string[],
+  };
+  const first = tokens[0];
+  if (!first) {
+    return none;
+  }
+  if (isCopilotDeliverBinaryToken(first)) {
+    const resolved = resolveDeliverySubcommand(tokens.slice(1));
+    return {
+      isDelivery: true,
+      allowListEligible: true,
+      subcommand: resolved.subcommand,
+      args: resolved.rest,
+    };
+  }
+  if (isCopilotDeliverVersionedSpec(first)) {
+    const resolved = resolveDeliverySubcommand(tokens.slice(1));
+    return {
+      isDelivery: true,
+      allowListEligible: false,
+      subcommand: resolved.subcommand,
+      args: resolved.rest,
+    };
+  }
+  const base = extractCommandBasename(first);
+  if (base === 'node') {
+    const script = tokens[1];
+    if (script && isCopilotDeliverDistBinToken(script)) {
+      const resolved = resolveDeliverySubcommand(tokens.slice(2));
+      return {
+        isDelivery: true,
+        allowListEligible: true,
+        subcommand: resolved.subcommand,
+        args: resolved.rest,
+      };
+    }
+    return none;
+  }
+  const scanExecFlags = (
+    startIndex: number,
+  ): {
+    targetIndex: number;
+    hasExtraFlag: boolean;
+    packageMatchesDelivery: boolean;
+  } => {
+    let idx = startIndex;
+    let hasExtraFlag = false;
+    let packageMatchesDelivery = false;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok) {
+        break;
+      }
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (tok === '--no-install' || tok === '--no' || tok === '-q' || tok === '--quiet') {
+        idx += 1;
+        continue;
+      }
+      if (tok === '-y' || tok === '--yes') {
+        hasExtraFlag = true;
+        idx += 1;
+        continue;
+      }
+      if (tok.startsWith('--package=')) {
+        hasExtraFlag = true;
+        if (isCopilotDeliverVersionedSpec(tok.slice('--package='.length))) {
+          packageMatchesDelivery = true;
+        }
+        idx += 1;
+        continue;
+      }
+      if (tok === '-p' || tok === '--package') {
+        hasExtraFlag = true;
+        const pkg = tokens[idx + 1];
+        if (pkg && isCopilotDeliverVersionedSpec(pkg)) {
+          packageMatchesDelivery = true;
+        }
+        idx += 2;
+        continue;
+      }
+      if (tok === '-c' || tok === '--call' || tok.startsWith('--call=')) {
+        hasExtraFlag = true;
+        idx += tok.includes('=') ? 1 : 2;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        hasExtraFlag = true;
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    return { targetIndex: idx, hasExtraFlag, packageMatchesDelivery };
+  };
+
+  if (base === 'pnpm' || base === 'yarn' || base === 'npm' || base === 'bun') {
+    const pm = skipGlobalPmFlags(tokens, 1);
+    const arg1 = tokens[pm.index]?.toLowerCase();
+    const argToken = tokens[pm.index];
+    if (argToken && (isCopilotDeliverBinaryToken(argToken) || isCopilotDeliverVersionedSpec(argToken))) {
+      const resolved = resolveDeliverySubcommand(tokens.slice(pm.index + 1));
+      return {
+        isDelivery: true,
+        allowListEligible: base !== 'npm' && !pm.hasScopedFlag && isCopilotDeliverBinaryToken(argToken),
+        subcommand: resolved.subcommand,
+        args: resolved.rest,
+      };
+    }
+    if (
+      arg1 === 'exec' ||
+      arg1 === 'run' ||
+      ((base === 'bun' || base === 'npm') && arg1 === 'x')
+    ) {
+      const scanned = scanExecFlags(pm.index + 1);
+      const target = tokens[scanned.targetIndex];
+      if (target && (isCopilotDeliverBinaryToken(target) || isCopilotDeliverVersionedSpec(target))) {
+        const resolved = resolveDeliverySubcommand(tokens.slice(scanned.targetIndex + 1));
+        return {
+          isDelivery: true,
+          allowListEligible:
+            !pm.hasScopedFlag &&
+            !scanned.hasExtraFlag &&
+            isCopilotDeliverBinaryToken(target) &&
+            arg1 !== 'run',
+          subcommand: resolved.subcommand,
+          args: resolved.rest,
+        };
+      }
+      if (scanned.packageMatchesDelivery) {
+        const resolved = resolveDeliverySubcommand(tokens.slice(scanned.targetIndex));
+        return {
+          isDelivery: true,
+          allowListEligible: false,
+          subcommand: resolved.subcommand,
+          args: resolved.rest,
+        };
+      }
+      return none;
+    }
+    if ((base === 'pnpm' || base === 'yarn') && arg1 === 'dlx') {
+      const scanned = scanExecFlags(pm.index + 1);
+      const target = tokens[scanned.targetIndex];
+      if (target && (isCopilotDeliverBinaryToken(target) || isCopilotDeliverVersionedSpec(target))) {
+        const resolved = resolveDeliverySubcommand(tokens.slice(scanned.targetIndex + 1));
+        return {
+          isDelivery: true,
+          allowListEligible: false,
+          subcommand: resolved.subcommand,
+          args: resolved.rest,
+        };
+      }
+      if (scanned.packageMatchesDelivery) {
+        const resolved = resolveDeliverySubcommand(tokens.slice(scanned.targetIndex));
+        return {
+          isDelivery: true,
+          allowListEligible: false,
+          subcommand: resolved.subcommand,
+          args: resolved.rest,
+        };
+      }
+      return none;
+    }
+    return none;
+  }
+  if (base === 'npx' || base === 'bunx') {
+    const scanned = scanExecFlags(1);
+    const target = tokens[scanned.targetIndex];
+    if (target && (isCopilotDeliverBinaryToken(target) || isCopilotDeliverVersionedSpec(target))) {
+      const resolved = resolveDeliverySubcommand(tokens.slice(scanned.targetIndex + 1));
+      return {
+        isDelivery: true,
+        allowListEligible: !scanned.hasExtraFlag && isCopilotDeliverBinaryToken(target),
+        subcommand: resolved.subcommand,
+        args: resolved.rest,
+      };
+    }
+    if (scanned.packageMatchesDelivery) {
+      const resolved = resolveDeliverySubcommand(tokens.slice(scanned.targetIndex));
+      return {
+        isDelivery: true,
+        allowListEligible: false,
+        subcommand: resolved.subcommand,
+        args: resolved.rest,
+      };
+    }
+  }
+  return none;
+}
+
+async function isSafeCopilotDeliverArgs(
+  subcommand: string | undefined,
+  args: readonly string[],
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<boolean> {
+  if (!subcommand || !SAFE_DELIVERY_SUBCOMMANDS.has(subcommand)) {
+    return false;
+  }
+  if (subcommand === 'evidence' || subcommand === 'verify') {
+    const guardedFlags =
+      subcommand === 'evidence'
+        ? new Set(['--output', '-o', '--manifest'])
+        : new Set(['--canary-file']);
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (!arg) {
+        continue;
+      }
+      let target: string | undefined;
+      if (guardedFlags.has(arg)) {
+        target = args[i + 1];
+        i += 1;
+      } else {
+        const eqIdx = arg.indexOf('=');
+        if (eqIdx !== -1 && guardedFlags.has(arg.slice(0, eqIdx))) {
+          target = arg.slice(eqIdx + 1);
+        }
+      }
+      if (target !== undefined) {
+        const matched =
+          (await matchesProtectedOrAncestor(effectiveCwd, realRepoRoot, target, protectedPaths, protectedAncestors)) ??
+          (await matchesProtectedOrAncestor(realCwd, realRepoRoot, target, protectedPaths, protectedAncestors));
+        if (matched) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function hasUnsafePkgRunnerFlag(args: readonly string[]): boolean {
+  const skipValueFlags = new Set(['-g', '--grep', '-t', '--testNamePattern', '--project', '-c', '--config']);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg || arg === '--') {
+      continue;
+    }
+    if (skipValueFlags.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (
+      arg === '-u' ||
+      arg === '--update' ||
+      arg.startsWith('--update=') ||
+      arg === '--update-snapshots' ||
+      arg.startsWith('--update-snapshots=') ||
+      arg === '--update-source-method' ||
+      arg.startsWith('--update-source-method=') ||
+      arg === '--fix' ||
+      arg === '--fix-type' ||
+      arg.startsWith('--fix-type=') ||
+      arg === '-o' ||
+      arg === '--output-file' ||
+      arg.startsWith('--output-file=') ||
+      arg === '--output' ||
+      arg.startsWith('--output=')
+    ) {
+      return true;
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1 && /^[a-zA-Z]+$/.test(arg.slice(1))) {
+      if (arg.slice(1).includes('u')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function hasFlagTargetingProtected(
+  args: readonly string[],
+  flagNames: ReadonlySet<string>,
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<boolean> {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg || arg === '--') {
+      break;
+    }
+    let target: string | undefined;
+    if (flagNames.has(arg)) {
+      target = args[i + 1];
+      i += 1;
+    } else {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1 && flagNames.has(arg.slice(0, eqIdx))) {
+        target = arg.slice(eqIdx + 1);
+      }
+    }
+    if (target !== undefined) {
+      const matched =
+        (await matchesProtectedOrAncestor(effectiveCwd, realRepoRoot, target, protectedPaths, protectedAncestors)) ??
+        (await matchesProtectedOrAncestor(realCwd, realRepoRoot, target, protectedPaths, protectedAncestors));
+      if (matched) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function extractExecRunnerCommand(tokens: readonly string[]): string[] | null {
+  const first = tokens[0];
+  if (!first) {
+    return null;
+  }
+  const base = extractCommandBasename(first);
+  if (base === 'playwright' || base === 'vitest' || base === 'tsc' || base === 'eslint') {
+    return [...tokens];
+  }
+  if (base === 'pnpm' || base === 'npm' || base === 'yarn') {
+    if (tokens[1]?.toLowerCase() === 'exec') {
+      let idx = 2;
+      if (tokens[idx] === '--') {
+        idx += 1;
+      }
+      return tokens[idx] ? tokens.slice(idx) : null;
+    }
+    return null;
+  }
+  if (base === 'npx' || base === 'bunx') {
+    let idx = 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok) {
+        break;
+      }
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (tok === '--no-install' || tok === '--no' || tok === '-q' || tok === '--quiet') {
+        idx += 1;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        return null;
+      }
+      break;
+    }
+    return tokens[idx] ? tokens.slice(idx) : null;
+  }
+  if ((base === 'bun' || base === 'npm') && tokens[1]?.toLowerCase() === 'x') {
+    let idx = 2;
+    if (tokens[idx] === '--') {
+      idx += 1;
+    }
+    return tokens[idx] ? tokens.slice(idx) : null;
+  }
+  return null;
+}
+
+async function isSafeReadOnlyToolRunner(
+  tokens: readonly string[],
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<boolean> {
   const first = tokens[0];
   if (!first) {
     return false;
   }
   const base = extractCommandBasename(first);
-  if (SHELL_MUTATORS_OR_INTERPRETERS.has(base)) {
+
+  // Package manager scripts (`pnpm test`, `pnpm test:e2e ...`, `npm run lint`, etc.)
+  if (PKG_MANAGERS.has(base)) {
+    const arg1 = tokens[1]?.toLowerCase();
+    if (arg1 === 'run') {
+      const script = tokens[2]?.toLowerCase();
+      if (script && SAFE_PKG_SCRIPTS.has(script)) {
+        return !hasUnsafePkgRunnerFlag(tokens.slice(3));
+      }
+      return false;
+    }
+    if (arg1 && SAFE_PKG_SCRIPTS.has(arg1)) {
+      return !hasUnsafePkgRunnerFlag(tokens.slice(2));
+    }
+  }
+
+  const execTokens = extractExecRunnerCommand(tokens);
+  if (!execTokens || !execTokens[0]) {
     return false;
   }
-  if (SIMPLE_READ_COMMANDS.has(base)) {
-    return true;
+  const toolBase = extractCommandBasename(execTokens[0]);
+  const args = execTokens.slice(1);
+
+  if (toolBase === 'playwright') {
+    if (args[0]?.toLowerCase() !== 'test') {
+      return false;
+    }
+    const testArgs = args.slice(1);
+    if (hasUnsafePkgRunnerFlag(testArgs)) {
+      return false;
+    }
+    return !(await hasFlagTargetingProtected(
+      testArgs,
+      new Set(['--output', '-o']),
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    ));
   }
-  if (base === 'git') {
-    const sub = getGitSubcommand(tokens);
-    return sub !== null && SAFE_GIT_READ_SUBCOMMANDS.has(sub);
+
+  if (toolBase === 'vitest') {
+    if (args[0]?.toLowerCase() === 'init') {
+      return false;
+    }
+    if (hasUnsafePkgRunnerFlag(args)) {
+      return false;
+    }
+    return !(await hasFlagTargetingProtected(
+      args,
+      new Set(['--outputFile', '--outputfile']),
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    ));
   }
-  if (base === 'copilot-deliver') {
-    const sub = tokens[1]?.toLowerCase();
-    return sub !== undefined && SAFE_DELIVERY_SUBCOMMANDS.has(sub);
+
+  if (toolBase === 'tsc') {
+    let hasNoEmit = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (!arg) {
+        continue;
+      }
+      if (arg === '--noEmit=false' || arg.toLowerCase() === '--noemit=false') {
+        return false;
+      }
+      if (arg === '--noEmit' || arg.toLowerCase() === '--noemit') {
+        if (args[i + 1]?.toLowerCase() === 'false') {
+          return false;
+        }
+        hasNoEmit = true;
+      }
+    }
+    if (!hasNoEmit) {
+      return false;
+    }
+    return !(await hasFlagTargetingProtected(
+      args,
+      new Set(['--outFile', '--outDir', '--declarationDir', '--tsBuildInfoFile']),
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    ));
   }
-  const normalizedFirst = normalizeRepoPath(first);
-  if (normalizedFirst === 'scripts/verify.sh') {
-    return true;
+
+  if (toolBase === 'eslint') {
+    for (const arg of args) {
+      if (
+        arg === '--fix' ||
+        arg === '--fix-type' ||
+        arg.startsWith('--fix-type=') ||
+        arg === '--fix-dry-run' ||
+        arg === '-o' ||
+        arg === '--output-file' ||
+        arg.startsWith('--output-file=')
+      ) {
+        return false;
+      }
+    }
+    return !(await hasFlagTargetingProtected(
+      args,
+      new Set(['--cache-location']),
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    ));
   }
+
   return false;
+}
+
+function isSafeFindInvocation(tokens: readonly string[]): boolean {
+  for (const arg of tokens.slice(1)) {
+    const flag = arg.split('=')[0] ?? arg;
+    if (FIND_DANGEROUS_FLAGS.has(flag)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findTargetsProtectedPathCheck(tokens: readonly string[]): string[] {
+  const paths: string[] = [];
+  for (const arg of tokens.slice(1)) {
+    if (arg === '--') {
+      continue;
+    }
+    if (arg.startsWith('-') || arg === '!' || arg === '(' || arg === ')') {
+      break;
+    }
+    paths.push(arg);
+  }
+  return paths.length > 0 ? paths : ['.'];
+}
+
+function isSafePipeFilter(tokens: readonly string[]): boolean {
+  const first = tokens[0];
+  if (!first) {
+    return false;
+  }
+  const base = extractCommandBasename(first);
+  if (!SAFE_PIPE_READ_FILTERS.has(base)) {
+    return false;
+  }
+  const args = tokens.slice(1);
+  if (base === 'rg') {
+    return !args.some((arg) => arg === '--pre' || arg.startsWith('--pre='));
+  }
+  if (base === 'sort') {
+    return !args.some((arg) => arg === '-o' || arg === '--output' || arg.startsWith('--output='));
+  }
+  if (base === 'uniq') {
+    const nonFlagArgs = args.filter((arg) => arg !== '--' && !arg.startsWith('-'));
+    const dashCount = args.filter((arg) => arg === '-').length;
+    return nonFlagArgs.length === 0 && dashCount === 0;
+  }
+  return true;
+}
+
+async function isAllowedNewE2eGitAddPath(params: {
+  gitCwd: string;
+  realRepoRoot: string;
+  target: string;
+  protectedPaths: readonly string[];
+}): Promise<boolean> {
+  const { gitCwd, realRepoRoot, target, protectedPaths } = params;
+  const decoded = decodeCandidatePath(target);
+  if (decoded.length === 0 || decoded.startsWith(':') || GLOB_OR_MAGIC_PATH_REGEX.test(decoded)) {
+    return false;
+  }
+
+  const abs = path.isAbsolute(decoded)
+    ? path.resolve(decoded)
+    : path.resolve(gitCwd, decoded);
+  try {
+    const stat = await lstat(abs);
+    if (stat.isSymbolicLink() || stat.isDirectory()) {
+      return false;
+    }
+  } catch {
+    // Non-existent file still gets checked strictly against repo bounds & HEAD below.
+  }
+
+  const resolvedAbs = await resolveWithExistingParent(abs);
+  const relRaw = path.relative(realRepoRoot, resolvedAbs).replaceAll('\\', '/');
+  if (
+    relRaw.length === 0 ||
+    relRaw === '..' ||
+    relRaw.startsWith('../') ||
+    path.isAbsolute(relRaw)
+  ) {
+    return false;
+  }
+  const relPath = normalizeRepoPath(relRaw);
+  if (relPath.length === 0) {
+    return false;
+  }
+
+  if (!matchesPathPattern(relPath, 'tests/e2e/') || !isTestFile(relPath)) {
+    return false;
+  }
+
+  const matchedPatterns = protectedPaths.filter((pattern) =>
+    matchesPathPattern(relPath, pattern),
+  );
+  if (matchedPatterns.length === 0 || !matchedPatterns.every((p) => isE2eDirectoryPattern(p))) {
+    return false;
+  }
+  const rawCandidates = await toRepoRelativeCandidates(gitCwd, realRepoRoot, target);
+  for (const candidate of rawCandidates) {
+    for (const pattern of protectedPaths) {
+      if (matchesPathPattern(candidate, pattern) && !isE2eDirectoryPattern(pattern)) {
+        return false;
+      }
+    }
+  }
+
+  const git = new ExecGitClient();
+  if (await git.isGitRepo(realRepoRoot)) {
+    const headSha = await git.resolveRef(realRepoRoot, 'HEAD');
+    if (headSha !== null) {
+      const existingAtHead = await git.getFileAtRef(realRepoRoot, 'HEAD', relPath);
+      if (existingAtHead !== null) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+async function isAuditedSafeCommandForProtectedPath(
+  rawTokens: readonly string[],
+  effectiveCwd: string,
+  realCwd: string,
+  realRepoRoot: string,
+  protectedPaths: readonly string[],
+  protectedAncestors: ReadonlySet<string>,
+): Promise<boolean> {
+  // Strip optional leading `command [--]` wrapper (preserving `command -v`/`-V`).
+  let tokens = [...rawTokens];
+  if (tokens[0] && extractCommandBasename(tokens[0]) === 'command') {
+    const arg1 = tokens[1];
+    if (arg1 === '-v' || arg1 === '-V') {
+      return true;
+    }
+    let idx = 1;
+    if (tokens[idx] === '-p') {
+      idx += 1;
+    }
+    if (tokens[idx] === '--') {
+      idx += 1;
+    }
+    tokens = tokens.slice(idx);
+  }
+
+  const first = tokens[0];
+  if (!first) {
+    return false;
+  }
+  const base = extractCommandBasename(first);
+
+  // Family A: direct & wrapped copilot-deliver CLI
+  const delivery = extractCopilotDeliverInvocation(tokens);
+  if (delivery.isDelivery && delivery.allowListEligible) {
+    return isSafeCopilotDeliverArgs(
+      delivery.subcommand,
+      delivery.args,
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    );
+  }
+
+  // Family B: deterministic repo gate scripts
+  const verifyScriptSet = new Set(['scripts/verify.sh']);
+  if (isStrictRepoScript(effectiveCwd, realRepoRoot, first, verifyScriptSet)) {
+    return true;
+  }
+  if (base === 'sh' || base === 'bash') {
+    let idx = 1;
+    let validFlags = true;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok) {
+        break;
+      }
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (tok === '-e' || tok === '-x' || tok === '-u' || tok === '-eu' || tok === '-ex' || tok === '-ux' || tok === '-eux') {
+        idx += 1;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        validFlags = false;
+        break;
+      }
+      break;
+    }
+    const script = tokens[idx];
+    if (validFlags && script && isStrictRepoScript(effectiveCwd, realRepoRoot, script, verifyScriptSet)) {
+      return true;
+    }
+    return false;
+  }
+  if (base === 'node') {
+    const script = tokens[1];
+    if (
+      script &&
+      !script.startsWith('-') &&
+      isStrictRepoScript(effectiveCwd, realRepoRoot, script, ALLOWED_NODE_GATE_SCRIPTS)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Family C: read-only test / lint / typecheck / build runners
+  if (
+    await isSafeReadOnlyToolRunner(
+      tokens,
+      effectiveCwd,
+      realCwd,
+      realRepoRoot,
+      protectedPaths,
+      protectedAncestors,
+    )
+  ) {
+    return true;
+  }
+
+  // Family D: read-only inspection commands & safe find
+  if (SIMPLE_READ_COMMANDS.has(base)) {
+    if (base === 'rg') {
+      return !tokens.slice(1).some((arg) => arg === '--pre' || arg.startsWith('--pre='));
+    }
+    return true;
+  }
+  if (base === 'find') {
+    return isSafeFindInvocation(tokens);
+  }
+
+  // Family E: safe git commands
+  if (base === 'git') {
+    const parsed = parseGitInvocation(tokens);
+    if (parsed.hasUnsafeGlobalConfig || !parsed.subcommand) {
+      return false;
+    }
+    let gitCwd = effectiveCwd;
+    for (const dir of parsed.cdArgs) {
+      gitCwd = path.resolve(gitCwd, dir);
+    }
+
+    if (SAFE_GIT_READ_SUBCOMMANDS.has(parsed.subcommand)) {
+      if (parsed.subcommand === 'diff' || parsed.subcommand === 'log' || parsed.subcommand === 'show') {
+        if (
+          parsed.args.some(
+            (arg) => arg === '--output' || arg.startsWith('--output=') || arg === '--ext-diff',
+          )
+        ) {
+          return false;
+        }
+      }
+      if (parsed.subcommand === 'branch' && hasGitBranchMutatingFlags(parsed.args)) {
+        return false;
+      }
+      return true;
+    }
+
+    if (parsed.subcommand === 'commit') {
+      const commitFlags = parseGitCommitFlags(parsed.args);
+      if (commitFlags.hasNoVerify || commitFlags.hasPathspecFromFile) {
+        return false;
+      }
+      for (const target of commitFlags.pathspecs) {
+        const matched = await matchesProtectedOrAncestor(
+          gitCwd,
+          realRepoRoot,
+          target,
+          protectedPaths,
+          protectedAncestors,
+        );
+        if (matched) {
+          const allowed = await isAllowedNewE2eGitAddPath({
+            gitCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+          });
+          if (!allowed) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    if (parsed.subcommand === 'add') {
+      const pathspecs: string[] = [];
+      let afterDoubleDash = false;
+      for (const arg of parsed.args) {
+        if (afterDoubleDash) {
+          pathspecs.push(arg);
+          continue;
+        }
+        if (arg === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (
+          arg === '-p' ||
+          arg === '--patch' ||
+          arg === '-i' ||
+          arg === '--interactive' ||
+          arg === '-e' ||
+          arg === '--edit' ||
+          arg === '--pathspec-from-file' ||
+          arg.startsWith('--pathspec-from-file=')
+        ) {
+          return false;
+        }
+        if (arg.startsWith('-') && !arg.startsWith('--') && /[pie]/.test(arg.slice(1))) {
+          return false;
+        }
+        if (arg.startsWith('-')) {
+          continue;
+        }
+        pathspecs.push(arg);
+      }
+      if (pathspecs.length === 0) {
+        return false;
+      }
+      for (const target of pathspecs) {
+        const matched = await matchesProtectedOrAncestor(
+          gitCwd,
+          realRepoRoot,
+          target,
+          protectedPaths,
+          protectedAncestors,
+        );
+        if (matched) {
+          const allowed = await isAllowedNewE2eGitAddPath({
+            gitCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+          });
+          if (!allowed) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  return false;
+}
+
+function findNestedPosixShellCommand(tokens: readonly string[]): {
+  found: boolean;
+  inner: string | undefined;
+  unsafeStartupFlag: string | null;
+} {
+  let sawC = false;
+  let i = 1;
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (!tok) {
+      break;
+    }
+    if (tok === '--') {
+      i += 1;
+      break;
+    }
+    if (
+      tok === '--rcfile' ||
+      tok.startsWith('--rcfile=') ||
+      tok === '--init-file' ||
+      tok.startsWith('--init-file=')
+    ) {
+      return { found: false, inner: undefined, unsafeStartupFlag: tok };
+    }
+    if (!tok.startsWith('-') && !tok.startsWith('+')) {
+      break;
+    }
+    if (tok.startsWith('--')) {
+      i += 1;
+      continue;
+    }
+    const cluster = tok.slice(1);
+    let consumedNext = false;
+    for (let j = 0; j < cluster.length; j += 1) {
+      const ch = cluster.charAt(j);
+      if (ch === 'o' || ch === 'O') {
+        if (j === cluster.length - 1) {
+          consumedNext = true;
+        }
+        break;
+      }
+      if (tok.startsWith('-') && ch === 'c') {
+        sawC = true;
+      }
+    }
+    i += consumedNext ? 2 : 1;
+  }
+
+  return {
+    found: sawC,
+    inner: sawC ? tokens[i] : undefined,
+    unsafeStartupFlag: null,
+  };
 }
 
 async function evaluateShellCommand(
@@ -741,6 +2656,7 @@ async function evaluateShellCommand(
   protectedPaths: readonly string[],
   protectedAncestors: ReadonlySet<string>,
   depth = 0,
+  evalOptions?: { stdinPiped?: boolean },
 ): Promise<HookPreToolResult | null> {
   if (depth > 3) {
     return toResult('deny', 'Blocked overly nested shell command wrapper.');
@@ -754,27 +2670,433 @@ async function evaluateShellCommand(
     );
   }
 
-  const hasRedirect = SHELL_REDIRECT_REGEX.test(command);
-  const hasChainOrSubshell = SHELL_CHAIN_OR_SUBSHELL_REGEX.test(command);
-  const segments = splitShellSegments(command);
+  const segments = parseShellCommand(command);
+  const inheritedStdinPiped = evalOptions?.stdinPiped === true;
+  let effectiveCwd = realCwd;
+  let previousCwd = realCwd;
+  const dirStack: string[] = [];
+  let pipelineTouchesProtected = false;
+  let pipedIntoGroup = false;
+  let pipedCompoundDepth = 0;
 
-  for (const segment of segments) {
-    const tokens = tokenizeShellSegment(segment);
-    if (tokens.length === 0) {
+  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+    const segment = segments[segIdx];
+    if (!segment) {
       continue;
     }
 
-    const baseCmd = extractCommandBasename(tokens[0] ?? '');
+    if (segment.hasUnclosedQuote) {
+      return toResult('deny', 'Blocked shell command with unclosed quote or substitution.');
+    }
 
-    // Recursively inspect nested shell invocations (`sh -c "..."`, `bash -lc '...'`, etc.).
-    if (baseCmd === 'sh' || baseCmd === 'bash' || baseCmd === 'zsh') {
-      const cIdx = tokens.findIndex((tok, i) => i > 0 && /^-[a-z]*c$/i.test(tok));
-      const inner = cIdx !== -1 ? tokens[cIdx + 1] : undefined;
-      if (inner !== undefined) {
+    // Check decoded token values for ANSI-C / locale-quoted `.env*` references (e.g. $'\x2eenv').
+    for (const tok of segment.tokens) {
+      if (isForbiddenEnvPath(tok.value) || findForbiddenEnvRef(tok.value)) {
+        return toResult(
+          'deny',
+          `Blocked shell access to secret environment file "${tok.value}" (.env.example is allowed).`,
+        );
+      }
+    }
+
+    for (const procSub of segment.processSubstitutions) {
+      if (procSub.direction === '>') {
         const nestedDecision = await evaluateShellCommand(
-          realCwd,
+          effectiveCwd,
           realRepoRoot,
-          inner,
+          procSub.inner,
+          protectedPaths,
+          protectedAncestors,
+          depth + 1,
+          { stdinPiped: true },
+        );
+        if (nestedDecision) {
+          return nestedDecision;
+        }
+      }
+    }
+
+    for (const sub of segment.commandSubstitutions) {
+      const nestedDecision = await evaluateShellCommand(
+        effectiveCwd,
+        realRepoRoot,
+        sub,
+        protectedPaths,
+        protectedAncestors,
+        depth + 1,
+      );
+      if (nestedDecision) {
+        return nestedDecision;
+      }
+    }
+
+    const rawTokenValues = segment.tokens.map((tok) => tok.value);
+    const leadingEnv = splitLeadingEnvAssignments(rawTokenValues);
+    const cmdTokens = leadingEnv.rest;
+    const unwrapped = unwrapDangerWrappers(rawTokenValues);
+    const dangerTokens = unwrapped.tokens;
+    const hasDangerousEnvVar = leadingEnv.hasDangerousEnvVar || unwrapped.hasDangerousEnvVar;
+
+    // Track pipe propagation into grouped blocks and compound statements BEFORE any early continue.
+    if (segment.isPipedTarget && segment.hasSubshellGrouping) {
+      pipedIntoGroup = true;
+    } else if (!segment.hasSubshellGrouping && !segment.isPipedTarget && pipedCompoundDepth === 0) {
+      pipedIntoGroup = false;
+    }
+    const leadTokens = stripPipelinePrefixKeywords(cmdTokens);
+    const firstCompoundKeyword = leadTokens[0] ?? '';
+    const isPipedContext =
+      inheritedStdinPiped || segment.isPipedTarget || pipedIntoGroup || pipedCompoundDepth > 0;
+    if (isPipedContext && COMPOUND_START_KEYWORDS.has(firstCompoundKeyword)) {
+      pipedCompoundDepth += 1;
+    }
+    const segmentReceivesPipedStdin = isPipedContext || pipedCompoundDepth > 0;
+
+    let segmentCwd = effectiveCwd;
+    for (const dir of unwrapped.chdirArgs) {
+      const next = path.resolve(segmentCwd, dir);
+      segmentCwd = await resolveWithExistingParent(next);
+    }
+
+    // 1. Check all redirections FIRST (even on redirect-only segments like `> protected`).
+    for (const redirect of segment.redirects) {
+      if (!redirect.rawTarget) {
+        if (redirect.isFileMutating) {
+          return toResult('deny', 'Blocked shell redirect with missing target.');
+        }
+        continue;
+      }
+      const target = stripShellPathPrefixes(redirect.rawTarget, segmentCwd);
+      if (isForbiddenEnvPath(target) || findForbiddenEnvRef(target)) {
+        return toResult('deny', `Blocked shell redirect targeting "${target}".`);
+      }
+      if (redirect.isFileMutating) {
+        const matched =
+          (await matchesProtectedOrAncestor(
+            segmentCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+            protectedAncestors,
+          )) ??
+          (await matchesProtectedOrAncestor(
+            realCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+            protectedAncestors,
+          ));
+        if (matched) {
+          return toResult(
+            'deny',
+            `Blocked shell redirect modifying protected path "${target}" (matched "${matched}").`,
+          );
+        }
+      }
+    }
+
+    if (segment.tokens.length === 0) {
+      pipelineTouchesProtected = segment.pipesToNext ? pipelineTouchesProtected : false;
+      continue;
+    }
+
+    if (hasDangerousEnvVar) {
+      return toResult('deny', 'Blocked dangerous environment variable assignment in shell command.');
+    }
+
+    // Evaluate `env -S/--split-string` payloads recursively before proceeding, preserving stdin redirects & piped state.
+    if (unwrapped.envSplitStrings.length > 0 && segment.pipesToNext) {
+      const nextSegment = segments[segIdx + 1];
+      if (nextSegment && nextSegment.tokens.length > 0) {
+        const nextBase = extractCommandBasename(
+          unwrapDangerWrappers(nextSegment.tokens.map((t) => t.value)).tokens[0] ?? '',
+        );
+        if (
+          NESTED_POSIX_SHELLS.has(nextBase) ||
+          NESTED_PWSH_SHELLS.has(nextBase) ||
+          nextBase === 'eval' ||
+          nextBase === 'xargs' ||
+          nextBase === 'parallel'
+        ) {
+          return toResult('deny', `Blocked "env -S/--split-string" piped into "${nextBase}".`);
+        }
+      }
+    }
+    if (unwrapped.envSplitStrings.length > 0) {
+      for (const redirect of segment.redirects) {
+        if (redirect.operator === '<<<' && redirect.rawTarget) {
+          const nestedDecision = await evaluateShellCommand(
+            segmentCwd,
+            realRepoRoot,
+            redirect.rawTarget,
+            protectedPaths,
+            protectedAncestors,
+            depth + 1,
+          );
+          if (nestedDecision) {
+            return nestedDecision;
+          }
+        }
+      }
+      const envHasDynamicStdin =
+        segmentReceivesPipedStdin ||
+        segment.hasCommandSubstitution ||
+        segment.redirects.some(
+          (r) =>
+            !r.isBenign &&
+            (r.operator === '<<<' || r.operator === '<<' || r.operator === '<<-' || r.operator === '<'),
+        );
+      for (const splitPayload of unwrapped.envSplitStrings) {
+        if (splitPayload.trim().length === 0) {
+          return toResult(
+            'deny',
+            'Blocked "env -S/--split-string" with empty or multiple split-string payloads.',
+          );
+        }
+        const nestedDecision = await evaluateShellCommand(
+          segmentCwd,
+          realRepoRoot,
+          splitPayload,
+          protectedPaths,
+          protectedAncestors,
+          depth + 1,
+          { stdinPiped: envHasDynamicStdin },
+        );
+        if (nestedDecision) {
+          return nestedDecision;
+        }
+      }
+    }
+
+    const dangerousEnvDecl =
+      findDangerousEnvDeclaration(cmdTokens) ?? findDangerousEnvDeclaration(dangerTokens);
+    if (dangerousEnvDecl) {
+      return toResult(
+        'deny',
+        `Blocked dangerous environment variable declaration "${dangerousEnvDecl}" in shell command.`,
+      );
+    }
+
+    if (dangerTokens.length === 0) {
+      pipelineTouchesProtected = segment.pipesToNext ? pipelineTouchesProtected : false;
+      continue;
+    }
+
+    const dangerBase = extractCommandBasename(dangerTokens[0] ?? '');
+
+    // 1b. Guard `node` flags before gate scripts / copilot-deliver dist bin (e.g., `node -r evil.js scripts/audit-gate.mjs`).
+    if (dangerBase === 'node' && dangerTokens.length > 2 && dangerTokens[1]?.startsWith('-')) {
+      for (const arg of dangerTokens.slice(1)) {
+        if (
+          isCopilotDeliverDistBinToken(arg) ||
+          isStrictRepoScript(segmentCwd, realRepoRoot, arg, ALLOWED_NODE_GATE_SCRIPTS) ||
+          isStrictRepoScript(realCwd, realRepoRoot, arg, ALLOWED_NODE_GATE_SCRIPTS)
+        ) {
+          return toResult(
+            'deny',
+            `Blocked "node" with flags before audited script "${arg}".`,
+          );
+        }
+      }
+    }
+
+    // 1c. Recursively inspect `npx`/`npm exec`/`npm x` `-c/--call` and block `-p/--package` shadowing audited binaries.
+    const npmSub =
+      dangerBase === 'npm'
+        ? dangerTokens[skipGlobalPmFlags(dangerTokens, 1).index]?.toLowerCase()
+        : undefined;
+    if (
+      dangerBase === 'npx' ||
+      (dangerBase === 'npm' && (npmSub === 'exec' || npmSub === 'x'))
+    ) {
+      const scanStart =
+        dangerBase === 'npx' ? 1 : skipGlobalPmFlags(dangerTokens, 1).index + 1;
+      let hasPackageOverride = false;
+      for (let i = scanStart; i < dangerTokens.length; i += 1) {
+        const tok = dangerTokens[i];
+        if (!tok || tok === '--') {
+          break;
+        }
+        if (tok === '-c' || tok === '--call' || tok.startsWith('--call=')) {
+          const inner = tok.startsWith('--call=') ? tok.slice('--call='.length) : dangerTokens[i + 1];
+          if (inner === undefined) {
+            return toResult('deny', `Blocked "${dangerBase} -c" with missing command string.`);
+          }
+          const nestedDecision = await evaluateShellCommand(
+            segmentCwd,
+            realRepoRoot,
+            inner,
+            protectedPaths,
+            protectedAncestors,
+            depth + 1,
+          );
+          return nestedDecision ?? toResult('deny', `Blocked "${dangerBase} -c" shell execution wrapper.`);
+        }
+        if (tok === '-p' || tok === '--package' || tok.startsWith('--package=')) {
+          hasPackageOverride = true;
+          if (!tok.includes('=')) {
+            i += 1;
+          }
+        }
+      }
+      if (hasPackageOverride) {
+        return toResult(
+          'deny',
+          `Blocked "${dangerBase} -p/--package" package override inside agent tool execution.`,
+        );
+      }
+    }
+
+    // 2. Block any stdin pipe into shells/eval/source (covers all transitive multi-stage pipelines),
+    // reject dynamic command/process substitutions, and inspect here-strings.
+    if (SHELL_OR_EVAL_BASES.has(dangerBase)) {
+      if (segmentReceivesPipedStdin) {
+        return toResult(
+          'deny',
+          `Blocked piping stdin into "${dangerBase}" inside agent tool execution.`,
+        );
+      }
+      if (segment.hasCommandSubstitution) {
+        return toResult(
+          'deny',
+          `Blocked "${dangerBase}" with dynamic command or process substitution.`,
+        );
+      }
+      for (const redirect of segment.redirects) {
+        if (redirect.operator === '<<<') {
+          if (!redirect.rawTarget) {
+            return toResult('deny', `Blocked "${dangerBase}" with empty here-string.`);
+          }
+          const nestedDecision = await evaluateShellCommand(
+            segmentCwd,
+            realRepoRoot,
+            redirect.rawTarget,
+            protectedPaths,
+            protectedAncestors,
+            depth + 1,
+          );
+          if (nestedDecision) {
+            return nestedDecision;
+          }
+        }
+      }
+    }
+
+    if (PIPED_PASSTHROUGH_WRAPPERS.has(dangerBase)) {
+      for (const tok of dangerTokens.slice(1)) {
+        if (tok.startsWith('-')) {
+          continue;
+        }
+        const targetBase = extractCommandBasename(tok);
+        if (
+          segmentReceivesPipedStdin &&
+          (SHELL_OR_EVAL_BASES.has(targetBase) ||
+            targetBase === 'git' ||
+            targetBase === 'rm' ||
+            targetBase === 'xargs' ||
+            targetBase === 'parallel' ||
+            targetBase === 'env' ||
+            targetBase === 'sudo' ||
+            targetBase === 'doas' ||
+            targetBase === 'find')
+        ) {
+          return toResult(
+            'deny',
+            `Blocked piping stdin into "${dangerBase}" invoking "${targetBase}".`,
+          );
+        }
+        if (SHELL_META_OR_SPACE_REGEX.test(tok)) {
+          const nestedDecision = await evaluateShellCommand(
+            segmentCwd,
+            realRepoRoot,
+            tok,
+            protectedPaths,
+            protectedAncestors,
+            depth + 1,
+            { stdinPiped: segmentReceivesPipedStdin },
+          );
+          if (nestedDecision) {
+            return nestedDecision;
+          }
+          if (segmentReceivesPipedStdin) {
+            for (const innerSeg of parseShellCommand(tok)) {
+              const innerUnwrapped = unwrapDangerWrappers(innerSeg.tokens.map((t) => t.value)).tokens;
+              for (const innerTok of innerUnwrapped) {
+                const innerBase = extractCommandBasename(innerTok);
+                if (DANGEROUS_INDIRECT_TARGETS.has(innerBase)) {
+                  return toResult(
+                    'deny',
+                    `Blocked piping stdin into "${dangerBase}" with command string invoking "${innerBase}".`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2b. Recursively inspect nested POSIX shells & PowerShell.
+    if (NESTED_POSIX_SHELLS.has(dangerBase)) {
+      const nested = findNestedPosixShellCommand(dangerTokens);
+      if (nested.unsafeStartupFlag) {
+        return toResult(
+          'deny',
+          `Blocked "${dangerBase}" with startup script option "${nested.unsafeStartupFlag}".`,
+        );
+      }
+      if (nested.found) {
+        if (nested.inner === undefined) {
+          return toResult('deny', `Blocked "${dangerBase} -c" with missing command string.`);
+        }
+        const nestedDecision = await evaluateShellCommand(
+          segmentCwd,
+          realRepoRoot,
+          nested.inner,
+          protectedPaths,
+          protectedAncestors,
+          depth + 1,
+        );
+        if (nestedDecision) {
+          return nestedDecision;
+        }
+      }
+    }
+    if (NESTED_PWSH_SHELLS.has(dangerBase)) {
+      for (let i = 1; i < dangerTokens.length; i += 1) {
+        const tok = dangerTokens[i];
+        if (!tok) {
+          continue;
+        }
+        if (/^-(?:e|ec|en|enc|enco|encodedcommand)$/i.test(tok)) {
+          return toResult('deny', `Blocked "${dangerBase} -EncodedCommand" inside agent tool execution.`);
+        }
+        if (/^-(?:c|co|com|comm|comma|comman|command)$/i.test(tok)) {
+          const inner = dangerTokens.slice(i + 1).join(' ');
+          const nestedDecision = await evaluateShellCommand(
+            effectiveCwd,
+            realRepoRoot,
+            inner,
+            protectedPaths,
+            protectedAncestors,
+            depth + 1,
+          );
+          if (nestedDecision) {
+            return nestedDecision;
+          }
+          break;
+        }
+      }
+    }
+
+    // 3. Block eval & recursively inspect its payload.
+    if (dangerBase === 'eval') {
+      const evalInner = dangerTokens.slice(1).join(' ');
+      if (evalInner.trim().length > 0) {
+        const nestedDecision = await evaluateShellCommand(
+          effectiveCwd,
+          realRepoRoot,
+          evalInner,
           protectedPaths,
           protectedAncestors,
           depth + 1,
@@ -785,28 +3107,295 @@ async function evaluateShellCommand(
       }
     }
 
-    const gitDanger = checkDangerousGitCommand(tokens);
+    // 4. Block `copilot-deliver init` unconditionally (writes protected governance files).
+    const deliveryInvocation = extractCopilotDeliverInvocation(dangerTokens);
+    if (deliveryInvocation.isDelivery && deliveryInvocation.subcommand === 'init') {
+      return toResult(
+        'deny',
+        'Blocked "copilot-deliver init" inside agent tool execution because it writes protected governance files.',
+      );
+    }
+
+    // 5. Block dangerous git invocations regardless of wrappers.
+    const gitDanger = checkDangerousGitCommand(dangerTokens);
     if (gitDanger) {
       return toResult('deny', gitDanger);
     }
 
-    if (baseCmd === 'rm') {
-      const { recursive, force } = isDangerousRmFlags(tokens);
-      const targets = tokens
+    // 5b. Guard `git add` / `git commit` pathspecs unconditionally (implicit flags, magic `:`, `--pathspec-from-file`, protected ancestors).
+    if (dangerBase === 'git') {
+      const parsedGit = parseGitInvocation(dangerTokens);
+      let gitCwd = segmentCwd;
+      for (const dir of parsedGit.cdArgs) {
+        gitCwd = path.resolve(gitCwd, dir);
+      }
+      if (parsedGit.subcommand === 'add' || parsedGit.subcommand === 'commit') {
+        let pathspecs: string[];
+        if (parsedGit.subcommand === 'commit') {
+          const commitFlags = parseGitCommitFlags(parsedGit.args);
+          if (commitFlags.hasAll) {
+            return toResult('deny', 'Blocked "git commit -a/--all" inside agent tool execution.');
+          }
+          if (commitFlags.hasPathspecFromFile) {
+            return toResult('deny', 'Blocked "git commit --pathspec-from-file" inside agent tool execution.');
+          }
+          pathspecs = commitFlags.pathspecs;
+        } else {
+          const list: string[] = [];
+          let afterDoubleDash = false;
+          for (const arg of parsedGit.args) {
+            if (afterDoubleDash) {
+              list.push(arg);
+              continue;
+            }
+            if (arg === '--') {
+              afterDoubleDash = true;
+              continue;
+            }
+            if (
+              arg === '-A' ||
+              arg === '--all' ||
+              arg === '-u' ||
+              arg === '--update' ||
+              arg === '-p' ||
+              arg === '--patch' ||
+              arg === '-i' ||
+              arg === '--interactive' ||
+              arg === '-e' ||
+              arg === '--edit' ||
+              arg === '--pathspec-from-file' ||
+              arg.startsWith('--pathspec-from-file=')
+            ) {
+              return toResult('deny', `Blocked "git add ${arg}" inside agent tool execution.`);
+            }
+            if (arg.startsWith('-') && !arg.startsWith('--') && /[Aupie]/.test(arg.slice(1))) {
+              return toResult('deny', `Blocked "git add ${arg}" inside agent tool execution.`);
+            }
+            if (arg.startsWith('-')) {
+              continue;
+            }
+            list.push(arg);
+          }
+          pathspecs = list;
+        }
+        for (const target of pathspecs) {
+          if (
+            target === '.' ||
+            target === './' ||
+            target === '..' ||
+            target === '../' ||
+            target.startsWith(':') ||
+            GLOB_OR_MAGIC_PATH_REGEX.test(target)
+          ) {
+            return toResult(
+              'deny',
+              `Blocked implicit or magic pathspec "${target}" in "git ${parsedGit.subcommand}".`,
+            );
+          }
+          const matched = await matchesProtectedOrAncestor(
+            gitCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+            protectedAncestors,
+          );
+          if (matched) {
+            const allowed = await isAllowedNewE2eGitAddPath({
+              gitCwd,
+              realRepoRoot,
+              target,
+              protectedPaths,
+            });
+            if (!allowed) {
+              return toResult(
+                'deny',
+                `Blocked "git ${parsedGit.subcommand}" targeting protected path or ancestor "${target}" (matched "${matched}").`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 5c. Guard `xargs` and `parallel` as indirect command launchers.
+    if (dangerBase === 'xargs') {
+      const { targetTokens, argFile } = parseXargsTarget(dangerTokens);
+      if (argFile) {
+        if (isForbiddenEnvPath(argFile) || findForbiddenEnvRef(argFile)) {
+          return toResult('deny', `Blocked "xargs --arg-file" targeting "${argFile}".`);
+        }
+        const matched =
+          (await matchesProtectedOrAncestor(
+            segmentCwd,
+            realRepoRoot,
+            argFile,
+            protectedPaths,
+            protectedAncestors,
+          )) ??
+          (await matchesProtectedOrAncestor(
+            realCwd,
+            realRepoRoot,
+            argFile,
+            protectedPaths,
+            protectedAncestors,
+          ));
+        if (matched) {
+          return toResult(
+            'deny',
+            `Blocked "xargs --arg-file" targeting protected path "${argFile}" (matched "${matched}").`,
+          );
+        }
+      }
+      if (targetTokens.length > 0) {
+        const candidates = [...targetTokens, ...unwrapDangerWrappers(targetTokens).tokens];
+        for (const tok of candidates) {
+          const targetBase = extractCommandBasename(tok);
+          if (DANGEROUS_INDIRECT_TARGETS.has(targetBase)) {
+            return toResult(
+              'deny',
+              `Blocked "xargs" invoking "${targetBase}" inside agent tool execution.`,
+            );
+          }
+          if (SHELL_META_OR_SPACE_REGEX.test(tok)) {
+            for (const innerSeg of parseShellCommand(tok)) {
+              const innerToks = innerSeg.tokens.map((t) => t.value);
+              for (const innerTok of [...innerToks, ...unwrapDangerWrappers(innerToks).tokens]) {
+                const innerBase = extractCommandBasename(innerTok);
+                if (DANGEROUS_INDIRECT_TARGETS.has(innerBase)) {
+                  return toResult(
+                    'deny',
+                    `Blocked "xargs" invoking "${innerBase}" inside agent tool execution.`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (dangerBase === 'parallel') {
+      const parallelDelimiters = new Set([':::', '::::', ':::+', '::::+']);
+      const parallelArgFileFlags = new Set(['-a', '--arg-file', '--afile', '::::', '::::+']);
+      const args = dangerTokens.slice(1);
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i];
+        if (!tok) {
+          continue;
+        }
+        if (tok.startsWith('--arg-file=') || tok.startsWith('--afile=')) {
+          const argFile = tok.slice(tok.indexOf('=') + 1);
+          if (isForbiddenEnvPath(argFile) || findForbiddenEnvRef(argFile)) {
+            return toResult('deny', `Blocked "parallel" arg-file targeting "${argFile}".`);
+          }
+          const matched =
+            (await matchesProtectedOrAncestor(
+              segmentCwd,
+              realRepoRoot,
+              argFile,
+              protectedPaths,
+              protectedAncestors,
+            )) ??
+            (await matchesProtectedOrAncestor(
+              realCwd,
+              realRepoRoot,
+              argFile,
+              protectedPaths,
+              protectedAncestors,
+            ));
+          if (matched) {
+            return toResult(
+              'deny',
+              `Blocked "parallel" arg-file targeting protected path "${argFile}" (matched "${matched}").`,
+            );
+          }
+          continue;
+        }
+        if (parallelArgFileFlags.has(tok)) {
+          const argFile = args[i + 1];
+          if (argFile !== undefined) {
+            if (isForbiddenEnvPath(argFile) || findForbiddenEnvRef(argFile)) {
+              return toResult('deny', `Blocked "parallel" arg-file targeting "${argFile}".`);
+            }
+            const matched =
+              (await matchesProtectedOrAncestor(
+                segmentCwd,
+                realRepoRoot,
+                argFile,
+                protectedPaths,
+                protectedAncestors,
+              )) ??
+              (await matchesProtectedOrAncestor(
+                realCwd,
+                realRepoRoot,
+                argFile,
+                protectedPaths,
+                protectedAncestors,
+              ));
+            if (matched) {
+              return toResult(
+                'deny',
+                `Blocked "parallel" arg-file targeting protected path "${argFile}" (matched "${matched}").`,
+              );
+            }
+          }
+          continue;
+        }
+        if (parallelDelimiters.has(tok) || tok.startsWith('-')) {
+          continue;
+        }
+        const candidates = [tok, ...(unwrapDangerWrappers([tok]).tokens.slice(0, 1))];
+        for (const candidate of candidates) {
+          const targetBase = extractCommandBasename(candidate);
+          if (DANGEROUS_INDIRECT_TARGETS.has(targetBase)) {
+            return toResult(
+              'deny',
+              `Blocked "parallel" invoking "${targetBase}" inside agent tool execution.`,
+            );
+          }
+        }
+        if (SHELL_META_OR_SPACE_REGEX.test(tok)) {
+          for (const innerSeg of parseShellCommand(tok)) {
+            const innerToks = innerSeg.tokens.map((t) => t.value);
+            for (const innerTok of [...innerToks, ...unwrapDangerWrappers(innerToks).tokens]) {
+              const innerBase = extractCommandBasename(innerTok);
+              if (DANGEROUS_INDIRECT_TARGETS.has(innerBase)) {
+                return toResult(
+                  'deny',
+                  `Blocked "parallel" invoking "${innerBase}" inside agent tool execution.`,
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 6. Block destructive `rm` and any `rm` targeting protected paths/ancestors.
+    if (dangerBase === 'rm') {
+      const { recursive, force } = isDangerousRmFlags(dangerTokens);
+      const targets = dangerTokens
         .slice(1)
         .filter((t) => !t.startsWith('-') && t !== '--')
-        .map((t) => stripShellPathPrefixes(t, realCwd));
+        .map((t) => stripShellPathPrefixes(t, segmentCwd));
       for (const target of targets) {
         if ((recursive || force) && isDangerousRmTarget(target)) {
           return toResult('deny', `Blocked destructive "rm" targeting "${target}".`);
         }
-        const matched = await matchesProtectedOrAncestor(
-          realCwd,
-          realRepoRoot,
-          target,
-          protectedPaths,
-          protectedAncestors,
-        );
+        const matched =
+          (await matchesProtectedOrAncestor(
+            segmentCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+            protectedAncestors,
+          )) ??
+          (await matchesProtectedOrAncestor(
+            realCwd,
+            realRepoRoot,
+            target,
+            protectedPaths,
+            protectedAncestors,
+          ));
         if (matched) {
           return toResult(
             'deny',
@@ -816,90 +3405,284 @@ async function evaluateShellCommand(
       }
     }
 
-    // Check output redirection into protected paths or .env*.
-    const redirectRegex = /(?:>>?|\|>|>\|)\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
-    let redirMatch: RegExpExecArray | null;
-    while ((redirMatch = redirectRegex.exec(segment)) !== null) {
-      const rawTarget = redirMatch[1] ?? redirMatch[2] ?? redirMatch[3];
-      if (!rawTarget) {
-        continue;
-      }
-      const target = stripShellPathPrefixes(rawTarget, realCwd);
-      if (isForbiddenEnvPath(target)) {
-        return toResult('deny', `Blocked shell redirect targeting "${target}".`);
-      }
-      const matched = await matchesProtectedOrAncestor(
-        realCwd,
-        realRepoRoot,
-        target,
-        protectedPaths,
-        protectedAncestors,
-      );
-      if (matched) {
-        return toResult(
-          'deny',
-          `Blocked shell redirect modifying protected path "${target}" (matched "${matched}").`,
-        );
+    // 7. Block `find` with mutating/exec flags targeting protected paths/ancestors or `.`.
+    if (dangerBase === 'find' && !isSafeFindInvocation(dangerTokens)) {
+      const searchRoots = findTargetsProtectedPathCheck(dangerTokens);
+      for (const root of searchRoots) {
+        const cleaned = stripShellPathPrefixes(root, effectiveCwd);
+        if (cleaned === '.' || cleaned === './') {
+          return toResult(
+            'deny',
+            'Blocked "find" with mutating or exec flags targeting repository root ".".',
+          );
+        }
+        const matched =
+          (await matchesProtectedOrAncestor(
+            effectiveCwd,
+            realRepoRoot,
+            cleaned,
+            protectedPaths,
+            protectedAncestors,
+          )) ??
+          (await matchesProtectedOrAncestor(
+            realCwd,
+            realRepoRoot,
+            cleaned,
+            protectedPaths,
+            protectedAncestors,
+          ));
+        if (matched) {
+          return toResult(
+            'deny',
+            `Blocked "find" with mutating or exec flags targeting protected path or ancestor "${cleaned}" (matched "${matched}").`,
+          );
+        }
       }
     }
 
-    // Allow-list enforcement when a shell segment touches any protected path token.
-    const segmentTokens = extractShellPathTokens(segment, realCwd);
+    // 8. Check `echo`/`printf` or here-strings piped directly into a shell, eval, or source.
+    if (segment.pipesToNext) {
+      const nextSegment = segments[segIdx + 1];
+      if (nextSegment && nextSegment.tokens.length > 0) {
+        const nextUnwrapped = unwrapDangerWrappers(nextSegment.tokens.map((t) => t.value));
+        const nextBase = extractCommandBasename(nextUnwrapped.tokens[0] ?? '');
+        if (SHELL_OR_EVAL_BASES.has(nextBase)) {
+          for (const redirect of segment.redirects) {
+            if (redirect.operator === '<<<' && redirect.rawTarget) {
+              const nestedDecision = await evaluateShellCommand(
+                segmentCwd,
+                realRepoRoot,
+                redirect.rawTarget,
+                protectedPaths,
+                protectedAncestors,
+                depth + 1,
+              );
+              if (nestedDecision) {
+                return nestedDecision;
+              }
+            }
+          }
+          if (dangerBase === 'echo' || dangerBase === 'printf') {
+            const nonFlagArgs = dangerTokens.slice(1).filter((t) => !t.startsWith('-'));
+            const payloads = [...nonFlagArgs];
+            const joined = nonFlagArgs.join(' ');
+            if (joined.trim().length > 0) {
+              payloads.push(joined);
+            }
+            for (const pipedPayload of payloads) {
+              if (pipedPayload.trim().length === 0) {
+                continue;
+              }
+              const nestedDecision = await evaluateShellCommand(
+                segmentCwd,
+                realRepoRoot,
+                pipedPayload,
+                protectedPaths,
+                protectedAncestors,
+                depth + 1,
+              );
+              if (nestedDecision) {
+                return nestedDecision;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 9. Determine whether this segment references any protected path.
+    const segmentCandidates = extractSegmentPathCandidates(segment, segmentCwd);
     let referencedProtected: string | null = null;
-    for (const candidate of segmentTokens) {
-      const matched = await matchesAnyProtectedPath(
-        realCwd,
-        realRepoRoot,
-        candidate,
-        protectedPaths,
-      );
+    for (const candidate of segmentCandidates) {
+      const matched =
+        (await matchesAnyProtectedPath(segmentCwd, realRepoRoot, candidate, protectedPaths)) ??
+        (await matchesAnyProtectedPath(realCwd, realRepoRoot, candidate, protectedPaths));
       if (matched) {
         referencedProtected = `${candidate} (matched "${matched}")`;
         break;
       }
     }
+    const segmentTouchesProtected = referencedProtected !== null;
 
-    if (referencedProtected) {
-      const simpleAllowed =
-        !hasRedirect &&
-        !hasChainOrSubshell &&
-        isSimpleAllowedCommandForProtectedPath(tokens);
-      if (!simpleAllowed) {
+    // 10. Downstream pipe taint rule: anything piped from a protected path may only hit safe read-only filters.
+    if (pipelineTouchesProtected) {
+      const safePipe =
+        !segment.hasFileRedirect &&
+        !segment.hasCommandSubstitution &&
+        !segment.hasSubshellGrouping &&
+        !hasDangerousEnvVar &&
+        isSafePipeFilter(cmdTokens);
+      if (!safePipe) {
         return toResult(
           'deny',
-          `Blocked shell command referencing protected path ${referencedProtected}. Only simple read-only commands or direct copilot-deliver/verify invocations without redirection or chaining are allowed.`,
+          `Blocked piping protected path output into unsafe command "${cmdTokens[0] ?? ''}".`,
         );
       }
     }
 
-    // Also block mutating commands/interpreters targeting protected ancestor directories directly.
-    if (SHELL_MUTATORS_OR_INTERPRETERS.has(baseCmd)) {
-      for (const candidate of segmentTokens.slice(1)) {
-        const matched = await matchesProtectedOrAncestor(
-          realCwd,
-          realRepoRoot,
-          candidate,
-          protectedPaths,
-          protectedAncestors,
+    // 11. Enforce audited safe command set for segments touching any protected path.
+    let auditedSafe = false;
+    if (referencedProtected) {
+      if (
+        segment.hasFileRedirect ||
+        segment.hasCommandSubstitution ||
+        segment.hasSubshellGrouping ||
+        hasDangerousEnvVar
+      ) {
+        return toResult(
+          'deny',
+          `Blocked shell command referencing protected path ${referencedProtected} due to redirection, substitution, grouping, or unsafe environment variable.`,
         );
-        if (matched && !hasSimpleReadFlagOnly(baseCmd, tokens)) {
+      }
+      auditedSafe = await isAuditedSafeCommandForProtectedPath(
+        cmdTokens,
+        segmentCwd,
+        realCwd,
+        realRepoRoot,
+        protectedPaths,
+        protectedAncestors,
+      );
+      if (!auditedSafe) {
+        return toResult(
+          'deny',
+          `Blocked shell command referencing protected path ${referencedProtected}. Only audited read-only commands, safe git operations, repo gate scripts, and copilot-deliver invocations are allowed.`,
+        );
+      }
+    }
+
+    // 12. Block mutators/interpreters touching protected ancestors (unless explicitly audited safe).
+    if (!auditedSafe && SHELL_MUTATORS_OR_INTERPRETERS.has(dangerBase)) {
+      let ancestorMatched: string | null = null;
+      let ancestorCandidate = '';
+      for (const candidate of segmentCandidates.slice(1)) {
+        const matched =
+          (await matchesProtectedOrAncestor(
+            segmentCwd,
+            realRepoRoot,
+            candidate,
+            protectedPaths,
+            protectedAncestors,
+          )) ??
+          (await matchesProtectedOrAncestor(
+            realCwd,
+            realRepoRoot,
+            candidate,
+            protectedPaths,
+            protectedAncestors,
+          ));
+        if (matched) {
+          ancestorMatched = matched;
+          ancestorCandidate = candidate;
+          break;
+        }
+      }
+      if (ancestorMatched) {
+        const allowScriptWrapper =
+          !segment.hasFileRedirect &&
+          !segment.hasCommandSubstitution &&
+          !segment.hasSubshellGrouping &&
+          !hasDangerousEnvVar &&
+          (await isAuditedSafeCommandForProtectedPath(
+            cmdTokens,
+            segmentCwd,
+            realCwd,
+            realRepoRoot,
+            protectedPaths,
+            protectedAncestors,
+          ));
+        if (!allowScriptWrapper) {
           return toResult(
             'deny',
-            `Blocked "${baseCmd}" targeting protected path or ancestor "${candidate}" (matched "${matched}").`,
+            `Blocked "${dangerBase}" targeting protected path or ancestor "${ancestorCandidate}" (matched "${ancestorMatched}").`,
           );
         }
       }
     }
+
+    // 13. Track `cd`, `pushd`, `popd` directory changes across chained segments (using unwrapped tokens and handling `--`/`-L`/`-P`/`-`).
+    if (dangerBase === 'cd') {
+      let idx = 1;
+      while (idx < dangerTokens.length) {
+        const tok = dangerTokens[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok.startsWith('-') && tok.length > 1 && /^[LPe@]+$/.test(tok.slice(1))) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      const cdTarget = dangerTokens[idx];
+      if (cdTarget === '-') {
+        const prev = previousCwd;
+        previousCwd = effectiveCwd;
+        effectiveCwd = prev;
+      } else if (cdTarget) {
+        const nextCwd = path.resolve(effectiveCwd, cdTarget);
+        const resolvedNext = await resolveWithExistingParent(nextCwd);
+        const relToRoot = path.relative(realRepoRoot, resolvedNext).replaceAll('\\', '/');
+        const insideRepo = relToRoot !== '..' && !relToRoot.startsWith('../') && !path.isAbsolute(relToRoot);
+        if (insideRepo || (await pathExists(resolvedNext))) {
+          previousCwd = effectiveCwd;
+          effectiveCwd = resolvedNext;
+        }
+      }
+    } else if (dangerBase === 'pushd') {
+      let idx = 1;
+      while (idx < dangerTokens.length) {
+        const tok = dangerTokens[idx];
+        if (!tok) {
+          break;
+        }
+        if (tok === '--') {
+          idx += 1;
+          break;
+        }
+        if (tok === '-n') {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      const pushTarget = dangerTokens[idx];
+      if (pushTarget) {
+        const nextCwd = path.resolve(effectiveCwd, pushTarget);
+        const resolvedNext = await resolveWithExistingParent(nextCwd);
+        const relToRoot = path.relative(realRepoRoot, resolvedNext).replaceAll('\\', '/');
+        const insideRepo = relToRoot !== '..' && !relToRoot.startsWith('../') && !path.isAbsolute(relToRoot);
+        if (insideRepo || (await pathExists(resolvedNext))) {
+          dirStack.push(effectiveCwd);
+          previousCwd = effectiveCwd;
+          effectiveCwd = resolvedNext;
+        }
+      }
+    } else if (dangerBase === 'popd') {
+      const popped = dirStack.pop();
+      if (popped) {
+        previousCwd = effectiveCwd;
+        effectiveCwd = popped;
+      }
+    }
+
+    pipelineTouchesProtected = segment.pipesToNext
+      ? pipelineTouchesProtected || segmentTouchesProtected
+      : false;
+
+    if (
+      pipedCompoundDepth > 0 &&
+      (COMPOUND_END_KEYWORDS.has(firstCompoundKeyword) ||
+        rawTokenValues.some((tok) => COMPOUND_END_KEYWORDS.has(tok)))
+    ) {
+      pipedCompoundDepth = Math.max(0, pipedCompoundDepth - 1);
+    }
   }
 
   return null;
-}
-
-function hasSimpleReadFlagOnly(baseCmd: string, tokens: readonly string[]): boolean {
-  if (baseCmd === 'cp' && tokens.length >= 3) {
-    return false;
-  }
-  return false;
 }
 
 function extractPatchPaths(text: string): string[] {
@@ -1251,6 +4034,7 @@ function formatArgvCommand(args: readonly string[]): string {
 
 function extractCommands(
   input: Record<string, unknown>,
+  normalizedTool: string,
 ): { ok: true; commands: string[] } | { ok: false; reason: string } {
   const commands: string[] = [];
   for (const key of ['command', 'CommandLine', 'cmd', 'script'] as const) {
@@ -1282,6 +4066,33 @@ function extractCommands(
       reason: `Blocked tool invocation: ${key} must be a string or string array.`,
     };
   }
+
+  if (normalizedTool === 'run_program' && Object.hasOwn(input, 'program') && input.program !== undefined) {
+    if (typeof input.program !== 'string' || input.program.trim().length === 0) {
+      return {
+        ok: false,
+        reason: 'Blocked tool invocation: run_program program must be a non-empty string.',
+      };
+    }
+    let extraArgs: string[] = [];
+    if (Object.hasOwn(input, 'args') && input.args !== undefined) {
+      if (
+        !Array.isArray(input.args) ||
+        !input.args.every((entry): entry is string => typeof entry === 'string')
+      ) {
+        return {
+          ok: false,
+          reason: 'Blocked tool invocation: run_program args must be a string array.',
+        };
+      }
+      extraArgs = input.args;
+    }
+    const formatted = formatArgvCommand([input.program, ...extraArgs]);
+    if (formatted.length > 0) {
+      commands.push(formatted);
+    }
+  }
+
   return { ok: true, commands };
 }
 
@@ -1344,8 +4155,11 @@ export async function runHookPreTool(
   }
   for (const input of toolInputs) {
     candidatePaths.push(...extractStringPaths(input, normalizedTool));
+    if (typeof input.url === 'string' && /^file:\/\//i.test(input.url.trim())) {
+      candidatePaths.push(input.url);
+    }
     searchFields.push(...extractSearchFields(input));
-    const extractedCommands = extractCommands(input);
+    const extractedCommands = extractCommands(input, normalizedTool);
     if (!extractedCommands.ok) {
       return toResult('deny', extractedCommands.reason);
     }
