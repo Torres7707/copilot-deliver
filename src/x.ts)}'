@@ -1,0 +1,1 @@
+R4-B1b awk paren pipe (expect deny) | exit=2 | deny | Blocked shell command with unclosed quote or substitution.

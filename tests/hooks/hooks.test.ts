@@ -1766,11 +1766,16 @@ describe('hooks', () => {
       'git worktree list',
       // read-only forms re-verified after the strict validators
       "awk -F: '{print $1}' " + spec,
-      "awk 'NR>1' " + spec,
       "sed -n '2{s/a/b/;p}' " + spec,
       "cat " + spec + " | python3 -c 'print(1 + 1)'",
       "sed -n '/export/{s/a/b/;p}' " + spec,
       'cat ' + spec + ' && cp /tmp/a /tmp/b',
+      // read-only forms confirmed after round 4
+      'git show ' + ref + ' | base64',
+      'git tag -l v1',
+      'git stash show -p',
+      'git worktree list --porcelain',
+      'cat ' + spec + ' && dd if=/tmp/a of=/tmp/b bs=1m',
     ];
 
     for (const command of allowedCommands) {
@@ -1836,6 +1841,17 @@ describe('hooks', () => {
       'cat ' + spec + ' > /tmp/a && find /tmp -name a -exec cp {} src/y.ts ;',
       "LESSOPEN='|/tmp/evil %s' less " + spec,
       'cat ' + spec + ' | sort --compress-program=/tmp/evil',
+      // Codex review round 4 regressions (must stay denied)
+      "cat " + spec + " | awk '{print $0 > (\"src/x.ts\")}'",
+      "git show " + ref + " | awk '{print $0 | (\"cat > src/x.ts\")}'",
+      "cat " + spec + " | awk '{print $0 |& \"sh\"}'",
+      "awk 'NR>1' " + spec,
+      "cat " + spec + " > /tmp/a && env -S 'cp /tmp/a src/y.ts'",
+      'cat ' + spec + ' > /tmp/a && bash /tmp/evil.sh',
+      'cat ' + spec + ' > /tmp/a && sh /tmp/evil.sh',
+      'cat ' + spec + ' > /tmp/a && python3 /tmp/evil.py',
+      'cat ' + spec + ' > /tmp/a && node /tmp/evil.js',
+      'cat ' + spec + ' > /tmp/a && perl /tmp/evil.pl',
     ];
 
     for (const command of deniedCommands) {

@@ -196,7 +196,6 @@ const REPO_MUTATING_COMMANDS: ReadonlySet<string> = new Set([
   'cp',
   'mv',
   'tee',
-  'base64',
   'rm',
   'chmod',
   'chown',
@@ -238,6 +237,7 @@ const READ_ONLY_FILTER_BASES: ReadonlySet<string> = new Set([
   'stat',
   'md5sum',
   'sha256sum',
+  'base64',
   'tac',
   'rev',
   'fold',
@@ -291,8 +291,7 @@ const AWK_ALLOWED_LONG_FLAGS: ReadonlySet<string> = new Set([
 
 const AWK_ALLOWED_SHORT_FLAGS: ReadonlySet<string> = new Set(['F', 'v']);
 
-const AWK_UNSAFE_PROGRAM_REGEX =
-  /@|system|getline|close\s*\(|fflush|>>?\s*["'$]|\|\s*["'$]|<\s*["'$]/;
+const AWK_UNSAFE_PROGRAM_REGEX = /@|system|getline|close\s*\(|fflush|[|<>]/;
 
 function isSafeSedScript(script: string): boolean {
   if (script.trim().length === 0) {
@@ -355,42 +354,26 @@ function isSafeSedScript(script: string): boolean {
 
 function isReadOnlyGitSubcommandForm(subcommand: string, args: readonly string[]): boolean {
   if (subcommand === 'tag') {
-    return (
-      args.length === 0 ||
-      args.every(
-        (arg) =>
-          arg === '-l' ||
-          arg === '--list' ||
-          arg === '-n' ||
-          arg.startsWith('-n') ||
-          arg.startsWith('--contains') ||
-          arg.startsWith('--points-at') ||
-          arg.startsWith('--merged') ||
-          arg.startsWith('--no-merged') ||
-          arg.startsWith('--sort') ||
-          arg.startsWith('--format') ||
-          arg.startsWith('--column'),
-      )
-    );
+    if (args.some((arg) => GIT_TAG_MUTATING_FLAGS.has(arg) || /^-[dsfmFu]/.test(arg))) {
+      return false;
+    }
+    return args.length === 0 || args.includes('-l') || args.includes('--list');
   }
   if (subcommand === 'worktree') {
-    return args.length === 1 && args[0] === 'list';
+    return args[0] === 'list' && args.slice(1).every((arg) => arg.startsWith('-'));
   }
   if (subcommand === 'prune') {
     const hasDryRun = args.includes('--dry-run') || args.includes('-n');
-    const onlySafeFlags = args.every(
-      (arg) =>
-        arg === '--dry-run' ||
-        arg === '-n' ||
-        arg === '--verbose' ||
-        arg === '-v' ||
-        arg === '--progress' ||
-        arg === '--no-progress',
+    const onlySafe = args.every(
+      (arg) => arg.startsWith('-') || (!arg.includes('/') && !arg.includes('.')),
     );
-    return hasDryRun && onlySafeFlags;
+    return hasDryRun && onlySafe;
   }
   if (subcommand === 'stash') {
-    return args.length === 1 && (args[0] === 'list' || args[0] === 'show');
+    return (
+      (args[0] === 'list' || args[0] === 'show') &&
+      args.slice(1).every((arg) => arg.startsWith('-'))
+    );
   }
   return false;
 }
@@ -2740,6 +2723,15 @@ function isReadOnlyFilterCommand(tokens: readonly string[]): boolean {
   if (base === 'xxd') {
     return isReadOnlyXxdInvocation(tokens);
   }
+  if (base === 'base64') {
+    return !tokens.slice(1).some(
+      (arg) =>
+        arg === '-o' ||
+        arg === '--output' ||
+        arg.startsWith('--output=') ||
+        (/^-[a-zA-Z]*o/.test(arg) && arg.length > 2),
+    );
+  }
   if (!READ_ONLY_FILTER_BASES.has(base)) {
     return false;
   }
@@ -2812,7 +2804,86 @@ const MUTATOR_VALUE_FLAGS: ReadonlySet<string> = new Set([
 
 const DESTINATION_LAST_COMMANDS: ReadonlySet<string> = new Set(['cp', 'mv', 'install', 'ln']);
 
+const GIT_TAG_MUTATING_FLAGS: ReadonlySet<string> = new Set([
+  '-d',
+  '--delete',
+  '-a',
+  '--annotate',
+  '-s',
+  '--sign',
+  '-f',
+  '--force',
+  '-m',
+  '--message',
+  '-F',
+  '--file',
+  '-u',
+  '--local-user',
+  '--create-reflog',
+]);
+
+function hasEnvSplitString(tokens: readonly string[]): boolean {
+  return tokens.some(
+    (tok) =>
+      tok === '-S' ||
+      tok === '--split-string' ||
+      tok.startsWith('--split-string=') ||
+      /^-S\S/.test(tok),
+  );
+}
+
+async function isUnauditedInterpreterInvocation(
+  base: string,
+  tokens: readonly string[],
+  cwd: string,
+  realRepoRoot: string,
+): Promise<boolean> {
+  const isInterpreter =
+    NESTED_POSIX_SHELLS.has(base) ||
+    NESTED_PWSH_SHELLS.has(base) ||
+    INLINE_COMMAND_INTERPRETERS.has(base) ||
+    base === 'python' ||
+    base === 'python3';
+  if (!isInterpreter) {
+    return false;
+  }
+  if ((base === 'python' || base === 'python3') && isReadOnlyFilterCommand(tokens)) {
+    return false;
+  }
+  if (hasInlineCommandFlag(base, tokens)) {
+    return true;
+  }
+  const args = tokens.slice(1);
+  let script: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined || arg === '--') {
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      if (MUTATOR_VALUE_FLAGS.has(arg)) {
+        i += 1;
+      }
+      continue;
+    }
+    script = arg;
+    break;
+  }
+  if (script === undefined) {
+    return true;
+  }
+  if (base === 'node' && isCopilotDeliverDistBinToken(script)) {
+    return false;
+  }
+  const allowed =
+    base === 'node' ? ALLOWED_NODE_GATE_SCRIPTS : new Set(['scripts/verify.sh']);
+  return !isStrictRepoScript(cwd, realRepoRoot, script, allowed);
+}
+
 function requiresOutrightDeny(base: string, tokens: readonly string[]): boolean {
+  if (base === 'env' && hasEnvSplitString(tokens)) {
+    return true;
+  }
   if (hasInlineCommandFlag(base, tokens)) {
     return true;
   }
@@ -2827,6 +2898,9 @@ function requiresOutrightDeny(base: string, tokens: readonly string[]): boolean 
 
 function collectMutatorWriteTargets(base: string, tokens: readonly string[]): string[] {
   const args = tokens.slice(1);
+  if (base === 'dd') {
+    return args.filter((arg) => arg.startsWith('of=')).map((arg) => arg.slice(3));
+  }
   const targets: string[] = [];
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -2875,9 +2949,9 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
     if (last !== undefined) {
       targets.push(last);
     }
-    return targets;
+    return targets.filter((candidate) => !/^\d+$/.test(candidate));
   }
-  return [...targets, ...positionals];
+  return [...targets, ...positionals].filter((candidate) => !/^\d+$/.test(candidate));
 }
 
 function isRepoMutatingInvocation(base: string, tokens: readonly string[]): boolean {
@@ -2890,8 +2964,8 @@ function isRepoMutatingInvocation(base: string, tokens: readonly string[]): bool
   if (base === 'python' || base === 'python3') {
     return !isReadOnlyFilterCommand(tokens);
   }
-  if (base === 'xxd') {
-    return !isReadOnlyXxdInvocation(tokens);
+  if (base === 'xxd' || base === 'base64') {
+    return !isReadOnlyFilterCommand(tokens);
   }
   if (hasInlineCommandFlag(base, tokens)) {
     return true;
@@ -3542,6 +3616,13 @@ async function evaluateShellCommand(
       );
     }
 
+    if (pendingRepoWriteDeny === null) {
+      const preBase = extractCommandBasename(rawTokenValues[0] ?? '');
+      if (requiresOutrightDeny(preBase, rawTokenValues)) {
+        pendingRepoWriteDeny = `Blocked "${preBase}" inside a command that reads a protected path.`;
+      }
+    }
+
     if (dangerTokens.length === 0) {
       pipelineTouchesProtected = segment.pipesToNext ? pipelineTouchesProtected : false;
       continue;
@@ -4106,14 +4187,23 @@ async function evaluateShellCommand(
     }
 
     // 7b. When the command reads a protected path, no segment may write into the repository.
-    if (
-      pendingRepoWriteDeny === null &&
-      (isRepoMutatingInvocation(dangerBase, dangerTokens) ||
-        requiresOutrightDeny(dangerBase, dangerTokens))
-    ) {
-      if (requiresOutrightDeny(dangerBase, dangerTokens)) {
-        pendingRepoWriteDeny = `Blocked "${dangerBase}" inside a command that reads a protected path.`;
-      } else {
+    if (pendingRepoWriteDeny === null) {
+      const rawBase = extractCommandBasename(rawTokenValues[0] ?? '');
+      if (
+        requiresOutrightDeny(dangerBase, dangerTokens) ||
+        requiresOutrightDeny(rawBase, rawTokenValues)
+      ) {
+        pendingRepoWriteDeny = `Blocked "${rawBase}" inside a command that reads a protected path.`;
+      } else if (
+        await isUnauditedInterpreterInvocation(
+          dangerBase,
+          dangerTokens,
+          segmentCwd,
+          realRepoRoot,
+        )
+      ) {
+        pendingRepoWriteDeny = `Blocked "${dangerBase}" running an unaudited script inside a command that reads a protected path.`;
+      } else if (isRepoMutatingInvocation(dangerBase, dangerTokens)) {
         for (const candidate of collectMutatorWriteTargets(dangerBase, dangerTokens)) {
           const cleaned = stripShellPathPrefixes(candidate, segmentCwd);
           if (await isPathInsideRepo(segmentCwd, realRepoRoot, cleaned)) {
