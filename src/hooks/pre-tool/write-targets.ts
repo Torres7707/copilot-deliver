@@ -146,6 +146,7 @@ const MUTATOR_SPECS: ReadonlyMap<string, MutatorSpec> = new Map<string, MutatorS
 
 export const FILTER_LIKE_BASES: ReadonlySet<string> = new Set([
   ...READ_ONLY_FILTER_BASES,
+  'jq',
   'xxd',
   'base64',
 ]);

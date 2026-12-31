@@ -176,7 +176,6 @@ export const READ_ONLY_FILTER_BASES: ReadonlySet<string> = new Set([
   'uniq',
   'cut',
   'tr',
-  'jq',
   'echo',
   'printf',
   'column',
