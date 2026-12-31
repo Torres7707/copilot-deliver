@@ -2739,7 +2739,7 @@ const MUTATOR_SPECS: ReadonlyMap<string, MutatorSpec> = new Map<string, MutatorS
     mutatorSpec(
       ['--backup-dir'],
       ['-e', '--rsh', '--exclude', '--include', '--filter', '--chmod', '--owner', '--group', '--suffix'],
-      'last',
+      'all',
     ),
   ],
   ['sed', mutatorSpec([], [], 'all', true)],
@@ -3060,9 +3060,18 @@ function collectMutatorWriteTargets(base: string, tokens: readonly string[]): st
   }
   const targets: string[] = [];
   const positionals: string[] = [];
+  let afterDoubleDash = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === undefined || arg === '--') {
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (afterDoubleDash) {
+      positionals.push(arg);
       continue;
     }
     if (arg.startsWith('--')) {
@@ -3190,6 +3199,26 @@ async function targetsRepositoryPath(
     (await isPathInsideRepo(cwd, realRepoRoot, rawPath)) ||
     (await isPathInsideRepo(realCwd, realRepoRoot, rawPath))
   );
+}
+
+function collectMutatorDirectoryContext(base: string, tokens: readonly string[]): string | null {
+  if (base !== 'patch') {
+    return null;
+  }
+  const args = tokens.slice(1);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === '-d' || arg === '--directory') {
+      return args[i + 1] ?? null;
+    }
+    if (arg.startsWith('--directory=')) {
+      return arg.slice('--directory='.length);
+    }
+  }
+  return null;
 }
 
 async function findRepoWriteRedirectTarget(
@@ -4415,9 +4444,20 @@ async function evaluateShellCommand(
         ) {
           pendingRepoWriteDeny = `Blocked "${dangerBase}" with a writing script while the command reads a protected path.`;
         } else {
+          const directoryContext = collectMutatorDirectoryContext(dangerBase, dangerTokens);
+          let directoryCwd: string | null = null;
+          if (directoryContext !== null) {
+            directoryCwd = path.resolve(segmentCwd, stripShellPathPrefixes(directoryContext, segmentCwd));
+          }
           for (const candidate of collectMutatorWriteTargets(dangerBase, dangerTokens)) {
             const cleaned = stripShellPathPrefixes(candidate, segmentCwd);
-            if (await targetsRepositoryPath(segmentCwd, realCwd, realRepoRoot, cleaned)) {
+            const inDirectoryContext =
+              directoryCwd !== null &&
+              (await isPathInsideRepo(directoryCwd, realRepoRoot, cleaned));
+            if (
+              (await targetsRepositoryPath(segmentCwd, realCwd, realRepoRoot, cleaned)) ||
+              inDirectoryContext
+            ) {
               pendingRepoWriteDeny = `Blocked "${dangerBase}" writing into repository path "${cleaned}" while the command reads a protected path.`;
               break;
             }

@@ -1882,6 +1882,9 @@ describe('hooks', () => {
       "cat " + spec + " && rsync -a -e \"sh -c 'cp /tmp/a src/x'\" /tmp/a/ /tmp/b/",
       'cat ' + spec + ' && rmdir --ignore-fail-on-non-empty src',
       'cat ' + spec + ' && chown -R u src/x',
+      // Codex review round 8 regressions (must stay denied)
+      'cat ' + spec + ' && cp /tmp/a -- -victim',
+      'cat ' + spec + ' && rsync --remove-source-files src/x /tmp/dest/',
     ];
 
     for (const command of deniedCommands) {
