@@ -23,8 +23,10 @@ import {
   skipGlobalPmFlags,
 } from './delivery-policy.js';
 import {
+  checkAllowedNewE2eGitAddPath,
   checkDangerousGitCommand,
-  isAllowedNewE2eGitAddPath,
+  formatBlockedCheckoutOrSwitchReason,
+  parseGitAddArgs,
   parseGitCommitFlags,
   parseGitInvocation,
 } from './git-policy.js';
@@ -750,8 +752,14 @@ async function evaluateGitGuards(
     for (const dir of parsedGit.cdArgs) {
       gitCwd = path.resolve(gitCwd, dir);
     }
+    if (parsedGit.subcommand === 'checkout' || parsedGit.subcommand === 'switch') {
+      if (!(await isPathInsideRepo(segmentCwd, ctx.realRepoRoot, '.'))) {
+        return toResult('deny', formatBlockedCheckoutOrSwitchReason(parsedGit.subcommand));
+      }
+    }
     if (parsedGit.subcommand === 'add' || parsedGit.subcommand === 'commit') {
       let pathspecs: string[];
+      let dryRun = false;
       if (parsedGit.subcommand === 'commit') {
         const commitFlags = parseGitCommitFlags(parsedGit.args);
         if (commitFlags.hasAll) {
@@ -761,43 +769,17 @@ async function evaluateGitGuards(
           return toResult('deny', 'Blocked "git commit --pathspec-from-file" inside agent tool execution.');
         }
         pathspecs = commitFlags.pathspecs;
+        dryRun = false;
       } else {
-        const list: string[] = [];
-        let afterDoubleDash = false;
-        for (const arg of parsedGit.args) {
-          if (afterDoubleDash) {
-            list.push(arg);
-            continue;
-          }
-          if (arg === '--') {
-            afterDoubleDash = true;
-            continue;
-          }
-          if (
-            arg === '-A' ||
-            arg === '--all' ||
-            arg === '-u' ||
-            arg === '--update' ||
-            arg === '-p' ||
-            arg === '--patch' ||
-            arg === '-i' ||
-            arg === '--interactive' ||
-            arg === '-e' ||
-            arg === '--edit' ||
-            arg === '--pathspec-from-file' ||
-            arg.startsWith('--pathspec-from-file=')
-          ) {
-            return toResult('deny', `Blocked "git add ${arg}" inside agent tool execution.`);
-          }
-          if (arg.startsWith('-') && !arg.startsWith('--') && /[Aupie]/.test(arg.slice(1))) {
-            return toResult('deny', `Blocked "git add ${arg}" inside agent tool execution.`);
-          }
-          if (arg.startsWith('-')) {
-            continue;
-          }
-          list.push(arg);
+        const addArgs = parseGitAddArgs(parsedGit.args);
+        if (addArgs.blockedFlag !== null) {
+          return toResult(
+            'deny',
+            `Blocked "git add ${addArgs.blockedFlag}" inside agent tool execution.`,
+          );
         }
-        pathspecs = list;
+        pathspecs = addArgs.pathspecs;
+        dryRun = addArgs.dryRun;
       }
       for (const target of pathspecs) {
         if (
@@ -821,13 +803,26 @@ async function evaluateGitGuards(
           ctx.protectedAncestors,
         );
         if (matched) {
-          const allowed = await isAllowedNewE2eGitAddPath({
+          const check = await checkAllowedNewE2eGitAddPath({
             gitCwd,
             realRepoRoot: ctx.realRepoRoot,
             target,
             protectedPaths: ctx.protectedPaths,
+            dryRun,
           });
-          if (!allowed) {
+          if (!check.allowed) {
+            if (check.reason === 'not-on-disk') {
+              return toResult(
+                'deny',
+                `Blocked "git ${parsedGit.subcommand}" targeting "${target}": file does not exist on disk yet (create the new tests/e2e/ test file first, or use "git add --dry-run" to probe; staging deletions or modifying tests that already exist on the base ref is blocked).`,
+              );
+            }
+            if (check.reason === 'exists-at-base') {
+              return toResult(
+                'deny',
+                `Blocked "git ${parsedGit.subcommand}" targeting existing protected test "${target}" (matched "${matched}"; modifying or deleting tests that already exist on the base ref is blocked).`,
+              );
+            }
             return toResult(
               'deny',
               `Blocked "git ${parsedGit.subcommand}" targeting protected path or ancestor "${target}" (matched "${matched}").`,

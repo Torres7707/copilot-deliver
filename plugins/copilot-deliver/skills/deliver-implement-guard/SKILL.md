@@ -8,6 +8,8 @@ description: Implement features with outer AC acceptance tests, inner vertical-s
 Use this skill after Stage 0 reports `clear` and the contract is frozen.
 
 ## Outer & Inner Loop
+- **Branch from `HEAD`**: if still on `main`, create a new delivery branch from `HEAD` with `git switch -c feat/<slug>` or `git checkout -b feat/<slug>` (switching to an existing branch, passing a start-point, or restoring files is blocked by `preToolUse`).
+- **Stage new `tests/e2e/` tests**: create the new test file on disk first, then stage it with `git add <path>` (use `git add --dry-run <path>` to probe before creation; modifying or deleting tests that already exist on the base ref is blocked).
 1. **Outer acceptance tests (`AC-1..N`)**: Write failing acceptance tests covering every `AC-N` requirement before changing production code. Confirm each test fails for the right behavioral reason, then record:
    `copilot-deliver checkpoint --run <runId> --stage 1 --status done --summary "<tests added>"`
 2. **Inner vertical-slice TDD**: Implement one slice at a time (one failing test, minimal production code to pass, keep changes narrow). Do not batch speculative abstractions.

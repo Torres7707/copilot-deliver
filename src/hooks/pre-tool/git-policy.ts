@@ -54,12 +54,14 @@ interface ParsedGitInvocation {
   cdArgs: string[];
   hasUnsafeGlobalConfig: boolean;
   unsafeConfigReason: string | null;
+  hasRepoOverrideFlags: boolean;
 }
 
 export function parseGitInvocation(tokens: readonly string[]): ParsedGitInvocation {
   const cdArgs: string[] = [];
   let hasUnsafeGlobalConfig = false;
   let unsafeConfigReason: string | null = null;
+  let hasRepoOverrideFlags = false;
   let idx = 1;
 
   while (idx < tokens.length) {
@@ -111,6 +113,7 @@ export function parseGitInvocation(tokens: readonly string[]): ParsedGitInvocati
       continue;
     }
     if (tok === '--git-dir' || tok === '--work-tree' || tok === '--namespace' || tok === '--super-prefix') {
+      hasRepoOverrideFlags = true;
       idx += 2;
       continue;
     }
@@ -118,7 +121,13 @@ export function parseGitInvocation(tokens: readonly string[]): ParsedGitInvocati
       tok.startsWith('--git-dir=') ||
       tok.startsWith('--work-tree=') ||
       tok.startsWith('--namespace=') ||
-      tok.startsWith('--super-prefix=') ||
+      tok.startsWith('--super-prefix=')
+    ) {
+      hasRepoOverrideFlags = true;
+      idx += 1;
+      continue;
+    }
+    if (
       tok === '--no-pager' ||
       tok === '-P' ||
       tok === '--literal-pathspecs' ||
@@ -128,6 +137,9 @@ export function parseGitInvocation(tokens: readonly string[]): ParsedGitInvocati
       tok === '--no-replace-objects' ||
       tok === '--bare'
     ) {
+      if (tok === '--bare') {
+        hasRepoOverrideFlags = true;
+      }
       idx += 1;
       continue;
     }
@@ -143,6 +155,7 @@ export function parseGitInvocation(tokens: readonly string[]): ParsedGitInvocati
     cdArgs,
     hasUnsafeGlobalConfig,
     unsafeConfigReason,
+    hasRepoOverrideFlags,
   };
 }
 
@@ -214,6 +227,64 @@ export function parseGitCommitFlags(args: readonly string[]): {
   }
 
   return { hasNoVerify, hasPathspecFromFile, hasAll, pathspecs };
+}
+
+export function parseGitAddArgs(args: readonly string[]): {
+  blockedFlag: string | null;
+  dryRun: boolean;
+  pathspecs: string[];
+} {
+  let afterDoubleDash = false;
+  let dryRun = false;
+  const pathspecs: string[] = [];
+
+  for (const arg of args) {
+    if (afterDoubleDash) {
+      pathspecs.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (
+      arg === '-A' ||
+      arg === '--all' ||
+      arg === '-u' ||
+      arg === '--update' ||
+      arg === '-p' ||
+      arg === '--patch' ||
+      arg === '-i' ||
+      arg === '--interactive' ||
+      arg === '-e' ||
+      arg === '--edit' ||
+      arg === '--pathspec-from-file' ||
+      arg.startsWith('--pathspec-from-file=')
+    ) {
+      return { blockedFlag: arg, dryRun, pathspecs };
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && /[Aupie]/.test(arg.slice(1))) {
+      return { blockedFlag: arg, dryRun, pathspecs };
+    }
+    if (arg === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (arg === '--no-dry-run') {
+      dryRun = false;
+      continue;
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.slice(1).includes('n')) {
+      dryRun = true;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      continue;
+    }
+    pathspecs.push(arg);
+  }
+
+  return { blockedFlag: null, dryRun, pathspecs };
 }
 
 export function isReadOnlyGitConfig(args: readonly string[]): boolean {
@@ -316,6 +387,87 @@ export function hasGitBranchMutatingFlags(args: readonly string[]): boolean {
   return false;
 }
 
+const NEW_BRANCH_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+
+function isValidNewBranchName(branchName: string): boolean {
+  if (!NEW_BRANCH_NAME_REGEX.test(branchName)) {
+    return false;
+  }
+  if (
+    branchName.includes('..') ||
+    branchName.includes('//') ||
+    branchName.includes('/.')
+  ) {
+    return false;
+  }
+  if (branchName.endsWith('/') || branchName.endsWith('.')) {
+    return false;
+  }
+  if (branchName.split('/').some((segment) => segment.toLowerCase().endsWith('.lock'))) {
+    return false;
+  }
+  const lower = branchName.toLowerCase();
+  return lower !== 'main' && lower !== 'master' && lower !== 'head';
+}
+
+export function isSafeNewBranchFromHead(subcommand: string, args: readonly string[]): boolean {
+  if (subcommand !== 'checkout' && subcommand !== 'switch') {
+    return false;
+  }
+  let branchName: string | null = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) {
+      return false;
+    }
+    if (arg === '-q' || arg === '--quiet') {
+      continue;
+    }
+    if (arg === '--') {
+      return false;
+    }
+    if (subcommand === 'checkout' && arg === '-b') {
+      if (branchName !== null) {
+        return false;
+      }
+      const next = args[i + 1];
+      if (next === undefined) {
+        return false;
+      }
+      branchName = next;
+      i += 1;
+      continue;
+    }
+    if (subcommand === 'switch') {
+      if (arg === '-c' || arg === '--create') {
+        if (branchName !== null) {
+          return false;
+        }
+        const next = args[i + 1];
+        if (next === undefined) {
+          return false;
+        }
+        branchName = next;
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith('--create=')) {
+        if (branchName !== null) {
+          return false;
+        }
+        branchName = arg.slice('--create='.length);
+        continue;
+      }
+    }
+    return false;
+  }
+  return branchName !== null && isValidNewBranchName(branchName);
+}
+
+export function formatBlockedCheckoutOrSwitchReason(subcommand: 'checkout' | 'switch'): string {
+  return `Blocked mutating "git ${subcommand}" inside agent tool execution (switching branches, passing a start-point, or restoring files is disallowed; only creating a new branch from HEAD with "git checkout -b <new-branch>" or "git switch -c <new-branch>" is allowed).`;
+}
+
 export function checkDangerousGitCommand(tokens: readonly string[]): string | null {
   let gitIndex = -1;
   for (let i = 0; i < tokens.length; i += 1) {
@@ -340,6 +492,16 @@ export function checkDangerousGitCommand(tokens: readonly string[]): string | nu
   }
   if (subcommand.includes('$') || subcommand.includes('`')) {
     return 'Blocked "git" with dynamic variable or substitution subcommand inside agent tool execution.';
+  }
+  if (subcommand === 'checkout' || subcommand === 'switch') {
+    if (
+      parsed.cdArgs.length === 0 &&
+      !parsed.hasRepoOverrideFlags &&
+      isSafeNewBranchFromHead(subcommand, args)
+    ) {
+      return null;
+    }
+    return formatBlockedCheckoutOrSwitchReason(subcommand);
   }
   if (
     GIT_MUTATING_SUBCOMMANDS.has(subcommand) &&
@@ -389,29 +551,39 @@ export function checkDangerousGitCommand(tokens: readonly string[]): string | nu
   return null;
 }
 
-export async function isAllowedNewE2eGitAddPath(params: {
+export async function checkAllowedNewE2eGitAddPath(params: {
   gitCwd: string;
   realRepoRoot: string;
   target: string;
   protectedPaths: readonly string[];
-}): Promise<boolean> {
-  const { gitCwd, realRepoRoot, target, protectedPaths } = params;
+  dryRun?: boolean;
+}): Promise<{ allowed: boolean; reason?: 'not-on-disk' | 'exists-at-base' | 'other' }> {
+  const { gitCwd, realRepoRoot, target, protectedPaths, dryRun } = params;
   const decoded = decodeCandidatePath(target);
   if (decoded.length === 0 || decoded.startsWith(':') || GLOB_OR_MAGIC_PATH_REGEX.test(decoded)) {
-    return false;
+    return { allowed: false, reason: 'other' };
   }
 
   const abs = path.isAbsolute(decoded)
     ? path.resolve(decoded)
     : path.resolve(gitCwd, decoded);
+  let existsOnDisk = false;
   try {
     const stat = await lstat(abs);
     if (stat.isSymbolicLink() || !stat.isFile()) {
-      return false;
+      return { allowed: false, reason: 'other' };
     }
-  } catch {
-    // The allowance covers staging a newly created acceptance test, never staging its deletion.
-    return false;
+    existsOnDisk = true;
+  } catch (err) {
+    if (
+      typeof err !== 'object' ||
+      err === null ||
+      !('code' in err) ||
+      err.code !== 'ENOENT'
+    ) {
+      return { allowed: false, reason: 'other' };
+    }
+    existsOnDisk = false;
   }
 
   const resolvedAbs = await resolveWithExistingParent(abs);
@@ -422,28 +594,28 @@ export async function isAllowedNewE2eGitAddPath(params: {
     relRaw.startsWith('../') ||
     path.isAbsolute(relRaw)
   ) {
-    return false;
+    return { allowed: false, reason: 'other' };
   }
   const relPath = normalizeRepoPath(relRaw);
   if (relPath.length === 0) {
-    return false;
+    return { allowed: false, reason: 'other' };
   }
 
   if (!matchesPathPattern(relPath, 'tests/e2e/') || !isTestFile(relPath)) {
-    return false;
+    return { allowed: false, reason: 'other' };
   }
 
   const matchedPatterns = protectedPaths.filter((pattern) =>
     matchesPathPattern(relPath, pattern),
   );
   if (matchedPatterns.length === 0 || !matchedPatterns.every((p) => isE2eDirectoryPattern(p))) {
-    return false;
+    return { allowed: false, reason: 'other' };
   }
   const rawCandidates = await toRepoRelativeCandidates(gitCwd, realRepoRoot, target);
   for (const candidate of rawCandidates) {
     for (const pattern of protectedPaths) {
       if (matchesPathPattern(candidate, pattern) && !isE2eDirectoryPattern(pattern)) {
-        return false;
+        return { allowed: false, reason: 'other' };
       }
     }
   }
@@ -458,11 +630,28 @@ export async function isAllowedNewE2eGitAddPath(params: {
     const comparisonRef = baseRef ?? 'HEAD';
     const existingAtBase = await git.getFileAtRef(realRepoRoot, comparisonRef, relPath);
     if (existingAtBase !== null) {
-      return false;
+      return { allowed: false, reason: 'exists-at-base' };
     }
   }
 
-  return true;
+  if (!existsOnDisk) {
+    if (dryRun === true) {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: 'not-on-disk' };
+  }
+
+  return { allowed: true };
+}
+
+export async function isAllowedNewE2eGitAddPath(params: {
+  gitCwd: string;
+  realRepoRoot: string;
+  target: string;
+  protectedPaths: readonly string[];
+  dryRun?: boolean;
+}): Promise<boolean> {
+  return (await checkAllowedNewE2eGitAddPath(params)).allowed;
 }
 
 /**
