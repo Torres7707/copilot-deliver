@@ -102,6 +102,151 @@ describe('diagnostic redaction helpers', () => {
     expect(redactInlineSecrets('leaked npm_runtime_secret_9012')).toBe('leaked [REDACTED]');
   });
 
+  it('redacts JSON and colon-form secrets plus embedded patches and serialized tool fields', async () => {
+    expect(
+      redactInlineSecrets(
+        '{"API_TOKEN":"json-token-secret","password": "json-pass-secret","COPILOT_DELIVER_DENY_WEBHOOK":"https://json-hook.example/secret"}',
+      ),
+    ).toBe(
+      '{"API_TOKEN":"[REDACTED]","password": "[REDACTED]","COPILOT_DELIVER_DENY_WEBHOOK":"[REDACTED]"}',
+    );
+    expect(redactInlineSecrets("{'API_TOKEN':'single-quoted-secret'}")).toBe(
+      "{'API_TOKEN':'[REDACTED]'}",
+    );
+    expect(redactInlineSecrets('{"nested":{"token":"nested-secret-value"}}')).toBe(
+      '{"nested":{"token":"[REDACTED]"}}',
+    );
+
+    expect(redactInlineSecrets('API_KEY: colon-secret')).toBe('API_KEY: [REDACTED]');
+    expect(redactInlineSecrets('X-Auth-Token: header-secret')).toBe(
+      'X-Auth-Token: [REDACTED]',
+    );
+    expect(redactInlineSecrets('password: mypass')).toBe('password: [REDACTED]');
+    expect(
+      redactInlineSecrets('COPILOT_DELIVER_DENY_WEBHOOK: https://colon-hook.example/secret'),
+    ).toBe('COPILOT_DELIVER_DENY_WEBHOOK: [REDACTED]');
+    expect(
+      redactInlineSecrets('curl -H "Authorization: Bearer secret-jwt-123" http://127.0.0.1:9/x'),
+    ).toBe('curl -H "Authorization: Bearer [REDACTED]" http://127.0.0.1:9/x');
+
+    const codexPatch =
+      '*** Begin Patch\n*** Update File: tests/e2e/x.spec.ts\n@@\n-const token = "PATCH_SECRET_OLD";\n+const token = "PATCH_SECRET_NEW";\n*** End Patch';
+    const unifiedDiff =
+      'diff --git a/src/app.ts b/src/app.ts\nindex 1111111..2222222 100644\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,2 +1,2 @@\n-const oldDiffValue = "DIFF_SECRET_OLD";\n+const newDiffValue = "DIFF_SECRET_NEW";';
+    const serialized = `tool error: ${JSON.stringify({
+      old_str: 'OLD_STR_SECRET',
+      new_str: 'NEW_STR_SECRET',
+      patch: 'PATCH_FIELD_SECRET',
+      diff: 'DIFF_FIELD_SECRET',
+      rawPatch: 'RAW_PATCH_SECRET',
+      toolArgs: { path: 'README.md' },
+      tool_args: JSON.stringify({ x: 1 }),
+      fileContent: 'FILE_CONTENT_SECRET',
+    })}`;
+    const colonTool =
+      'old_str: OLD_COLON_SECRET new_str: NEW_COLON_SECRET patch: PATCH_COLON_SECRET rawPatch: RAW_PATCH_COLON_SECRET toolArgs: TOOL_ARGS_COLON_SECRET tool_args: TOOL_ARGS_SNAKE_SECRET fileContent: FILE_CONTENT_COLON_SECRET';
+    const combined = redactSecrets(`${codexPatch}\n${unifiedDiff}\n${serialized}\n${colonTool}`);
+    expect(combined).toContain('[redacted: patch content]');
+    expect(combined).toContain('[redacted: diff content]');
+    for (const leaked of [
+      'PATCH_SECRET_OLD',
+      'PATCH_SECRET_NEW',
+      'DIFF_SECRET_OLD',
+      'DIFF_SECRET_NEW',
+      'OLD_STR_SECRET',
+      'NEW_STR_SECRET',
+      'PATCH_FIELD_SECRET',
+      'DIFF_FIELD_SECRET',
+      'RAW_PATCH_SECRET',
+      'FILE_CONTENT_SECRET',
+      'OLD_COLON_SECRET',
+      'NEW_COLON_SECRET',
+      'PATCH_COLON_SECRET',
+      'RAW_PATCH_COLON_SECRET',
+      'TOOL_ARGS_COLON_SECRET',
+      'TOOL_ARGS_SNAKE_SECRET',
+      'FILE_CONTENT_COLON_SECRET',
+      '*** Begin Patch',
+      '*** End Patch',
+      'diff --git',
+    ]) {
+      expect(combined).not.toContain(leaked);
+    }
+    expect(combined).not.toContain('README.md');
+    expect(combined).toContain('old_str');
+    expect(combined).toContain('new_str');
+    expect(redactSecrets('cat .env.example')).toContain('.env.example');
+    expect(redactSecrets('cat /secret-dir/.env.example')).toBe('cat .env.example');
+
+    // Relevant strings persisted to either JSONL stream must be fully redacted.
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    const jsonSecret = 'JSON_API_SECRET_VALUE';
+    const jsonConfig = `{"API_TOKEN":"${jsonSecret}","password": "JSON_PASSWORD_VALUE","X-Auth-Token": "JSON_AUTH_TOKEN_VALUE"}`;
+    const colonSecrets =
+      'API_KEY: COLON_API_SECRET X-Auth-Token: COLON_AUTH_SECRET password: COLON_PASS_SECRET';
+    const embedded = `${codexPatch}\n${unifiedDiff}\n${serialized}\n${colonTool}`;
+    await recordDiagnosticEvent({
+      cwd: repo,
+      level: 'error',
+      event: 'cli.error',
+      command: 'run',
+      summary: jsonConfig,
+      error: `${colonSecrets}\n${embedded}`,
+    });
+    const cliRaw = await readFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'cli.jsonl'),
+      'utf8',
+    );
+    const errorRaw = await readFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      'utf8',
+    );
+    for (const raw of [cliRaw, errorRaw]) {
+      for (const leaked of [
+        jsonSecret,
+        'JSON_PASSWORD_VALUE',
+        'JSON_AUTH_TOKEN_VALUE',
+        'COLON_API_SECRET',
+        'COLON_AUTH_SECRET',
+        'COLON_PASS_SECRET',
+        'PATCH_SECRET_OLD',
+        'PATCH_SECRET_NEW',
+        'DIFF_SECRET_OLD',
+        'DIFF_SECRET_NEW',
+        'OLD_STR_SECRET',
+        'NEW_STR_SECRET',
+        'PATCH_FIELD_SECRET',
+        'DIFF_FIELD_SECRET',
+        'RAW_PATCH_SECRET',
+        'FILE_CONTENT_SECRET',
+        'OLD_COLON_SECRET',
+        'NEW_COLON_SECRET',
+        'PATCH_COLON_SECRET',
+        'RAW_PATCH_COLON_SECRET',
+        'TOOL_ARGS_COLON_SECRET',
+        'TOOL_ARGS_SNAKE_SECRET',
+        'FILE_CONTENT_COLON_SECRET',
+        '*** Begin Patch',
+        '*** End Patch',
+        'diff --git',
+      ]) {
+        expect(raw).not.toContain(leaked);
+      }
+    }
+    expect(cliRaw).toContain('[redacted: patch content]');
+    expect(cliRaw).toContain('[redacted: diff content]');
+    expect(cliRaw).toContain('[REDACTED]');
+  });
+
+  it('keeps env path redaction linear on adversarial pathological input', () => {
+    const pathological = `/.env.a${'/'.repeat(5000)}x`;
+    const started = Date.now();
+    const sanitized = redactEnvDirectoryPrefixes(pathological);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(sanitized).toContain('[redacted: secret .env path]');
+  });
+
   it('sanitizes env paths and directory prefixes while preserving .env.example', () => {
     expect(sanitizeEnvPath('/secret-dir/.env.production')).toBe('.env.production');
     expect(sanitizeEnvPath('file:///secret-dir/.env.local')).toBe('.env.local');

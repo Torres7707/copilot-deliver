@@ -10,6 +10,28 @@ const BEARER_TOKEN_REGEX =
   /(\bBearer\s+)(?:"(?:\\.|[^"\\])*"|'(?:[^']*)'|[^\s;&|"'`]+)/gi;
 const BASIC_AUTH_REGEX =
   /(\bBasic\s+)(?:"(?:\\.|[^"\\])*"|'(?:[^']*)'|[^\s;&|"'`]+)/gi;
+const JSON_QUOTED_SECRET_VALUE_REGEX =
+  /(["'])(\s*[A-Za-z0-9_.-]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|AUTH|COOKIE|CREDENTIAL|WEBHOOK)[A-Za-z0-9_.-]*\s*)\1(\s*:\s*)(["'])(\\.|(?!\4).)*\4/gi;
+const COLON_SECRET_ASSIGNMENT_REGEX =
+  /(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|AUTH|COOKIE|CREDENTIAL)[A-Za-z0-9_.-]*\s*:\s*(?!Bearer\b|Basic\b|\[REDACTED\]))(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|[^\s;&|"'`,}\]]+)/gi;
+const AUTHORIZATION_BEARER_COLON_REGEX =
+  /(\bAuthorization\s*:\s*Bearer\s+)(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|[^\s;&|"'`,}\]]+)/gi;
+const AUTHORIZATION_BASIC_COLON_REGEX =
+  /(\bAuthorization\s*:\s*Basic\s+)(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|[^\s;&|"'`,}\]]+)/gi;
+const COLON_DENY_WEBHOOK_ASSIGNMENT_REGEX =
+  /(\bCOPILOT_DELIVER_DENY_WEBHOOK\s*:\s*(?!Bearer\b|Basic\b|\[REDACTED\]))(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|[^\s;&|"'`,}\]]+)/gi;
+const JSON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX =
+  /(["'])(\s*(?:old_str|new_str|patch|diff|rawPatch|toolArgs|tool_args|content|fileContent)\s*)\1(\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:[^'\n\r]*)'|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}|\[[^\]]*\])/gi;
+const COLON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX =
+  /(\b(?:old_str|new_str|patch|diff|rawPatch|toolArgs|tool_args|content|fileContent)\s*:\s*(?!(?:\[REDACTED\]|\[redacted: patch content\]|\[redacted: diff content\])))(?:"(?:\\.|[^"\\\n])*"|\{[^{}]*\}|\[[^\]]*\]|[^\s;&|"'`,}\]]+)/gi;
+const EQUALS_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX =
+  /(\b(?:old_str|new_str|patch|diff|rawPatch|toolArgs|tool_args|content|fileContent)\s*=\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:[^'\n\r])*'|\{[^{}]*\}|\[[^\]]*\]|[^\s;&|"'`}\]]+)/gi;
+const CODEX_PATCH_BLOCK_REGEX =
+  /\*\*\* Begin Patch[\s\S]*?\*\*\* End Patch/g;
+const CODEX_PATCH_OPEN_REGEX = /\*\*\* Begin Patch[\s\S]*/g;
+const UNIFIED_DIFF_REGEX = /^[ \t]*diff --git [^\n]*(?:\n[^\n]*)*/gm;
+const UNIFIED_DIFF_PROSE_LINE_REGEX = /^[ \t]*(?:[A-Za-z][A-Za-z0-9 _-]*:|[A-Za-z][A-Za-z0-9 _-]*$)/;
+const HUNK_DIFF_REGEX = /^@@ [^\n]*\n(?:[+\- ][^\n]*(?:\n|$))*/gm;
 
 const RUNTIME_SECRET_ENV_KEYS = [
   'COPILOT_DELIVER_DENY_WEBHOOK',
@@ -19,11 +41,8 @@ const RUNTIME_SECRET_ENV_KEYS = [
 ] as const;
 
 const SAFE_ENV_BASENAME_REGEX = /^\.env(?:\.(?:\*|[A-Za-z0-9._-]+))?$/i;
-const ENV_DIRECTORY_PREFIX_REGEX = /(?:[^\s"'`()]*[\\/])+(\.env(?:\*|\.[A-Za-z0-9._*-]+)?)/gi;
 const QUOTED_ENV_PATH_REGEX =
   /(["'])(?:[^"'\r\n]*[\\/])+(\.env(?:\*|\.[A-Za-z0-9._*-]+)?)\1/gi;
-const WEIRD_ENV_PATH_REGEX =
-  /(?:[^\s"'`()]*[\\/])*\.env(?:\.[A-Za-z0-9._*-]+)?(?:[\\/][^\s"'`()]+)+/gi;
 
 const POSIX_HOME_REGEX = /\/(?:Users|home)\/([^/\s"'`<>|]+)((?:\/[^\s"'`<>|]*)?)/g;
 const WINDOWS_HOME_REGEX =
@@ -64,10 +83,92 @@ function scrubRuntimeSecretValues(value: string): string {
   return result;
 }
 
+function redactPatchAndDiffBodies(value: string): string {
+  let result = value.replace(CODEX_PATCH_BLOCK_REGEX, '[redacted: patch content]');
+  result = result.replace(CODEX_PATCH_OPEN_REGEX, '[redacted: patch content]');
+  result = result.replace(UNIFIED_DIFF_REGEX, (match) => {
+    const lines = match.split(/\r?\n/);
+    let cutIndex = lines.length;
+    for (let index = 1; index < lines.length; index += 1) {
+      const line = lines[index] ?? '';
+      if (line.trim().length === 0) {
+        cutIndex = index;
+        break;
+      }
+      if (UNIFIED_DIFF_PROSE_LINE_REGEX.test(line) && /\{[^}]*"[A-Za-z0-9_-]+"\s*:/.test(line)) {
+        cutIndex = index;
+        break;
+      }
+    }
+    const trailing = lines.slice(cutIndex);
+    const prefix = '[redacted: diff content]';
+    if (trailing.length === 0) {
+      return prefix;
+    }
+    return `${prefix}\n${trailing.join('\n')}`;
+  });
+  result = result.replace(HUNK_DIFF_REGEX, (match) => {
+    const lines = match.split(/\r?\n/);
+    const hasDiffLines = lines.some(
+      (line) => line.startsWith('+') || line.startsWith('-'),
+    );
+    const hasHunkHeader = lines.some((line) => line.startsWith('@@ '));
+    if (!hasHunkHeader || !hasDiffLines) {
+      return match;
+    }
+    const header = lines.find((line) => line.startsWith('@@ '));
+    return header ? `${header} [redacted: diff content]` : '[redacted: diff content]';
+  });
+  return result;
+}
+
+function redactSerializedDiagnosticFields(value: string): string {
+  const result = value
+    .replace(
+      JSON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX,
+      (_match, quote: string, key: string, colon: string) =>
+        `${quote}${key}${quote}${colon}"[REDACTED]"`,
+    )
+    .replace(EQUALS_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX, '$1[REDACTED]')
+    .replace(COLON_FORBIDDEN_DIAGNOSTIC_FIELD_REGEX, '$1[REDACTED]');
+  return result;
+}
+
+const jsonQuotedReplace = (
+  _match: string,
+  quote: string,
+  key: string,
+  colon: string,
+  valueQuote: string,
+): string => `${quote}${key}${quote}${colon}${valueQuote}[REDACTED]${valueQuote}`;
+
+function redactJsonSecretValues(value: string): string {
+  let result = value
+    .replace(JSON_QUOTED_SECRET_VALUE_REGEX, jsonQuotedReplace);
+  // Nested serialized JSON payloads such as "{\"API_TOKEN\":\"secret\"}".
+  const escapedSecretRegex = /(\{)((?:\\.|[^{}"\\])*)"([A-Za-z0-9_.-]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|AUTH|COOKIE|CREDENTIAL|WEBHOOK)[A-Za-z0-9_.-]*)"(\s*:\s*)"((?:\\.|[^"\\])*)"/gi;
+  result = result.replace(
+    escapedSecretRegex,
+    (_match, open: string, prefix: string, key: string, colon: string) =>
+      `${open}${prefix}"${key}"${colon}"[REDACTED]"`,
+  );
+  return result;
+}
+
 export function redactInlineSecrets(value: string): string {
-  const redacted = value
+  let redacted = redactPatchAndDiffBodies(value);
+  redacted = redactSerializedDiagnosticFields(redacted);
+  redacted = redacted
+    .replace(JSON_QUOTED_SECRET_VALUE_REGEX, jsonQuotedReplace)
     .replace(INLINE_SECRET_ASSIGNMENT_REGEX, '$1[REDACTED]')
-    .replace(DENY_WEBHOOK_ASSIGNMENT_REGEX, '$1[REDACTED]')
+    .replace(DENY_WEBHOOK_ASSIGNMENT_REGEX, '$1[REDACTED]');
+  // Handle escaped JSON payloads by unwrapping if the whole value is a quoted JSON string.
+  redacted = redactJsonSecretValues(redacted);
+  redacted = redacted
+    .replace(COLON_DENY_WEBHOOK_ASSIGNMENT_REGEX, '$1[REDACTED]')
+    .replace(AUTHORIZATION_BEARER_COLON_REGEX, '$1[REDACTED]')
+    .replace(AUTHORIZATION_BASIC_COLON_REGEX, '$1[REDACTED]')
+    .replace(COLON_SECRET_ASSIGNMENT_REGEX, '$1[REDACTED]')
     .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]')
     .replace(BASIC_AUTH_REGEX, '$1[REDACTED]');
   return scrubRuntimeSecretValues(redacted);
@@ -103,20 +204,76 @@ export function sanitizeEnvPath(rawPath: string): string {
   return sanitizeEnvBasename(basename);
 }
 
+function isEnvTokenBoundary(ch: string): boolean {
+  return ch.length === 0 || /[\s"'`()]/.test(ch);
+}
+
+function sanitizeEnvDirectoryTokens(text: string): string {
+  let result = '';
+  let index = 0;
+  while (index < text.length) {
+    const start = text.charAt(index);
+    if (isEnvTokenBoundary(start) || start === ';' || start === '&' || start === '|' || start === ',' || start === ':') {
+      result += start;
+      index += 1;
+      continue;
+    }
+    // Consume a token containing path separators until whitespace or shell punctuation.
+    let end = index;
+    while (end < text.length) {
+      const ch = text.charAt(end);
+      if (isEnvTokenBoundary(ch) || ch === ';' || ch === '&' || ch === '|' || ch === ',' || ch === ':') {
+        break;
+      }
+      end += 1;
+    }
+    const token = text.slice(index, end);
+    const normalized = token.replaceAll('\\', '/');
+    const segments = normalized.split('/');
+    const envSegmentIndex = segments.findIndex((segment) =>
+      /^\.env(?:\*|\.[A-Za-z0-9._*-]+)?$/i.test(segment),
+    );
+    if (envSegmentIndex === -1) {
+      result += token;
+    } else {
+      const envName = segments[envSegmentIndex] ?? '.env';
+      const hasPrefix = envSegmentIndex > 0;
+      // Preserve a safe `.env.example` reference exactly as before.
+      if (/^\.env\.example$/i.test(envName) && segments.length === envSegmentIndex + 1) {
+        result += segments.slice(envSegmentIndex).join('/');
+      } else {
+        const envPartSanitized = sanitizeEnvBasename(envName);
+        if (!hasPrefix) {
+          result += envPartSanitized;
+          const rest = segments.slice(1).join('/');
+          if (rest.length > 0) {
+            result += '/' + rest;
+          } else if (normalized.endsWith('/')) {
+            result += '/';
+          }
+        } else {
+          const rest = segments.slice(envSegmentIndex + 1).join('/');
+          const hasTrailingSlash = normalized.endsWith('/');
+          if (rest.length > 0 || hasTrailingSlash) {
+            result += '[redacted: secret .env path]';
+          } else {
+            result += envPartSanitized;
+          }
+        }
+      }
+    }
+    index = end;
+  }
+  return result;
+}
+
 export function redactEnvDirectoryPrefixes(text: string): string {
   const withoutQuotedPrefixes = text.replace(
     QUOTED_ENV_PATH_REGEX,
     (_match, quote: string, basename: string) =>
       `${quote}${sanitizeEnvBasename(basename)}${quote}`,
   );
-  const withoutPrefixes = withoutQuotedPrefixes.replace(
-    ENV_DIRECTORY_PREFIX_REGEX,
-    (_match, basename: string) => sanitizeEnvBasename(basename),
-  );
-  return withoutPrefixes.replace(
-    WEIRD_ENV_PATH_REGEX,
-    '[redacted: secret .env path]',
-  );
+  return sanitizeEnvDirectoryTokens(withoutQuotedPrefixes);
 }
 
 export function redactSecrets(text: string): string {

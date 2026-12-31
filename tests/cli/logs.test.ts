@@ -453,6 +453,142 @@ describe('copilot-deliver logs command', () => {
     }
   });
 
+  it('exports only schema-allowlisted config fields and omits identities and unknown nested fields', async () => {
+    const repo = await makeTempDir();
+    await initGitRepo(repo);
+    const config = {
+      version: 1,
+      mode: 'enforce',
+      protectedPaths: ['docs/specs/'],
+      commands: {
+        typecheck: 'pnpm typecheck',
+        test: 'API_TOKEN=supersecret pnpm test',
+        customHook: 'COMMANDS_CUSTOM_HOOK_SECRET',
+      },
+      contract: {
+        type: 'generated-from-schema',
+        schemaPath: 'openapi.yaml',
+        apiGenCommand: 'pnpm api:gen',
+        customContractNote: 'CONTRACT_CUSTOM_SECRET',
+      },
+      runner: {
+        implementerModel: 'impl-model',
+        verifierModel: 'verify-model',
+        driver: 'mock',
+        allowedAnswerAuthors: ['ALLOWED_AUTHOR @example.test'],
+        customNote: 'RUNNER_CUSTOM_NOTE_SECRET',
+        vscode: {
+          executable: 'code',
+          reuseWindow: true,
+          profile: 'VSCODE_PROFILE_SECRET',
+        },
+      },
+      evidence: {
+        outputDir: '.copilot-deliver/evidence',
+        viewports: ['1440x900'],
+        extraMeta: 'EVIDENCE_EXTRA_META_SECRET',
+        unit: {
+          runner: 'vitest',
+          reportFormat: 'jest-json',
+          reportCommand: 'pnpm test:report',
+          coverageFormat: 'istanbul-json-summary',
+          coverageThresholds: { lines: 80, branches: 75 },
+          defaultSourceFiles: ['src/app.ts'],
+          unitCustomField: 'UNIT_CUSTOM_SECRET',
+        },
+      },
+      workspace: {
+        root: 'packages/app',
+        packageManager: 'pnpm',
+        packages: ['packages/app'],
+        internalNote: 'WORKSPACE_INTERNAL_NOTE_SECRET',
+      },
+      waivers: [
+        {
+          id: 'W-1',
+          rule: 'some-rule',
+          reason: 'approved reason text',
+          until: '2026-12-31',
+          approvedBy: 'WAIVER_APPROVER_SECRET',
+        },
+      ],
+    };
+    await writeFile(
+      path.join(repo, '.copilot-deliver.json'),
+      `${JSON.stringify(config, null, 2)}\n`,
+      'utf8',
+    );
+    await mkdir(path.join(repo, '.copilot-deliver', 'logs'), { recursive: true });
+    await mkdir(path.join(repo, '.copilot-deliver', 'hooks'), { recursive: true });
+    await writeFile(
+      path.join(repo, '.copilot-deliver', 'logs', 'cli.jsonl'),
+      `${JSON.stringify({
+        ...baseEntry,
+        ts: '2026-12-30T10:00:00.000Z',
+        level: 'info',
+        event: 'cli.start',
+        command: 'logs',
+        argv: ['logs'],
+      })}\n`,
+      'utf8',
+    );
+
+    process.env.COPILOT_DELIVER_LOG = '0';
+    const io = captureStdio();
+    try {
+      const code = await runCli([
+        'node',
+        'copilot-deliver',
+        'logs',
+        '--cwd',
+        repo,
+        '--export',
+      ]);
+      expect(code).toBe(0);
+      const report = io.stdout();
+      for (const expected of [
+        'impl-model',
+        'verify-model',
+        'pnpm typecheck',
+        'API_TOKEN=[REDACTED]',
+        'pnpm api:gen',
+        'packages/app',
+        'pnpm test:report',
+        'src/app.ts',
+        '1440x900',
+        '"waiversCount": 1',
+      ]) {
+        expect(report).toContain(expected);
+      }
+      for (const secret of [
+        'ALLOWED_AUTHOR',
+        'VSCODE_PROFILE_SECRET',
+        'RUNNER_CUSTOM_NOTE_SECRET',
+        'COMMANDS_CUSTOM_HOOK_SECRET',
+        'CONTRACT_CUSTOM_SECRET',
+        'EVIDENCE_EXTRA_META_SECRET',
+        'UNIT_CUSTOM_SECRET',
+        'WORKSPACE_INTERNAL_NOTE_SECRET',
+        'WAIVER_APPROVER_SECRET',
+        'approved reason text',
+        'allowedAnswerAuthors',
+        'profile',
+        'customNote',
+        'customHook',
+        'extraMeta',
+        'internalNote',
+        'unitCustomField',
+        'approvedBy',
+        '"waivers"',
+      ]) {
+        expect(report).not.toContain(secret);
+      }
+      expect(io.stderr()).toBe('');
+    } finally {
+      io.restore();
+    }
+  });
+
   it('writes JSON, text, and export output to files with --output and -o', async () => {
     const repo = await makeTempDir();
     await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
@@ -563,6 +699,72 @@ describe('copilot-deliver logs command', () => {
       };
       expect(errorPayload.ok).toBe(false);
       expect(errorPayload.error.code).toBe('CONFIG_ERROR');
+    } finally {
+      io.restore();
+    }
+  });
+
+  it('does not print the diagnostic hint when a non-zero action returns without a stderr error', async () => {
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await mkdir(path.join(repo, '.copilot-deliver'), { recursive: true });
+    delete process.env.COPILOT_DELIVER_LOG;
+    const io = captureStdio();
+    try {
+      const code = await runCli([
+        'node',
+        'copilot-deliver',
+        'checkpoint',
+        '--cwd',
+        repo,
+        '--run',
+        'run-breaker-hint',
+        '--stage',
+        '2',
+        '--status',
+        'failed',
+        '--error',
+        'Error: breaker boom',
+        '--max-rounds',
+        '1',
+      ]);
+      expect(code).toBe(3);
+      expect(io.stderr()).toBe('');
+      expect(io.stdout()).toContain('circuit-breaker=TRIPPED');
+      const errors = await readJsonl(
+        path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      );
+      expect(
+        errors.some(
+          (entry) => entry.event === 'cli.finish' && entry.exitCode === 3,
+        ),
+      ).toBe(true);
+      expect(io.stderr()).not.toContain(DIAGNOSTIC_ERROR_HINT);
+    } finally {
+      io.restore();
+    }
+  });
+
+  it('records cli.error for unknown subcommands and gates the hint on emitted stderr errors', async () => {
+    const repo = await makeTempDir();
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await mkdir(path.join(repo, '.copilot-deliver'), { recursive: true });
+    delete process.env.COPILOT_DELIVER_LOG;
+    const io = captureStdio();
+    try {
+      const code = await runCli(['node', 'copilot-deliver', 'unknown-subcommand', '--cwd', repo]);
+      expect(code).toBe(1);
+      expect(io.stderr()).toContain('unknown command');
+      expect(io.stderr()).not.toContain(DIAGNOSTIC_ERROR_HINT);
+      const errors = await readJsonl(
+        path.join(repo, '.copilot-deliver', 'logs', 'errors.jsonl'),
+      );
+      expect(
+        errors.some(
+          (entry) =>
+            entry.event === 'cli.error' && entry.command === 'unknown-subcommand',
+        ),
+      ).toBe(true);
     } finally {
       io.restore();
     }

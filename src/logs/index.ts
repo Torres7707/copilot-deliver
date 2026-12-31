@@ -7,11 +7,7 @@ import {
   readJsonlEntries,
   resolveDiagnosticRoot,
 } from '../core/diagnostics.js';
-import {
-  anonymizeHomePaths,
-  redactSecrets,
-  sanitizeDiagnosticObject,
-} from '../core/redaction.js';
+import { anonymizeHomePaths, redactSecrets } from '../core/redaction.js';
 
 const PACKAGE_VERSION: string = (
   JSON.parse(
@@ -185,6 +181,196 @@ function formatHookEntriesMarkdown(entries: readonly unknown[]): string {
   return rows.join('\n');
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function redactString(value: string): string {
+  return redactSecrets(value);
+}
+
+function pickStringField(
+  source: Record<string, unknown>,
+  key: string,
+  target: Record<string, unknown>,
+): void {
+  const value = source[key];
+  if (typeof value === 'string') {
+    target[key] = redactString(value);
+  }
+}
+
+function pickStringArrayField(
+  source: Record<string, unknown>,
+  key: string,
+  target: Record<string, unknown>,
+): void {
+  const value = source[key];
+  if (Array.isArray(value)) {
+    target[key] = value
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => redactString(item));
+  }
+}
+
+function pickPrimitiveField(
+  source: Record<string, unknown>,
+  key: string,
+  target: Record<string, unknown>,
+): void {
+  const value = source[key];
+  if (
+    typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  ) {
+    target[key] = value;
+  }
+}
+
+function pickFields<T extends Record<string, unknown>>(
+  source: unknown,
+  stringFields: readonly string[],
+  stringArrayFields: readonly string[],
+  primitiveFields: readonly string[],
+): T | undefined {
+  if (!isPlainRecord(source)) {
+    return undefined;
+  }
+  const target: Record<string, unknown> = {};
+  for (const key of stringFields) {
+    pickStringField(source, key, target);
+  }
+  for (const key of stringArrayFields) {
+    pickStringArrayField(source, key, target);
+  }
+  for (const key of primitiveFields) {
+    pickPrimitiveField(source, key, target);
+  }
+  return Object.keys(target).length > 0 ? (target as T) : undefined;
+}
+
+function buildSafeConfigSummary(record: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = {};
+  pickPrimitiveField(record, 'version', safe);
+  pickStringField(record, 'mode', safe);
+  pickStringArrayField(record, 'protectedPaths', safe);
+
+  const commands = pickFields<Record<string, unknown>>(record.commands, [
+    'typecheck',
+    'lint',
+    'test',
+    'build',
+    'e2e',
+    'apiGen',
+    'verify',
+  ], [], []);
+  if (commands) {
+    safe.commands = commands;
+  }
+
+  const contract = pickFields<Record<string, unknown>>(record.contract, [
+    'type',
+    'schemaPath',
+    'generatedDir',
+    'apiGenCommand',
+    'manualEndpointsDir',
+  ], [], []);
+  if (contract) {
+    safe.contract = contract;
+  }
+
+  const runnerSource = isPlainRecord(record.runner) ? record.runner : undefined;
+  if (runnerSource) {
+    const runner = pickFields<Record<string, unknown>>(
+      runnerSource,
+      [
+        'worktreeDir',
+        'stateDir',
+        'branchPrefix',
+        'implementerModel',
+        'verifierModel',
+        'issueLabel',
+        'runtime',
+        'driver',
+      ],
+      [],
+      ['maxRepairRounds', 'pollIntervalSeconds'],
+    ) ?? {};
+    const vscode = pickFields<Record<string, unknown>>(
+      runnerSource.vscode,
+      ['executable'],
+      [],
+      ['reuseWindow', 'stageTimeoutSeconds', 'pollIntervalMs', 'heartbeatIntervalMs'],
+    );
+    if (vscode) {
+      runner.vscode = vscode;
+    }
+    if (Object.keys(runner).length > 0) {
+      safe.runner = runner;
+    }
+  }
+
+  const evidenceSource = isPlainRecord(record.evidence) ? record.evidence : undefined;
+  if (evidenceSource) {
+    const evidence = pickFields<Record<string, unknown>>(
+      evidenceSource,
+      ['outputDir', 'playwrightReportPath', 'axeReportPath'],
+      ['viewports'],
+      ['requireAxe'],
+    ) ?? {};
+    const unitSource = isPlainRecord(evidenceSource.unit) ? evidenceSource.unit : undefined;
+    if (unitSource) {
+      const unit = pickFields<Record<string, unknown>>(
+        unitSource,
+        [
+          'runner',
+          'reportFormat',
+          'reportCommand',
+          'reportPath',
+          'coverageFormat',
+          'coverageReportPath',
+        ],
+        ['defaultSourceFiles'],
+        [],
+      ) ?? {};
+      const thresholds = pickFields<Record<string, unknown>>(
+        unitSource.coverageThresholds,
+        [],
+        [],
+        ['lines', 'branches'],
+      );
+      if (thresholds) {
+        unit.coverageThresholds = thresholds;
+      }
+      if (Object.keys(unit).length > 0) {
+        evidence.unit = unit;
+      }
+    }
+    if (Object.keys(evidence).length > 0) {
+      safe.evidence = evidence;
+    }
+  }
+
+  const workspaceSource = isPlainRecord(record.workspace) ? record.workspace : undefined;
+  if (workspaceSource) {
+    const workspace = pickFields<Record<string, unknown>>(
+      workspaceSource,
+      ['root', 'packageManager'],
+      ['packages'],
+      ['monorepo'],
+    );
+    if (workspace) {
+      safe.workspace = workspace;
+    }
+  }
+
+  if (Array.isArray(record.waivers)) {
+    safe.waiversCount = record.waivers.length;
+  }
+
+  return safe;
+}
+
 async function buildConfigurationSummary(root: string): Promise<string> {
   const configPath = path.join(root, '.copilot-deliver.json');
   let raw: string;
@@ -205,27 +391,11 @@ async function buildConfigurationSummary(root: string): Promise<string> {
     const message = err instanceof Error ? err.message : String(err);
     return `Configuration file could not be parsed: ${redactSecrets(message)}`;
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!isPlainRecord(parsed)) {
     return 'Configuration file is not a JSON object.';
   }
 
-  const record = parsed as Record<string, unknown>;
-  const safe: Record<string, unknown> = {};
-  for (const key of [
-    'version',
-    'mode',
-    'protectedPaths',
-    'commands',
-    'contract',
-    'evidence',
-    'runner',
-    'workspace',
-  ]) {
-    if (key in record) {
-      safe[key] = record[key];
-    }
-  }
-  const sanitized = sanitizeDiagnosticObject(safe);
+  const sanitized = buildSafeConfigSummary(parsed);
   return ['```json', JSON.stringify(sanitized, null, 2), '```'].join('\n');
 }
 

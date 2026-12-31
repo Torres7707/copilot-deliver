@@ -816,12 +816,14 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
   const invocation = extractCliInvocation(argv);
   const subcommand = invocation.subcommand;
   const trackingCwd = invocation.cwd ?? process.cwd();
-  const shouldTrack =
-    subcommand !== undefined &&
-    TRACKED_SUBCOMMANDS.has(subcommand) &&
-    !invocation.helpOrVersion;
+  const trackedSubcommand =
+    subcommand !== undefined && TRACKED_SUBCOMMANDS.has(subcommand) && !invocation.helpOrVersion;
+  const shouldTrack = trackedSubcommand;
+  const shouldRecordErrors =
+    subcommand !== undefined && !invocation.helpOrVersion;
   const startedAt = Date.now();
   let errorWritten = false;
+  let emittedStderrError = false;
 
   if (shouldTrack) {
     await recordDiagnosticEvent({
@@ -852,14 +854,16 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
       } else {
         if (asJson) {
           writeError(new ConfigError(err.message), true);
+        } else {
+          emittedStderrError = true;
         }
         exitCode = err.exitCode || 1;
-        if (shouldTrack) {
+        if (shouldRecordErrors) {
           const recorded = await recordDiagnosticEvent({
             cwd: trackingCwd,
             level: 'error',
             event: 'cli.error',
-            command: subcommand,
+            command: subcommand ?? 'copilot-deliver',
             argv,
             exitCode,
             error: err,
@@ -871,13 +875,14 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
       }
     } else {
       writeError(err, asJson);
+      emittedStderrError = true;
       exitCode = 1;
-      if (shouldTrack) {
+      if (shouldRecordErrors) {
         const recorded = await recordDiagnosticEvent({
           cwd: trackingCwd,
           level: 'error',
           event: 'cli.error',
-          command: subcommand,
+          command: subcommand ?? 'copilot-deliver',
           argv,
           exitCode,
           error: err,
@@ -903,7 +908,13 @@ export async function runCli(argv: string[] = process.argv): Promise<number> {
     if (finished.errorWritten) {
       errorWritten = true;
     }
-    if (!asJson && exitCode !== 0 && subcommand !== 'hook-pre-tool' && errorWritten) {
+    if (
+      !asJson &&
+      exitCode !== 0 &&
+      subcommand !== 'hook-pre-tool' &&
+      emittedStderrError &&
+      errorWritten
+    ) {
       process.stderr.write(`${DIAGNOSTIC_ERROR_HINT}\n`);
     }
   }
