@@ -189,6 +189,13 @@ export function applyExtendedEntryFields(
   const failures = parseFailures(rec.failures);
   if (failures !== undefined) entry.failures = sanitizeFailures(failures);
 
+  if (rec.state === undefined) {
+    delete entry.state;
+  }
+  if (rec.route === undefined) {
+    delete entry.route;
+  }
+
   const retry = optionalNonNegativeInt(rec, 'retry');
   if (retry !== undefined) entry.retry = retry;
   const attempt = optionalNonNegativeInt(rec, 'attempt');

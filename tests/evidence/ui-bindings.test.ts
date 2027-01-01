@@ -227,12 +227,14 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
         title: 'shows summary AC-1',
         file: 'tests/e2e/orders-console.spec.ts',
         explicitAcIds: [],
+        acIds: ['AC-1'],
         annotations: [],
       }),
       baseTest({
         testId: 'impersonator',
         title: 'shows unrelated details for AC-1 and AC-2',
         explicitAcIds: [],
+        acIds: ['AC-1', 'AC-2'],
         annotations: [],
       }),
       baseTest({
@@ -428,6 +430,7 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
         testId: 'env-title-only',
         title: 'AC-1 summary bar',
         explicitAcIds: [],
+        acIds: ['AC-1'],
         annotations: [],
       }),
       baseTest({
@@ -668,7 +671,7 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
     expect(result.acs['AC-1']?.failureAssertions[0]?.message).toBe('latest assertion failed');
   });
 
-  it('never falls back to an earlier success when the latest attempt fails without state', () => {
+  it('keeps latest failure without state and isolates retry attempts to their identity', () => {
     const result = bind([
       baseTest({ testId: 'retry-case', status: 'passed', retry: 0, attempt: 1 }),
       baseTest({
