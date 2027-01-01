@@ -14,6 +14,7 @@ export interface SnapshotEntryChange {
 }
 
 export interface ReviewSnapshotComparison {
+  /** True only when the observed before/after net state is unchanged. */
   equal: boolean;
   headChanged: boolean;
   indexChanged: boolean;
@@ -21,7 +22,12 @@ export interface ReviewSnapshotComparison {
   ignoredChanges: SnapshotEntryChange[];
   protectedChanges: SnapshotEntryChange[];
   exclusionChanges: SnapshotExclusion[];
-  readOnly: 'verified' | 'unknown';
+  /**
+   * Always `unknown` while P2 is BLOCKED: observing equal before/after
+   * snapshots proves only net state, never that the verifier stayed read-only
+   * throughout. Use `equal`/change fields as the independent comparison signal.
+   */
+  readOnly: 'unknown';
 }
 
 function diffCategory(
@@ -89,20 +95,18 @@ export function compareReviewSnapshots(
     ignoredChanges,
     protectedChanges,
     exclusionChanges,
-    readOnly: equal && !before.incomplete && !after.incomplete ? 'verified' : 'unknown',
+    readOnly: 'unknown',
   };
 }
 
-/** With P2 BLOCKED, readOnly stays unknown even when snapshots are equal. */
+/**
+ * P2 BLOCKED: no snapshot observation can prove the verifier stayed read-only.
+ * There is intentionally no option or switch that can turn this into `verified`.
+ */
 export function resolveReadOnlyFromSnapshots(
-  before: ReviewSnapshot,
-  after: ReviewSnapshot,
-  options?: { adapterEnabled?: boolean },
-): 'verified' | 'unknown' {
-  // No receipt adapter exists while P2 is BLOCKED; only a reserved internal
-  // adapter caller may request the observed comparison result.
-  if (options?.adapterEnabled !== true) {
-    return 'unknown';
-  }
-  return compareReviewSnapshots(before, after).readOnly;
+  _before: ReviewSnapshot,
+  _after: ReviewSnapshot,
+  ..._ignored: unknown[]
+): 'unknown' {
+  return 'unknown';
 }

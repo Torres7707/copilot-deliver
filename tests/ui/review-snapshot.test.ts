@@ -210,7 +210,7 @@ describe('T12 review snapshot: before/after comparison and read-only dimension',
     const afterEqual = await takeReviewSnapshot({ repoRoot: root });
     const equalResult = compareReviewSnapshots(before, afterEqual);
     expect(equalResult.equal).toBe(true);
-    expect(equalResult.readOnly).toBe('verified');
+    expect(equalResult.readOnly).toBe('unknown');
     expect(equalResult.worktreeChanges).toEqual([]);
     expect(equalResult.ignoredChanges).toEqual([]);
     expect(equalResult.protectedChanges).toEqual([]);
@@ -231,6 +231,7 @@ describe('T12 review snapshot: before/after comparison and read-only dimension',
     await git(root, ['commit', '-q', '-m', 'extra']);
     const afterCommit = await takeReviewSnapshot({ repoRoot: root });
     const commitResult = compareReviewSnapshots(before, afterCommit);
+    expect(commitResult.equal).toBe(false);
     expect(commitResult.headChanged).toBe(true);
     expect(commitResult.indexChanged).toBe(true);
     expect(commitResult.readOnly).toBe('unknown');
@@ -247,9 +248,43 @@ describe('T12 review snapshot: before/after comparison and read-only dimension',
 
     const cleanRoot = await makeRepo();
     const clean = await takeReviewSnapshot({ repoRoot: cleanRoot });
-    expect(compareReviewSnapshots(clean, clean).readOnly).toBe('verified');
+    const cleanResult = compareReviewSnapshots(clean, clean);
+    expect(cleanResult.equal).toBe(true);
+    expect(cleanResult.readOnly).toBe('unknown');
     expect(resolveReadOnlyFromSnapshots(clean, clean)).toBe('unknown');
-    expect(resolveReadOnlyFromSnapshots(clean, clean, { adapterEnabled: true })).toBe('verified');
+  });
+
+  it('ignores any forged switch passed to the public snapshot API', async () => {
+    const root = await makeRepo();
+    const clean = await takeReviewSnapshot({ repoRoot: root });
+    expect(resolveReadOnlyFromSnapshots(clean, clean, { adapterEnabled: true })).toBe('unknown');
+    expect(
+      resolveReadOnlyFromSnapshots(clean, clean, { adapterEnabled: true, verified: true } as never),
+    ).toBe('unknown');
+    const forged = { ...compareReviewSnapshots(clean, clean) } as Record<string, unknown>;
+    forged.adapterEnabled = true;
+    expect(forged.readOnly).toBe('unknown');
+    expect(resolveReadOnlyFromSnapshots(clean, clean)).toBe('unknown');
+  });
+
+  it('keeps readOnly unknown even after a transient modification is restored', async () => {
+    const root = await makeRepo();
+    const before = await baseSnapshot(root);
+    await writeRel(root, '.copilot-deliver/state/run.json', '{"ok":false}\n');
+    const mid = await takeReviewSnapshot({ repoRoot: root });
+    const changed = compareReviewSnapshots(before, mid);
+    expect(changed.equal).toBe(false);
+    expect(changed.readOnly).toBe('unknown');
+    expect(changed.ignoredChanges.map((c) => c.path)).toContain(
+      '.copilot-deliver/state/run.json',
+    );
+
+    await writeRel(root, '.copilot-deliver/state/run.json', '{"ok":true}\n');
+    const restored = await takeReviewSnapshot({ repoRoot: root });
+    const restoredResult = compareReviewSnapshots(before, restored);
+    expect(restoredResult.equal).toBe(true);
+    expect(restoredResult.readOnly).toBe('unknown');
+    expect(restoredResult.ignoredChanges).toEqual([]);
   });
 
   it('throws UiProtocolError when the repo root does not exist', async () => {
