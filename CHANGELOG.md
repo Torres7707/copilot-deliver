@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Notes
 
+- Restructured the English and Simplified Chinese READMEs with an npm/npx quickstart, a concise CLI reference, and detailed trust-boundary documentation in `docs/trust-boundaries.md`.
+
 ## [0.1.2] - 2027-01-01
 
 ### Added

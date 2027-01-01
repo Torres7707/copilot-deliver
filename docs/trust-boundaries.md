@@ -1,0 +1,53 @@
+# Trust Boundaries
+
+This page records the enforcement details behind the short design summary in the README.
+
+## Base-ref governance & bootstrap
+
+`audit` and `verify` (both locally and in CI) load `.copilot-deliver.json` and time-bounded `waivers` from the trusted base ref (`origin/main` or merge-base). Under `enforce`, `audit` audits uncommitted working-tree edits by default and refuses working-tree-only self-waivers or `mode: observe` overrides. For a repository's first delivery PR before `.copilot-deliver.json` exists on the base ref, pass `audit --bootstrap` (alias `--allow-missing-base-config`) to downgrade `config-not-at-base-ref` and newly added (`A`) governance files to warnings while keeping every anti-cheat rule fatal; once `.copilot-deliver.json` exists at the base ref, `--bootstrap` is a no-op. Consumers can inspect `antiCheatOk`, `governanceOk`, `findingsByClass` (`antiCheat` / `governance`), or call `evaluateAuditGate(report, { allowGovernanceOnly })` (fail-closed on non-finding failures).
+
+## New `tests/e2e/**` test exemption, iterative editing & MSW ignore
+
+Newly added test files under `tests/e2e/**` are exempt from `protected-path-modified` in `audit` and `hook-pre-tool`, and test files under `tests/e2e/**` that are new relative to the delivery base ref can be iteratively edited (`edit`, `edit_file`, `write_file`, and non-delete `apply_patch` updates) during implementation (while tests already existing on the base ref and all deletions, renames, moves, non-test files, and symlink targets/escapes remain strictly blocked, and AST 5-metric checks still catch `.skip`, `.only`, `.todo`, and suppressions inside new E2E tests). Generated `**/mockServiceWorker.js` files are excluded from `suppression-comments-increased`. The exemption is deliberately fail-closed: it only applies when **every** configured `protectedPaths` pattern matching the new file is an e2e directory pattern (`tests/e2e` / `tests/e2e/**`); if you additionally protect a broader directory such as `tests/`, newly added e2e test files remain blocked by design.
+
+## Heredoc commit messages and read-only command substitutions
+
+heredoc bodies are treated as opaque data when extracting protected-path candidates, including heredocs nested inside command substitutions, so a standard multiline commit message such as `git commit -m "$(cat <<'EOF' ... docs/specs/... EOF)"` or `git commit -F - <<'EOF' ... EOF` no longer matches protected paths from message text. Unquoted-delimiter heredoc bodies still have embedded command substitutions evaluated. On a segment that references a protected path, a command substitution is ignored only when the outer command is on the audited-safe allowlist and every substitution parses completely into read-only commands without interpreters/nested shells, dangerous environment variables, write redirects, process substitutions, protected-path references, or over-depth nesting; subshell grouping, dangerous environment variables, `.env*` reads, `git push`, protected redirects, `git commit --no-verify`/`--all`/`--pathspec-from-file`, real protected pathspecs, and every existing bypass defense remain denied.
+
+## Shell redirects for new `tests/e2e/` tests
+
+`>` and `>>` (including heredoc writes with a quoted delimiter) may create or append a test file only when it is absent from the delivery base ref. This uses the same fail-closed path and base-ref checks as `git add`; base-ref tests and all other protected paths remain blocked, and ambiguous targets with shell substitutions, globbing, or quoting are denied. For denied writes, use a create/edit tool or confirm the test is new to this delivery.
+
+## IDE `preToolUse` hook
+
+`.github/hooks/hooks.json` runs `copilot-deliver hook-pre-tool` via local-first binary resolution (`./node_modules/.bin/copilot-deliver`, `pnpm exec`, `npx --no-install`, then global `copilot-deliver`; stdin-safe probes redirect `</dev/null >/dev/null 2>&1`) returning exit `2` on deny and failing closed on malformed stdin. It enforces a strict read-only allow-list: non-read tools touching protected paths (including `apply_patch`, `uri`, `..` traversals, and `file://` URIs), `.env*` reads/searches (allowing `.env.example`), dangerous `git` commands (`push`, `reset --hard`, `branch -f/-D`, `apply`, `stash pop/drop/clear`), protected ancestor `rm`, and shell commands/interpreters touching protected paths are blocked.
+
+Provably read-only inline `node -e` / `-p` / `--print` / `--eval` commands (whitelisted `fs`/`node:fs`/`fs/promises` read calls with literal non-protected paths outside `.env*`, pure `JSON`/`Object`/`Array`/`Math` helpers, `console.*` or `process.stdout`/`stderr.write`, read-only `for-of` / `for-in` loops and traditional `for (let i = <safe value>; <value condition>; i++)` counters with `arr[i]` indexing of bound value identifiers, and no writes, spawns, network, dynamic `require`/`import`, or unknown flags) are allowed when chained with audited read commands (for example parsing `/tmp` JSON output from `copilot-deliver evidence --json`) without false ancestor hits on JS object keys; loop bindings are scope-isolated, fail closed on any unsupported statement or unsafe loop body, and can never become path candidates; out-of-repo absolute paths are excluded from protected-ancestor matching (while symlinks resolving into the repository remain blocked), and unverified inline `node` denials use neutral wording and guide callers to use a single read-only `node -e` or `copilot-deliver logs --json`.
+
+Read-only inline `jq` queries pass a fail-closed validator that allows only a direct inline program with a bounded set of read-only formatting flags (`-n`, `-R`, `-s`, `-c`, `-r`, `--raw-output0`, `-j`, `-a`, `-S`, `-C`, `-M`, `--tab`, `--indent`, `--unbuffered`, `--stream`, `--stream-errors`, `--seq`, `-e`, and their long equivalents), while rejecting `-f`/`--from-file` (including attached and `=` forms), `-L`/`--library-path`, `--rawfile`/`--slurpfile`/`--argfile`, `--args`/`--jsonargs`, `--output`/`-o`, unknown flags, positional `-` or normalized stdin/descriptor-zero aliases (`/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`, including repeated-slash, dot-segment, leading-zero, and cwd-relative forms; all `/proc` operands, including proc-root aliases such as `/proc/self/root/dev/stdin`, are rejected fail-closed), and programs that use external input or environment/system access (`input`, `inputs`, `input_filename`, `input_line_number`, `env`, `$ENV`, `include`/`import`/`modulemeta`, `getpath`/`setpath`/`delpaths`/`del`, or assignment/update operators), so read-only `jq` queries of protected specification files work (direct `jq` file operands on baseline `tests/e2e/` or governance paths remain denied) and path-like text inside a `jq` program does not trigger false protected-path denials without weakening `.env*`, protected test/governance, redirect, or non-`jq` checks.
+
+Safe `HEAD`-based new-branch creation is allowed inside the repository via `git checkout -b <new-branch>` or `git switch -c <new-branch>` / `--create` / `--create=<new-branch>` (with optional `-q`/`--quiet`), while switching to existing branches, passing a start-point, force/orphan/restore flags, invalid or reserved branch names, and repo overrides (`-C`, `--git-dir`, `--work-tree`, etc.) stay blocked. `git add --dry-run` / `-n` may probe a brand-new `tests/e2e/` test file before it exists on disk (never leaking to `git commit`), with differentiated deny messages for `not-on-disk` versus base-ref existing protected tests.
+
+## Local sanitized `preToolUse` audit log & optional deny webhook
+
+sanitized JSONL records are appended to `.copilot-deliver/hooks/pre-tool.jsonl` when `.copilot-deliver.json` or a `.copilot-deliver/` directory exists (force on with `COPILOT_DELIVER_HOOK_LOG=1`, disable with `COPILOT_DELIVER_HOOK_LOG=0`/`false`); each entry records timestamp, decision, exit code, tool, primary path/command, reason, cwd, and current branch when readable, with `.env*` paths/commands, inline secrets, bearer tokens, patch bodies, and raw tool arguments redacted and commands truncated to 300 characters. The optional `COPILOT_DELIVER_DENY_WEBHOOK` is off by default; when set to an `http://` or `https://` endpoint, each deny POSTs the same sanitized JSON with a 1.5s timeout, and logging or network failures are silently isolated with no effect on the hook decision or exit code.
+
+## Authorized issue replies
+
+`watch` auto-resumes clarified issue runs only from `runner.allowedAnswerAuthors` (when configured) or the issue author, ignoring untrusted third-party comments.
+
+## Single-repo limits vs GitHub Rulesets
+
+Local hooks catch accidental agent mutations; production enforcement requires GitHub Rulesets / branch protection on `main`, `CODEOWNERS` reviews on governance paths, and CI-pinned checks.
+
+## No shipped model id
+
+copilot-deliver never hard-codes a model name. `runner.implementerModel` and `runner.verifierModel` start empty, because the available model catalog differs per user, provider and subscription. **Mode 1** (VS Code Agent UI) needs no model configuration at all — you pick the models in the UI. A **headless run** (`copilot-deliver run` / `watch`, any driver) refuses to start until both models are configured in `.copilot-deliver.json` and differ from each other (comparison ignores case and padding); the identical-model case raises a `TrustBoundaryError`.
+
+## Pre-flight Verifier profile, explicit verdict & clean-tree check
+
+`verifierModel !== implementerModel` is checked before Stage 0. Under `vscode-agent`, `.github/agents/deliver-verifier.agent.md` is verified against the base ref for `strict-tools-list: true`, read-only `tools`, and a distinct model. The agent file deliberately keeps `model-policy: required` with **no** `model:` field: a retired model id makes the agent unselectable in newer VS Code agent runtimes.
+
+Because no model is pinned, `deliver` explicitly forbids invoking `deliver-verifier` via `runSubagent` / background sub-agent or running verification inline inside the implementer's session or an `Autopilot` run — doing so inherits the implementer's model and silently defeats distinct-model verification. Pick a different available model in the agent picker for the verification run; the headless runner uses `runner.verifierModel` from `.copilot-deliver.json`.
+
+Stage 3 opens a formal PR only on explicit `Verdict: APPROVE` (`CHANGES_REQUESTED` opens a blocked Draft PR; missing verdict falls back to a Draft PR awaiting human sign-off). Clean-tree snapshots hash symlink targets via `readlink` and check non-IPC ignored files (ignoring only `.copilot-deliver/{stages,signals,state}/`). Any mutation throws `TrustBoundaryError`.
