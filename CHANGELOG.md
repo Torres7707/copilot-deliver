@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **New `tests/e2e/` shell redirect allowance**: `>` and `>>` (including quoted-delimiter heredocs) may create or append only test files absent from the delivery base ref, reusing the `git add` base-ref and protected-pattern checks; base-ref tests and all other protected paths remain denied, and ambiguous redirect targets fail closed.
+
 - **copilot-deliver no longer ships any model id** (#5): `runner.implementerModel` and `runner.verifierModel` are empty by default, because the available model catalog differs per user, provider and subscription. Mode 1 (the pure VS Code Agent UI) needs no model configuration at all; a headless `copilot-deliver run` / `watch` (any driver, including `mock`) refuses to start until both models are configured in `.copilot-deliver.json`, and raises a `TrustBoundaryError` when the two models are identical (compared ignoring case and padding). A new `doctor` check (`runner-models`) reports the state without failing a Mode 1 project.
 - **npm Trusted Publishing via OIDC and provenance metadata** (#6, #7): switched `.github/workflows/release.yml` to npm Trusted Publishing via GitHub Actions OIDC (no static `NPM_TOKEN`), added normalized `package.json` `repository` metadata for automatic npm provenance attestation, and updated `docs/RELEASING.md`.
 - `copilot-deliver evidence` accepts `--test-report` (alias `--vitest-report`) and `--coverage-report`; precedence is CLI flag > config > auto-discovered default paths (#4).

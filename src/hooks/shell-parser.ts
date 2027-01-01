@@ -98,6 +98,40 @@ function isSeparatorStart(input: string, index: number): boolean {
   return false;
 }
 
+/**
+ * Locates the end of a heredoc body starting at the first body line. The body ends at the first
+ * line matching the delimiter; `<<-` strips leading tabs, while `<<` does not. Delimiters are
+ * treated as literal when quoted. Returns null when no terminator line exists.
+ */
+function findHeredocBodyEnd(
+  command: string,
+  bodyStart: number,
+  rawDelimiter: string,
+  delimiterWasQuoted: boolean,
+  stripTabs: boolean,
+): number | null {
+  const delimiter = delimiterWasQuoted
+    ? rawDelimiter
+    : rawDelimiter.replace(/[\\'"]/g, '');
+  if (delimiter.length === 0) {
+    return null;
+  }
+  let lineStart = bodyStart;
+  while (lineStart <= command.length) {
+    const lineEnd = command.indexOf('\n', lineStart);
+    const line = command.slice(lineStart, lineEnd === -1 ? command.length : lineEnd);
+    const candidate = stripTabs ? line.replace(/^\t+/, '') : line;
+    if (candidate === delimiter || (candidate.endsWith('\r') && candidate.slice(0, -1) === delimiter)) {
+      return lineEnd === -1 ? command.length : lineEnd + 1;
+    }
+    if (lineEnd === -1) {
+      return null;
+    }
+    lineStart = lineEnd + 1;
+  }
+  return null;
+}
+
 function matchRedirectOperator(input: string, index: number): string | null {
   for (const op of REDIRECT_OPERATORS) {
     if (input.startsWith(op, index)) {
@@ -756,6 +790,8 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
   let tokValue = '';
   let tokRaw = '';
   let tokWasQuoted = false;
+  const pendingHeredocs: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
+  let pendingHeredocSegmentStart: number | null = null;
 
   const flushToken = (): void => {
     if (!tokActive) {
@@ -857,6 +893,34 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
       finishSegment(i, '\n');
       i += step;
       current.startIndex = i;
+      while (pendingHeredocs.length > 0) {
+        const heredoc = pendingHeredocs.shift();
+        if (!heredoc) {
+          break;
+        }
+        const bodyEnd = findHeredocBodyEnd(
+          command,
+          i,
+          heredoc.delimiter,
+          heredoc.quoted,
+          heredoc.stripTabs,
+        );
+        if (bodyEnd === null) {
+          current.hasUnclosedQuote = true;
+          if (pendingHeredocSegmentStart !== null) {
+            for (const segment of segments.slice(pendingHeredocSegmentStart)) {
+              segment.hasUnclosedQuote = true;
+            }
+          }
+          i = command.length;
+          break;
+        }
+        i = bodyEnd;
+        current.startIndex = i;
+      }
+      if (pendingHeredocs.length === 0) {
+        pendingHeredocSegmentStart = null;
+      }
       continue;
     }
     if (ch === '&' && next !== '>') {
@@ -1033,6 +1097,18 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
       current.redirects.push(redirect);
       if (classification.isFileMutating) {
         current.hasFileRedirect = true;
+      }
+      // Heredoc bodies are data, not shell. Queue the delimiter and skip the body only after
+      // parsing the rest of this command line, preserving same-line `&&` / `;` commands.
+      if ((redirectOp === '<<' || redirectOp === '<<-') && rawTarget !== undefined) {
+        if (pendingHeredocSegmentStart === null) {
+          pendingHeredocSegmentStart = segments.length;
+        }
+        pendingHeredocs.push({
+          delimiter: rawTarget,
+          quoted: targetWord.wasQuoted,
+          stripTabs: redirectOp === '<<-',
+        });
       }
       continue;
     }
