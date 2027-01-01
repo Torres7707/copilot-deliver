@@ -2,6 +2,8 @@
 
 [English](./README.md) | 简体中文
 
+教程网站（中文 / English）: https://torres7707.github.io/copilot-deliver-guide/
+
 **copilot-deliver 将 GitHub Copilot Agent 工作变成面向软件团队的有门禁交付流水线：规格 → 受控实现 → 只读验证 → Pull Request。**
 
 ```text

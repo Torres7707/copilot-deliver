@@ -2,6 +2,8 @@
 
 English | [简体中文](./README.zh-CN.md)
 
+Tutorial site (English / 中文): https://torres7707.github.io/copilot-deliver-guide/
+
 **copilot-deliver turns GitHub Copilot Agent work into a gated delivery pipeline for software teams: spec → controlled implementation → read-only verification → pull request.**
 
 ```text
