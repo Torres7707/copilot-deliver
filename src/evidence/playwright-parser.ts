@@ -1,16 +1,15 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { ConfigError } from '../core/errors.js';
-import { extractAcIds } from '../core/spec-parser.js';
+import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import { isContainedWithinRoot, isRegularFile, toPosixPath } from './helpers.js';
-import {
-  parseAxeAttachmentBody,
-  type PlaywrightAnnotationLike,
-  type PlaywrightReporterAxeAttachment,
-  type PlaywrightReporterImageAttachment,
-  type PlaywrightReporterTestEntry,
-  type PlaywrightTestStatus,
-} from './playwright-reporter.js';
+import { normalizeFormatAEntry } from './playwright-parser-format-a.js';
+import { collectBuiltInSuiteTests } from './playwright-parser-format-b.js';
+import { buildProjectViewportMap } from './playwright-reporter-provenance.js';
+import type {
+  PlaywrightProjectLike,
+  PlaywrightReporterTestEntry,
+} from './playwright-reporter-types.js';
 import { IMAGE_EXT_PATTERN } from './schema.js';
 
 export interface ParsedAxeReport {
@@ -23,302 +22,134 @@ export interface ParsedAxeReport {
   }>;
 }
 
-function normalizeStatus(raw: unknown): PlaywrightTestStatus {
-  if (
-    raw === 'passed' ||
-    raw === 'failed' ||
-    raw === 'timedOut' ||
-    raw === 'skipped' ||
-    raw === 'interrupted'
-  ) {
-    return raw;
-  }
-  if (raw === 'expected' || raw === 'flaky') {
-    return 'passed';
-  }
-  return 'failed';
+export interface PlaywrightReportMetadata {
+  schemaVersion?: number;
+  runId?: string;
+  round?: number;
+  generatedAt?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  commitSha?: string;
+  baseSha?: string;
+  treeSha?: string;
+  specPath?: string;
+  specSha256?: string;
+  mode?: EvidenceMode;
+  configSha256?: string;
 }
 
-function asAnnotationArray(value: unknown): PlaywrightAnnotationLike[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  const result: PlaywrightAnnotationLike[] = [];
-  for (const item of value) {
-    if (typeof item === 'object' && item !== null && 'type' in item) {
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.type === 'string') {
-        result.push({
-          type: rec.type,
-          description: typeof rec.description === 'string' ? rec.description : undefined,
-        });
-      }
-    }
-  }
-  return result;
+export interface ParsedPlaywrightReport {
+  format: 'copilot-reporter' | 'builtin-playwright';
+  schemaVersion?: number;
+  /** True when the report is not a v2 binding-capable document. */
+  legacy: boolean;
+  metadata: PlaywrightReportMetadata;
+  tests: PlaywrightReporterTestEntry[];
 }
 
-function extractAnnotationValue(
-  annotations: readonly PlaywrightAnnotationLike[],
-  typeName: string,
-): string | undefined {
-  const target = typeName.toLowerCase();
-  for (const annotation of annotations) {
-    if (annotation.type.trim().toLowerCase() === target) {
-      const value = annotation.description?.trim();
-      if (value && value.length > 0) {
-        return value;
-      }
-    }
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function normalizeMode(value: unknown): EvidenceMode | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
   }
+  const token = value.trim().toLowerCase();
+  if (token === 'ui' || token === '界面') return 'ui';
+  if (token === 'logic' || token === '逻辑') return 'logic';
   return undefined;
 }
 
-function collectAcIds(
-  title: string,
-  annotations: readonly PlaywrightAnnotationLike[],
-): string[] {
-  const parts: string[] = [title];
-  for (const annotation of annotations) {
-    if (annotation.type.trim().toLowerCase() === 'ac' && annotation.description) {
-      for (const token of annotation.description.split(',')) {
-        const trimmed = token.trim();
-        if (trimmed.length > 0) {
-          parts.push(trimmed);
-        }
-      }
-    }
+function extractReportMetadata(rec: Record<string, unknown>): PlaywrightReportMetadata {
+  const metadata: PlaywrightReportMetadata = {};
+  const schemaVersion = nonNegativeInt(rec.schemaVersion);
+  if (schemaVersion !== undefined) metadata.schemaVersion = schemaVersion;
+  const runId = nonEmptyString(rec.runId);
+  if (runId !== undefined) metadata.runId = runId;
+  const round = nonNegativeInt(rec.round);
+  if (round !== undefined) metadata.round = round;
+  const stringKeys = [
+    'generatedAt',
+    'startedAt',
+    'finishedAt',
+    'commitSha',
+    'baseSha',
+    'treeSha',
+    'specPath',
+    'specSha256',
+    'configSha256',
+  ] as const;
+  for (const key of stringKeys) {
+    const value = nonEmptyString(rec[key]);
+    if (value !== undefined) metadata[key] = value;
   }
-  return extractAcIds(parts.join(' '));
+  const mode = normalizeMode(rec.mode);
+  if (mode !== undefined) metadata.mode = mode;
+  return metadata;
 }
 
-function normalizeFormatAEntry(raw: unknown): PlaywrightReporterTestEntry | null {
-  if (typeof raw !== 'object' || raw === null) {
-    return null;
+export function parsePlaywrightReportDocument(
+  payload: unknown,
+  sourcePath: string,
+): ParsedPlaywrightReport {
+  if (typeof payload !== 'object' || payload === null) {
+    throw new ConfigError(`Unrecognized Playwright report format at ${sourcePath}`);
   }
-  const rec = raw as Record<string, unknown>;
-  const title = typeof rec.title === 'string' ? rec.title : '';
-  const fullTitle = typeof rec.fullTitle === 'string' && rec.fullTitle.length > 0 ? rec.fullTitle : title;
-  const acIdsRaw = Array.isArray(rec.acIds)
-    ? rec.acIds.filter((id): id is string => typeof id === 'string')
-    : [];
-  const acIds = extractAcIds([...acIdsRaw, title].join(' '));
+  const rec = payload as Record<string, unknown>;
+  const metadata = extractReportMetadata(rec);
+  const schemaVersion = metadata.schemaVersion;
+  const legacy = schemaVersion !== 2;
 
-  const images: PlaywrightReporterImageAttachment[] = [];
-  if (Array.isArray(rec.images)) {
-    for (const item of rec.images) {
-      if (typeof item === 'object' && item !== null) {
-        const img = item as Record<string, unknown>;
-        if (typeof img.path === 'string' && img.path.length > 0) {
-          images.push({
-            path: img.path,
-            name: typeof img.name === 'string' ? img.name : path.basename(img.path),
-            contentType: typeof img.contentType === 'string' ? img.contentType : 'image/png',
-          });
-        }
+  // Format A: CopilotDeliverPlaywrightReporter output
+  if (Array.isArray(rec.tests)) {
+    const tests: PlaywrightReporterTestEntry[] = [];
+    for (const item of rec.tests) {
+      const normalized = normalizeFormatAEntry(item);
+      if (normalized !== null) {
+        tests.push(normalized);
       }
     }
+    return { format: 'copilot-reporter', schemaVersion, legacy, metadata, tests };
   }
 
-  const axe: PlaywrightReporterAxeAttachment[] = [];
-  if (Array.isArray(rec.axe)) {
-    for (const item of rec.axe) {
-      if (typeof item === 'object' && item !== null) {
-        const a = item as Record<string, unknown>;
-        const axeEntry: PlaywrightReporterAxeAttachment = {
-          name: typeof a.name === 'string' ? a.name : 'axe',
-        };
-        if (typeof a.path === 'string') {
-          axeEntry.path = a.path;
-        }
-        if (Array.isArray(a.violations)) {
-          axeEntry.violations = a.violations;
-        }
-        if (typeof a.violationCount === 'number' && Number.isFinite(a.violationCount)) {
-          axeEntry.violationCount = a.violationCount;
-        }
-        axe.push(axeEntry);
-      }
-    }
+  // Format B: Built-in Playwright --reporter=json nested suites
+  if (Array.isArray(rec.suites)) {
+    const configRec =
+      typeof rec.config === 'object' && rec.config !== null
+        ? (rec.config as Record<string, unknown>)
+        : undefined;
+    const rootDir =
+      typeof configRec?.rootDir === 'string' && configRec.rootDir.length > 0
+        ? configRec.rootDir
+        : process.cwd();
+    const projectsRaw = Array.isArray(configRec?.projects)
+      ? (configRec.projects as PlaywrightProjectLike[])
+      : [];
+    const projectViewports = buildProjectViewportMap({ rootDir, projects: projectsRaw });
+    const tests: PlaywrightReporterTestEntry[] = [];
+    collectBuiltInSuiteTests(rec.suites, [], undefined, tests, {
+      rootDir,
+      projectViewports,
+      ...(metadata.mode !== undefined ? { defaultMode: metadata.mode } : {}),
+    });
+    return { format: 'builtin-playwright', schemaVersion, legacy, metadata, tests };
   }
 
-  const entry: PlaywrightReporterTestEntry = {
-    title,
-    fullTitle,
-    status: normalizeStatus(rec.status),
-    durationMs: typeof rec.durationMs === 'number' ? Math.round(rec.durationMs) : 0,
-    acIds,
-    images,
-    axe,
-  };
-  if (typeof rec.state === 'string' && rec.state.length > 0) {
-    entry.state = rec.state;
-  }
-  if (typeof rec.route === 'string' && rec.route.length > 0) {
-    entry.route = rec.route;
-  }
-  if (typeof rec.viewport === 'string' && rec.viewport.length > 0) {
-    entry.viewport = rec.viewport;
-  }
-  return entry;
-}
-
-function collectBuiltInSuiteTests(
-  suites: unknown[],
-  parentTitles: string[],
-  out: PlaywrightReporterTestEntry[],
-): void {
-  for (const rawSuite of suites) {
-    if (typeof rawSuite !== 'object' || rawSuite === null) {
-      continue;
-    }
-    const suite = rawSuite as Record<string, unknown>;
-    const suiteTitle = typeof suite.title === 'string' ? suite.title : '';
-    const nextTitles = suiteTitle.length > 0 ? [...parentTitles, suiteTitle] : parentTitles;
-
-    if (Array.isArray(suite.specs)) {
-      for (const rawSpec of suite.specs) {
-        if (typeof rawSpec !== 'object' || rawSpec === null) {
-          continue;
-        }
-        const spec = rawSpec as Record<string, unknown>;
-        const specTitle = typeof spec.title === 'string' ? spec.title : '';
-        const specAnnotations = asAnnotationArray(spec.annotations);
-        const fullTitle = [...nextTitles, specTitle].filter((part) => part.length > 0).join(' > ');
-        const specTests = Array.isArray(spec.tests) ? spec.tests : [];
-
-        for (const rawTest of specTests) {
-          if (typeof rawTest !== 'object' || rawTest === null) {
-            continue;
-          }
-          const testRec = rawTest as Record<string, unknown>;
-          const testAnnotations = [
-            ...specAnnotations,
-            ...asAnnotationArray(testRec.annotations),
-          ];
-          const results = Array.isArray(testRec.results) ? testRec.results : [];
-          const lastResult =
-            results.length > 0 && typeof results[results.length - 1] === 'object'
-              ? (results[results.length - 1] as Record<string, unknown>)
-              : undefined;
-
-          const attachments = Array.isArray(lastResult?.attachments)
-            ? lastResult.attachments
-            : [];
-          const images: PlaywrightReporterImageAttachment[] = [];
-          const axe: PlaywrightReporterAxeAttachment[] = [];
-
-          for (const rawAtt of attachments) {
-            if (typeof rawAtt !== 'object' || rawAtt === null) {
-              continue;
-            }
-            const att = rawAtt as Record<string, unknown>;
-            const attName = typeof att.name === 'string' ? att.name : '';
-            const contentType = typeof att.contentType === 'string' ? att.contentType : '';
-            const attPath = typeof att.path === 'string' && att.path.length > 0 ? att.path : undefined;
-
-            if (
-              attPath &&
-              (contentType.toLowerCase().startsWith('image/') || IMAGE_EXT_PATTERN.test(attPath))
-            ) {
-              images.push({
-                path: attPath,
-                name: attName || path.basename(attPath),
-                contentType: contentType || 'image/png',
-              });
-            }
-
-            if (/axe/i.test(attName) && (attPath !== undefined || att.body !== undefined)) {
-              const rawBody = att.body;
-              const parsedBody =
-                typeof rawBody === 'string' ||
-                Buffer.isBuffer(rawBody) ||
-                rawBody instanceof Uint8Array ||
-                (typeof rawBody === 'object' && rawBody !== null)
-                  ? parseAxeAttachmentBody(
-                      rawBody as Buffer | Uint8Array | string | Record<string, unknown>,
-                    )
-                  : undefined;
-
-              const axeEntry: PlaywrightReporterAxeAttachment = { name: attName };
-              if (attPath !== undefined) {
-                axeEntry.path = attPath;
-              }
-              if (parsedBody?.violations !== undefined) {
-                axeEntry.violations = parsedBody.violations;
-              }
-              if (parsedBody?.violationCount !== undefined) {
-                axeEntry.violationCount = parsedBody.violationCount;
-              }
-              axe.push(axeEntry);
-            }
-          }
-
-          const entry: PlaywrightReporterTestEntry = {
-            title: specTitle,
-            fullTitle,
-            status: normalizeStatus(lastResult?.status ?? testRec.status),
-            durationMs:
-              typeof lastResult?.duration === 'number' ? Math.round(lastResult.duration) : 0,
-            acIds: collectAcIds(specTitle, testAnnotations),
-            images,
-            axe,
-          };
-
-          const state = extractAnnotationValue(testAnnotations, 'state');
-          if (state !== undefined) {
-            entry.state = state;
-          }
-          const route = extractAnnotationValue(testAnnotations, 'route');
-          if (route !== undefined) {
-            entry.route = route;
-          }
-          const viewport = extractAnnotationValue(testAnnotations, 'viewport');
-          if (viewport !== undefined) {
-            entry.viewport = viewport;
-          }
-          out.push(entry);
-        }
-      }
-    }
-
-    if (Array.isArray(suite.suites)) {
-      collectBuiltInSuiteTests(suite.suites, nextTitles, out);
-    }
-  }
+  throw new ConfigError(
+    `Unrecognized Playwright report format at ${sourcePath}: expected "tests" or "suites" array`,
+  );
 }
 
 export function parsePlaywrightReportPayload(
   payload: unknown,
   sourcePath: string,
 ): PlaywrightReporterTestEntry[] {
-  if (typeof payload !== 'object' || payload === null) {
-    throw new ConfigError(`Unrecognized Playwright report format at ${sourcePath}`);
-  }
-  const rec = payload as Record<string, unknown>;
-
-  // Format A: CopilotDeliverPlaywrightReporter output
-  if (Array.isArray(rec.tests)) {
-    const entries: PlaywrightReporterTestEntry[] = [];
-    for (const item of rec.tests) {
-      const normalized = normalizeFormatAEntry(item);
-      if (normalized !== null) {
-        entries.push(normalized);
-      }
-    }
-    return entries;
-  }
-
-  // Format B: Built-in Playwright --reporter=json nested suites
-  if (Array.isArray(rec.suites)) {
-    const entries: PlaywrightReporterTestEntry[] = [];
-    collectBuiltInSuiteTests(rec.suites, [], entries);
-    return entries;
-  }
-
-  throw new ConfigError(
-    `Unrecognized Playwright report format at ${sourcePath}: expected "tests" or "suites" array`,
-  );
+  return parsePlaywrightReportDocument(payload, sourcePath).tests;
 }
 
 export function parseAxeReportPayload(payload: unknown, sourcePath: string): ParsedAxeReport {

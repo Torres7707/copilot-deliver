@@ -1,0 +1,409 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  CopilotDeliverPlaywrightReporter,
+  type PlaywrightRawReport,
+  type PlaywrightReporterTestEntry,
+} from '../../src/evidence/playwright-reporter.js';
+import {
+  parsePlaywrightReportDocument,
+  parsePlaywrightReportPayload,
+} from '../../src/evidence/playwright-parser.js';
+import { cleanupTempDirs, createTempDir } from './evidence-test-helpers.js';
+
+afterEach(cleanupTempDirs);
+
+const SPEC_PATH = 'docs/specs/order-export.md';
+const SPEC_SHA = 'a'.repeat(64);
+const COMMIT_SHA = 'b'.repeat(40);
+const BASE_SHA = 'c'.repeat(40);
+const TREE_SHA = 'd'.repeat(40);
+const FIXTURE_REPORT_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../fixtures/evidence/ui-orders/reports/legacy-orders-console.json',
+);
+
+function extendedConfig() {
+  return {
+    rootDir: '/repo',
+    projects: [
+      { name: 'desktop', use: { viewport: { width: 1440, height: 900 } } },
+      { name: 'mobile', use: { viewport: { width: 390, height: 844 } } },
+    ],
+  };
+}
+
+describe('CopilotDeliverPlaywrightReporter v2 provenance', () => {
+  it('keeps legacy onBegin() output byte-compatible without v2 fields', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'legacy.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({ outputFile });
+    reporter.onBegin();
+    reporter.onTestEnd(
+      {
+        title: 'legacy test AC-1',
+        titlePath: () => ['desktop', 'legacy.spec.ts', 'legacy test AC-1'],
+        annotations: [{ type: 'ac', description: 'AC-1' }],
+      },
+      { status: 'passed', duration: 5, attachments: [] },
+    );
+    await reporter.onEnd();
+
+    const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+    expect(raw.version).toBe(1);
+    expect(raw.schemaVersion).toBeUndefined();
+    expect(raw.tests[0]).toEqual({
+      title: 'legacy test AC-1',
+      fullTitle: 'desktop > legacy.spec.ts > legacy test AC-1',
+      status: 'passed',
+      durationMs: 5,
+      acIds: ['AC-1'],
+      images: [],
+      axe: [],
+    });
+    expect(Object.keys(raw.tests[0] ?? {})).not.toContain('specPath');
+    expect(Object.keys(raw.tests[0] ?? {})).not.toContain('explicitAcIds');
+  });
+
+  it('emits report identity, file, testId, project viewport source, state, mode, spec and AC metadata', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'bound.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({
+      outputFile,
+      rootDir: '/repo',
+      runId: 'run-orders-1',
+      round: 2,
+      commitSha: COMMIT_SHA,
+      baseSha: BASE_SHA,
+      treeSha: TREE_SHA,
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+      configSha256: 'e'.repeat(64),
+    });
+
+    reporter.onBegin(extendedConfig());
+    reporter.onTestEnd(
+      {
+        id: 'case-export-summary',
+        title: 'AC-1 summary bar shows visible row count',
+        titlePath: () => ['desktop', 'order-export.spec.ts', 'Order Export', 'AC-1 summary bar shows visible row count'],
+        location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 12, column: 5 },
+        parent: { project: () => ({ name: 'desktop' }) },
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'spec', description: SPEC_PATH },
+          { type: 'spec-sha256', description: SPEC_SHA },
+          { type: 'state', description: 'loaded' },
+          { type: 'viewport', description: '390x844' },
+        ],
+      },
+      {
+        status: 'passed',
+        duration: 123.6,
+        startedAt: '2027-01-01T10:00:00.000Z',
+        retry: 0,
+        attachments: [],
+        errors: [],
+      },
+    );
+    reporter.onTestEnd(
+      {
+        title: 'AC-2 export downloads rows.csv',
+        titlePath: () => ['mobile', 'order-export.spec.ts', 'Order Export', 'AC-2 export downloads rows.csv'],
+        location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 24, column: 3 },
+        parent: { project: () => ({ name: 'mobile' }) },
+        annotations: [
+          { type: 'ac', description: 'AC-2' },
+          { type: 'spec', description: SPEC_PATH },
+          { type: 'spec-sha256', description: SPEC_SHA },
+          { type: 'state', description: 'loaded' },
+        ],
+      },
+      {
+        status: 'failed',
+        duration: 40,
+        retry: 1,
+        attachments: [],
+        errors: [
+          {
+            message: 'expect(locator).toBeVisible() failed\nExpected: visible\nReceived: hidden',
+            location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 24, column: 44 },
+            expected: 'visible',
+            actual: 'hidden',
+          },
+        ],
+      },
+    );
+
+    await reporter.onEnd({ status: 'failed' });
+
+    const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+    expect(raw.version).toBe(1);
+    expect(raw.schemaVersion).toBe(2);
+    expect(raw.generatedAt).toBe(raw.finishedAt);
+    expect(raw).toMatchObject({
+      runId: 'run-orders-1',
+      round: 2,
+      commitSha: COMMIT_SHA,
+      baseSha: BASE_SHA,
+      treeSha: TREE_SHA,
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+      configSha256: 'e'.repeat(64),
+    });
+    expect(typeof raw.startedAt).toBe('string');
+    expect(typeof raw.finishedAt).toBe('string');
+    expect(raw.tests).toHaveLength(2);
+
+    expect(raw.tests[0]).toMatchObject({
+      title: 'AC-1 summary bar shows visible row count',
+      status: 'passed',
+      durationMs: 124,
+      acIds: ['AC-1'],
+      explicitAcIds: ['AC-1'],
+      testId: 'case-export-summary',
+      file: 'tests/e2e/order-export.spec.ts',
+      location: { line: 12, column: 5 },
+      projectName: 'desktop',
+      mode: 'ui',
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+      viewport: '1440x900',
+      viewportSource: 'project_config',
+      state: 'loaded',
+      retry: 0,
+      failures: [],
+    });
+    expect(raw.tests[0]?.annotations).toContainEqual({ type: 'ac', description: 'AC-1' });
+
+    const failed = raw.tests[1];
+    expect(failed).toMatchObject({
+      title: 'AC-2 export downloads rows.csv',
+      status: 'failed',
+      testId: 'tests/e2e/order-export.spec.ts#L24:3',
+      file: 'tests/e2e/order-export.spec.ts',
+      location: { line: 24, column: 3 },
+      projectName: 'mobile',
+      viewport: '390x844',
+      viewportSource: 'project_config',
+      state: 'loaded',
+      retry: 1,
+      attempt: 2,
+    });
+    expect(failed?.failures).toEqual([
+      {
+        message: 'expect(locator).toBeVisible() failed\nExpected: visible\nReceived: hidden',
+        location: { file: 'tests/e2e/order-export.spec.ts', line: 24, column: 44 },
+        expected: 'visible',
+        actual: 'hidden',
+      },
+    ]);
+  });
+
+  it('marks annotation-only viewport provenance and parses assertion location from stack', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'annotation-only.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({
+      outputFile,
+      rootDir: '/repo',
+      runId: 'run-1',
+      round: 1,
+      commitSha: COMMIT_SHA,
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+    });
+    reporter.onBegin({ rootDir: '/repo', projects: [{ name: 'desktop' }] });
+    reporter.onTestEnd(
+      {
+        id: 'case-1',
+        title: 'title mentions AC-2 but annotation declares AC-1',
+        titlePath: () => ['desktop', 'order-export.spec.ts', 'title mentions AC-2 but annotation declares AC-1'],
+        location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 30 },
+        parent: { project: () => ({ name: 'desktop' }) },
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'spec', description: SPEC_PATH },
+          { type: 'spec-sha256', description: SPEC_SHA },
+          { type: 'viewport', description: '1440x900' },
+          { type: 'state', description: 'empty' },
+        ],
+      },
+      {
+        status: 'failed',
+        duration: 12,
+        attachments: [],
+        errors: [
+          {
+            message: 'expect(received).toBe(expected)',
+            stack:
+              'Error: expect(received).toBe(expected)\n    at /repo/tests/e2e/order-export.spec.ts:31:17',
+          },
+        ],
+      },
+    );
+    await reporter.onEnd();
+
+    const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+    const entry = raw.tests[0];
+    expect(entry).toMatchObject({
+      acIds: ['AC-1', 'AC-2'],
+      explicitAcIds: ['AC-1'],
+      viewport: '1440x900',
+      viewportSource: 'annotation',
+      state: 'empty',
+      file: 'tests/e2e/order-export.spec.ts',
+      location: { line: 30 },
+    });
+    expect(entry?.failures?.[0]?.location).toEqual({
+      file: 'tests/e2e/order-export.spec.ts',
+      line: 31,
+      column: 17,
+    });
+  });
+});
+
+describe('playwright parser provenance document', () => {
+  it('round-trips v2 reporter output and marks legacy fixture as degraded', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'bound.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({
+      outputFile,
+      rootDir: '/repo',
+      runId: 'run-1',
+      round: 3,
+      commitSha: COMMIT_SHA,
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+    });
+    reporter.onBegin(extendedConfig());
+    reporter.onTestEnd(
+      {
+        id: 'case-1',
+        title: 'exports visible rows',
+        location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 10, column: 2 },
+        parent: { project: () => ({ name: 'desktop' }) },
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'spec', description: SPEC_PATH },
+          { type: 'spec-sha256', description: SPEC_SHA },
+          { type: 'state', description: 'loaded' },
+        ],
+      },
+      { status: 'passed', duration: 5, attachments: [] },
+    );
+    await reporter.onEnd();
+
+    const payload = JSON.parse(await readFile(outputFile, 'utf8')) as unknown;
+    const parsed = parsePlaywrightReportDocument(payload, outputFile);
+    expect(parsed.format).toBe('copilot-reporter');
+    expect(parsed.schemaVersion).toBe(2);
+    expect(parsed.legacy).toBe(false);
+    expect(parsed.metadata).toMatchObject({
+      runId: 'run-1',
+      round: 3,
+      commitSha: COMMIT_SHA,
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+    });
+    expect(parsed.tests[0]).toMatchObject({
+      testId: 'case-1',
+      file: 'tests/e2e/order-export.spec.ts',
+      location: { line: 10, column: 2 },
+      projectName: 'desktop',
+      mode: 'ui',
+      viewport: '1440x900',
+      viewportSource: 'project_config',
+      state: 'loaded',
+      explicitAcIds: ['AC-1'],
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+    });
+    expect(parsePlaywrightReportPayload(payload, outputFile)).toHaveLength(1);
+
+    const legacyPayload = JSON.parse(await readFile(FIXTURE_REPORT_PATH, 'utf8')) as unknown;
+    const legacy = parsePlaywrightReportDocument(legacyPayload, FIXTURE_REPORT_PATH);
+    expect(legacy.legacy).toBe(true);
+    expect(legacy.schemaVersion).toBeUndefined();
+    expect(legacy.metadata.runId).toBeUndefined();
+    expect(legacy.tests).toHaveLength(4);
+    expect(legacy.tests[3]?.acIds).toEqual(['AC-1', 'AC-2']);
+    expect(legacy.tests[3]?.explicitAcIds).toBeUndefined();
+  });
+
+  it('extracts provenance fields from built-in Playwright JSON suites without changing legacy entries', () => {
+    const builtIn = {
+      suites: [
+        {
+          title: 'tests/e2e',
+          file: 'tests/e2e/order-export.spec.ts',
+          specs: [
+            {
+              id: 'spec-export-1',
+              title: 'AC-1 summary bar',
+              file: 'tests/e2e/order-export.spec.ts',
+              line: 14,
+              column: 4,
+              annotations: [
+                { type: 'ac', description: 'AC-1' },
+                { type: 'spec', description: SPEC_PATH },
+                { type: 'spec-sha256', description: SPEC_SHA },
+                { type: 'state', description: 'loaded' },
+              ],
+              tests: [
+                {
+                  projectName: 'desktop',
+                  annotations: [{ type: 'viewport', description: '1440x900' }],
+                  results: [
+                    {
+                      status: 'failed',
+                      duration: 10,
+                      attachments: [],
+                      errors: [
+                        {
+                          message: 'toBeVisible failed',
+                          location: {
+                            file: 'tests/e2e/order-export.spec.ts',
+                            line: 14,
+                            column: 20,
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsed = parsePlaywrightReportDocument(builtIn, 'pw.json');
+    expect(parsed.format).toBe('builtin-playwright');
+    expect(parsed.legacy).toBe(true);
+    const entry = parsed.tests[0] as PlaywrightReporterTestEntry;
+    expect(entry).toMatchObject({
+      title: 'AC-1 summary bar',
+      acIds: ['AC-1'],
+      explicitAcIds: ['AC-1'],
+      testId: 'spec-export-1',
+      file: 'tests/e2e/order-export.spec.ts',
+      location: { line: 14, column: 4 },
+      projectName: 'desktop',
+      mode: 'ui',
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+      viewport: '1440x900',
+      viewportSource: 'annotation',
+      state: 'loaded',
+    });
+    expect(entry.failures).toEqual([
+      {
+        message: 'toBeVisible failed',
+        location: { file: 'tests/e2e/order-export.spec.ts', line: 14, column: 20 },
+      },
+    ]);
+  });
+});

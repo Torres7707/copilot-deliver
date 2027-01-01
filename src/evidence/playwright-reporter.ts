@@ -1,209 +1,122 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { extractAcIds } from '../core/spec-parser.js';
+import { extractFailures } from './playwright-reporter-failures.js';
+import {
+  buildProjectViewportMap,
+  collectExplicitAcIds,
+  collectLegacyAcIds,
+  deriveTestId,
+  extractAnnotationValue,
+  extractSpecBindingFromAnnotations,
+  isImageAttachment,
+  normalizeStatus,
+  parseAxeAttachmentBody,
+  resolveEntryMode,
+  resolveProjectName,
+  resolveTestFile,
+  resolveTestLocation,
+} from './playwright-reporter-provenance.js';
+import type {
+  PlaywrightAnnotationLike,
+  PlaywrightAttachmentLike,
+  PlaywrightFullResultLike,
+  PlaywrightRawReport,
+  PlaywrightReporterAxeAttachment,
+  PlaywrightReporterConfigLike,
+  PlaywrightReporterImageAttachment,
+  PlaywrightReporterOptions,
+  PlaywrightReporterTestEntry,
+  PlaywrightSuiteLike,
+  PlaywrightTestCaseLike,
+  PlaywrightTestResultLike,
+} from './playwright-reporter-types.js';
 
-export type PlaywrightTestStatus = 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
-
-export interface PlaywrightAnnotationLike {
-  type: string;
-  description?: string;
-}
-
-export interface PlaywrightAttachmentLike {
-  name: string;
-  contentType: string;
-  path?: string;
-  body?: Buffer | Uint8Array | string;
-}
-
-export interface PlaywrightSuiteLike {
-  title?: string;
-}
-
-export interface PlaywrightTestCaseLike {
-  title: string;
-  titlePath?: () => string[];
-  annotations?: PlaywrightAnnotationLike[];
-}
-
-export interface PlaywrightTestResultLike {
-  status: string;
-  duration?: number;
-  attachments?: PlaywrightAttachmentLike[];
-}
-
-export interface PlaywrightFullResultLike {
-  status?: string;
-}
-
-export interface PlaywrightReporterOptions {
-  outputFile?: string;
-  screenshotsDir?: string;
-}
-
-export interface PlaywrightReporterImageAttachment {
-  path: string;
-  name: string;
-  contentType: string;
-}
-
-export interface PlaywrightReporterAxeAttachment {
-  name: string;
-  path?: string;
-  violations?: unknown[];
-  violationCount?: number;
-}
-
-export interface PlaywrightReporterTestEntry {
-  title: string;
-  fullTitle: string;
-  status: PlaywrightTestStatus;
-  durationMs: number;
-  acIds: string[];
-  state?: string;
-  route?: string;
-  viewport?: string;
-  images: PlaywrightReporterImageAttachment[];
-  axe: PlaywrightReporterAxeAttachment[];
-}
-
-export interface PlaywrightRawReport {
-  version: 1;
-  generatedAt: string;
-  tests: PlaywrightReporterTestEntry[];
-}
+export type {
+  PlaywrightAnnotationLike,
+  PlaywrightAttachmentLike,
+  PlaywrightFullResultLike,
+  PlaywrightProjectHandleLike,
+  PlaywrightProjectLike,
+  PlaywrightRawReport,
+  PlaywrightReporterAxeAttachment,
+  PlaywrightReporterConfigLike,
+  PlaywrightReporterFailure,
+  PlaywrightReporterFailureLocation,
+  PlaywrightReporterImageAttachment,
+  PlaywrightReporterOptions,
+  PlaywrightReporterTestEntry,
+  PlaywrightReporterTestLocation,
+  PlaywrightSuiteLike,
+  PlaywrightTestCaseLike,
+  PlaywrightTestCaseLocationLike,
+  PlaywrightTestErrorLike,
+  PlaywrightTestResultLike,
+  PlaywrightTestStatus,
+  PlaywrightViewportSource,
+} from './playwright-reporter-types.js';
+export { parseAxeAttachmentBody } from './playwright-reporter-provenance.js';
 
 const DEFAULT_OUTPUT_FILE = '.copilot-deliver/evidence/playwright-raw.json';
-const IMAGE_EXT_PATTERN = /\.(?:png|jpe?g|webp)$/i;
-const VALID_STATUSES = new Set<PlaywrightTestStatus>([
-  'passed',
-  'failed',
-  'timedOut',
-  'skipped',
-  'interrupted',
-]);
 
-function normalizeStatus(raw: string): PlaywrightTestStatus {
-  if (VALID_STATUSES.has(raw as PlaywrightTestStatus)) {
-    return raw as PlaywrightTestStatus;
-  }
-  if (raw === 'unexpected') {
-    return 'failed';
-  }
-  if (raw === 'expected' || raw === 'flaky') {
-    return 'passed';
-  }
-  return 'failed';
-}
+const EXTENDED_OPTION_KEYS: ReadonlyArray<keyof PlaywrightReporterOptions> = [
+  'rootDir',
+  'runId',
+  'round',
+  'commitSha',
+  'baseSha',
+  'treeSha',
+  'specPath',
+  'specSha256',
+  'mode',
+  'configSha256',
+  'projectViewports',
+];
 
-function isImageAttachment(attachment: PlaywrightAttachmentLike): boolean {
-  if (!attachment.path) {
-    return false;
-  }
-  return (
-    attachment.contentType.toLowerCase().startsWith('image/') ||
-    IMAGE_EXT_PATTERN.test(attachment.path)
-  );
-}
-
-function parseJsonString(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return undefined;
-  }
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    try {
-      const decoded = Buffer.from(trimmed, 'base64').toString('utf8');
-      return JSON.parse(decoded);
-    } catch {
-      return undefined;
-    }
-  }
-}
-
-export function parseAxeAttachmentBody(
-  body: Buffer | Uint8Array | string | Record<string, unknown>,
-): { violations?: unknown[]; violationCount?: number } | undefined {
-  let parsed: unknown;
-  if (Buffer.isBuffer(body)) {
-    parsed = parseJsonString(body.toString('utf8'));
-  } else if (body instanceof Uint8Array) {
-    parsed = parseJsonString(Buffer.from(body).toString('utf8'));
-  } else if (typeof body === 'string') {
-    parsed = parseJsonString(body);
-  } else if (typeof body === 'object' && body !== null) {
-    parsed = body;
-  }
-
-  if (typeof parsed !== 'object' || parsed === null) {
-    return undefined;
-  }
-
-  const record = parsed as Record<string, unknown>;
-  if (Array.isArray(record.violations)) {
-    return {
-      violations: record.violations,
-      violationCount: record.violations.length,
-    };
-  }
-  if (typeof record.violationCount === 'number' && Number.isFinite(record.violationCount)) {
-    return {
-      violationCount: record.violationCount,
-    };
-  }
-  return undefined;
-}
-
-function extractAnnotationValue(
-  annotations: readonly PlaywrightAnnotationLike[],
-  typeName: string,
-): string | undefined {
-  const target = typeName.toLowerCase();
-  for (const annotation of annotations) {
-    if (annotation.type.trim().toLowerCase() === target) {
-      const value = annotation.description?.trim();
-      if (value && value.length > 0) {
-        return value;
-      }
-    }
-  }
-  return undefined;
-}
-
-function collectAcIds(
-  title: string,
-  annotations: readonly PlaywrightAnnotationLike[],
-): string[] {
-  const parts: string[] = [title];
-  for (const annotation of annotations) {
-    if (annotation.type.trim().toLowerCase() === 'ac' && annotation.description) {
-      for (const token of annotation.description.split(',')) {
-        const trimmed = token.trim();
-        if (trimmed.length > 0) {
-          parts.push(trimmed);
-        }
-      }
-    }
-  }
-  return extractAcIds(parts.join(' '));
+function hasExtendedOptions(options: PlaywrightReporterOptions): boolean {
+  return EXTENDED_OPTION_KEYS.some((key) => options[key] !== undefined);
 }
 
 export class CopilotDeliverPlaywrightReporter {
   readonly options: PlaywrightReporterOptions;
   private entries: PlaywrightReporterTestEntry[] = [];
+  private extended = false;
+  private rootDir = process.cwd();
+  private viewportMap = new Map<string, string>();
+  private startedAt: string | undefined;
 
   constructor(options: PlaywrightReporterOptions = {}) {
     this.options = options;
+    if (hasExtendedOptions(options)) {
+      this.extended = true;
+      if (options.rootDir !== undefined) {
+        this.rootDir = options.rootDir;
+      }
+      this.viewportMap = buildProjectViewportMap(undefined, options.projectViewports);
+    }
   }
 
   printsToStdio(): boolean {
     return false;
   }
 
-  onBegin(_config?: unknown, _suite?: PlaywrightSuiteLike): void {
+  onBegin(config?: unknown, _suite?: PlaywrightSuiteLike): void {
     this.entries = [];
+    if (config !== undefined) {
+      this.extended = true;
+    }
+    if (this.extended) {
+      const configLike =
+        typeof config === 'object' && config !== null
+          ? (config as PlaywrightReporterConfigLike)
+          : undefined;
+      if (this.options.rootDir !== undefined) {
+        this.rootDir = this.options.rootDir;
+      } else if (typeof configLike?.rootDir === 'string' && configLike.rootDir.length > 0) {
+        this.rootDir = configLike.rootDir;
+      }
+      this.viewportMap = buildProjectViewportMap(configLike, this.options.projectViewports);
+      this.startedAt = new Date().toISOString();
+    }
   }
 
   onTestEnd(test: PlaywrightTestCaseLike, result: PlaywrightTestResultLike): void {
@@ -216,31 +129,7 @@ export class CopilotDeliverPlaywrightReporter {
     const axe: PlaywrightReporterAxeAttachment[] = [];
 
     for (const attachment of attachments) {
-      if (attachment.path && isImageAttachment(attachment)) {
-        images.push({
-          path: attachment.path,
-          name: attachment.name,
-          contentType: attachment.contentType,
-        });
-      }
-
-      if (/axe/i.test(attachment.name) && (attachment.path !== undefined || attachment.body !== undefined)) {
-        const parsedBody =
-          attachment.body !== undefined ? parseAxeAttachmentBody(attachment.body) : undefined;
-        const axeEntry: PlaywrightReporterAxeAttachment = {
-          name: attachment.name,
-        };
-        if (attachment.path !== undefined) {
-          axeEntry.path = attachment.path;
-        }
-        if (parsedBody?.violations !== undefined) {
-          axeEntry.violations = parsedBody.violations;
-        }
-        if (parsedBody?.violationCount !== undefined) {
-          axeEntry.violationCount = parsedBody.violationCount;
-        }
-        axe.push(axeEntry);
-      }
+      this.collectAttachments(attachment, images, axe);
     }
 
     const entry: PlaywrightReporterTestEntry = {
@@ -248,7 +137,7 @@ export class CopilotDeliverPlaywrightReporter {
       fullTitle,
       status: normalizeStatus(result.status),
       durationMs: Math.round(result.duration ?? 0),
-      acIds: collectAcIds(test.title, annotations),
+      acIds: collectLegacyAcIds(test.title, annotations),
       images,
       axe,
     };
@@ -261,11 +150,17 @@ export class CopilotDeliverPlaywrightReporter {
     if (route !== undefined) {
       entry.route = route;
     }
-    const viewport = extractAnnotationValue(annotations, 'viewport');
-    if (viewport !== undefined) {
-      entry.viewport = viewport;
+
+    if (!this.extended) {
+      const viewport = extractAnnotationValue(annotations, 'viewport');
+      if (viewport !== undefined) {
+        entry.viewport = viewport;
+      }
+      this.entries.push(entry);
+      return;
     }
 
+    this.applyProvenance(entry, test, result, annotations);
     this.entries.push(entry);
   }
 
@@ -273,13 +168,118 @@ export class CopilotDeliverPlaywrightReporter {
     const outputFile = this.options.outputFile ?? DEFAULT_OUTPUT_FILE;
     await mkdir(path.dirname(outputFile), { recursive: true });
 
-    const report: PlaywrightRawReport = {
-      version: 1,
-      generatedAt: new Date().toISOString(),
-      tests: [...this.entries],
-    };
+    const now = new Date().toISOString();
+    const report: PlaywrightRawReport = this.extended
+      ? this.buildExtendedReport(now)
+      : { version: 1, generatedAt: now, tests: [...this.entries] };
 
     await writeFile(outputFile, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  }
+
+  private collectAttachments(
+    attachment: PlaywrightAttachmentLike,
+    images: PlaywrightReporterImageAttachment[],
+    axe: PlaywrightReporterAxeAttachment[],
+  ): void {
+    if (attachment.path && isImageAttachment(attachment)) {
+      images.push({
+        path: attachment.path,
+        name: attachment.name,
+        contentType: attachment.contentType,
+      });
+    }
+
+    if (/axe/i.test(attachment.name) && (attachment.path !== undefined || attachment.body !== undefined)) {
+      const parsedBody =
+        attachment.body !== undefined ? parseAxeAttachmentBody(attachment.body) : undefined;
+      const axeEntry: PlaywrightReporterAxeAttachment = {
+        name: attachment.name,
+      };
+      if (attachment.path !== undefined) {
+        axeEntry.path = attachment.path;
+      }
+      if (parsedBody?.violations !== undefined) {
+        axeEntry.violations = parsedBody.violations;
+      }
+      if (parsedBody?.violationCount !== undefined) {
+        axeEntry.violationCount = parsedBody.violationCount;
+      }
+      axe.push(axeEntry);
+    }
+  }
+
+  private applyProvenance(
+    entry: PlaywrightReporterTestEntry,
+    test: PlaywrightTestCaseLike,
+    result: PlaywrightTestResultLike,
+    annotations: PlaywrightAnnotationLike[],
+  ): void {
+    const location = resolveTestLocation(test);
+    const file = resolveTestFile(test, this.rootDir);
+    const testId = deriveTestId(test, file, location);
+    const projectName = resolveProjectName(test, this.viewportMap);
+    const annotationViewport = extractAnnotationValue(annotations, 'viewport');
+    const projectViewport =
+      projectName !== undefined ? this.viewportMap.get(projectName) : undefined;
+    const resolvedViewport = projectViewport ?? annotationViewport;
+
+    entry.mode = resolveEntryMode(annotations, this.options.mode);
+    entry.explicitAcIds = collectExplicitAcIds(annotations);
+    const specBinding = extractSpecBindingFromAnnotations(annotations);
+    if (specBinding.specPath !== undefined) {
+      entry.specPath = specBinding.specPath;
+    }
+    if (specBinding.specSha256 !== undefined) {
+      entry.specSha256 = specBinding.specSha256;
+    }
+    entry.annotations = annotations.map((annotation) => ({ ...annotation }));
+    entry.failures = extractFailures(result.errors, this.rootDir);
+
+    if (testId !== undefined) {
+      entry.testId = testId;
+    }
+    if (file !== undefined) {
+      entry.file = file;
+    }
+    if (location !== undefined) {
+      entry.location = location;
+    }
+    if (projectName !== undefined) {
+      entry.projectName = projectName;
+    }
+    if (resolvedViewport !== undefined) {
+      entry.viewport = resolvedViewport;
+      entry.viewportSource = projectViewport !== undefined ? 'project_config' : 'annotation';
+    }
+    if (typeof result.retry === 'number' && Number.isInteger(result.retry) && result.retry >= 0) {
+      entry.retry = result.retry;
+      entry.attempt = result.retry + 1;
+    }
+    if (typeof result.startedAt === 'string' && result.startedAt.length > 0) {
+      entry.startedAt = result.startedAt;
+    }
+  }
+
+  private buildExtendedReport(now: string): PlaywrightRawReport {
+    const o = this.options;
+    const report: PlaywrightRawReport = {
+      version: 1,
+      schemaVersion: 2,
+      generatedAt: now,
+      startedAt: this.startedAt ?? now,
+      finishedAt: now,
+      tests: [...this.entries],
+    };
+    if (o.runId !== undefined) report.runId = o.runId;
+    if (o.round !== undefined) report.round = o.round;
+    if (o.commitSha !== undefined) report.commitSha = o.commitSha;
+    if (o.baseSha !== undefined) report.baseSha = o.baseSha;
+    if (o.treeSha !== undefined) report.treeSha = o.treeSha;
+    if (o.specPath !== undefined) report.specPath = o.specPath;
+    if (o.specSha256 !== undefined) report.specSha256 = o.specSha256;
+    if (o.mode !== undefined) report.mode = o.mode;
+    if (o.configSha256 !== undefined) report.configSha256 = o.configSha256;
+    return report;
   }
 }
 

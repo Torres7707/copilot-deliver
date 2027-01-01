@@ -46,6 +46,96 @@ export const EvidenceCoverageSchema = z.object({
   }),
 });
 
+export const EvidenceBindingReasonCodeSchema = z.enum([
+  'LEGACY_REPORT_SCHEMA',
+  'MISSING_EXECUTION_IDENTITY',
+  'STALE_RUN',
+  'MISSING_ROUND',
+  'STALE_ROUND',
+  'STALE_COMMIT',
+  'STALE_BASE',
+  'MISSING_TREE',
+  'STALE_TREE',
+  'STALE_REPORT_TIME',
+  'MISSING_SPEC_BINDING',
+  'SPEC_DIGEST_MISSING',
+  'SPEC_MISMATCH',
+  'MODE_MISMATCH',
+  'MISSING_FILE',
+  'INVALID_FILE',
+  'MISSING_LOCATION',
+  'MISSING_CASE_ID',
+  'MISSING_PROJECT',
+  'MISSING_MODE',
+  'MISSING_VIEWPORT',
+  'VIEWPORT_SOURCE_ANNOTATION',
+  'VIEWPORT_NOT_ALLOWED',
+  'MISSING_STATE',
+  'TITLE_ONLY_AC',
+  'NO_EXPLICIT_AC',
+  'BINDING_CONFLICT',
+  'DUPLICATE_CASE',
+  'NO_BOUND_TEST',
+  'FAILURE_LOCATION_MISSING',
+]);
+export type EvidenceBindingReasonCode = z.infer<typeof EvidenceBindingReasonCodeSchema>;
+
+export const EvidenceTestFailureLocationSchema = z.object({
+  file: z.string().min(1),
+  line: z.number().int().min(1),
+  column: z.number().int().min(1).optional(),
+});
+
+export const EvidenceTestFailureSchema = z.object({
+  message: z.string().min(1),
+  location: EvidenceTestFailureLocationSchema.optional(),
+  expected: z.string().optional(),
+  actual: z.string().optional(),
+});
+export type EvidenceTestFailure = z.infer<typeof EvidenceTestFailureSchema>;
+
+export const EvidenceBoundTestSchema = z.object({
+  acId: z.string().min(1),
+  specPath: z.string().min(1),
+  specSha256: z.string().regex(SHA256_PATTERN),
+  testId: z.string().min(1),
+  file: z.string().min(1),
+  location: z
+    .object({
+      line: z.number().int().min(1),
+      column: z.number().int().min(1).optional(),
+    })
+    .optional(),
+  projectName: z.string().min(1),
+  viewport: z.string().min(1).optional(),
+  viewportSource: z.enum(['project_config', 'annotation']).optional(),
+  state: z.string().min(1).optional(),
+  mode: EvidenceModeSchema,
+  status: z.enum(['passed', 'failed', 'timedOut', 'skipped', 'interrupted']),
+  title: z.string(),
+  fullTitle: z.string(),
+  failures: z.array(EvidenceTestFailureSchema),
+  reasonCodes: z.array(EvidenceBindingReasonCodeSchema),
+  owned: z.boolean(),
+  retry: z.number().int().min(0).optional(),
+  attempt: z.number().int().min(1).optional(),
+});
+export type EvidenceBoundTest = z.infer<typeof EvidenceBoundTestSchema>;
+
+export const EvidenceManifestBindingSchema = z.object({
+  schemaVersion: z.literal(2),
+  runId: z.string().min(1).optional(),
+  round: z.number().int().min(0).optional(),
+  specSha256: z.string().regex(SHA256_PATTERN).optional(),
+  commitSha: z.string().min(1).optional(),
+  baseSha: z.string().min(1).optional(),
+  treeSha: z.string().min(1).optional(),
+  owned: z.boolean(),
+  degraded: z.boolean(),
+  reasonCodes: z.array(EvidenceBindingReasonCodeSchema),
+});
+export type EvidenceManifestBinding = z.infer<typeof EvidenceManifestBindingSchema>;
+
 export const EvidenceManifestUnitEvidenceSchema = z.object({
   runner: z.string().min(1),
   reportFormat: z.string().min(1),
@@ -68,6 +158,9 @@ export const EvidenceAcEntrySchema = z.object({
   evidenceMode: EvidenceModeSchema.optional(),
   unitEvidence: EvidenceUnitEvidenceSchema.optional(),
   coverage: EvidenceCoverageSchema.optional(),
+  bindingStatus: z.enum(['bound', 'unverified']).optional(),
+  bindingReasons: z.array(EvidenceBindingReasonCodeSchema).optional(),
+  testBindings: z.array(EvidenceBoundTestSchema).optional(),
 });
 
 export const EvidenceManifestSchema = z.object({
@@ -86,6 +179,7 @@ export const EvidenceManifestSchema = z.object({
   unitEvidence: EvidenceManifestUnitEvidenceSchema.optional(),
   /** SHA-256 of the specification file the manifest was generated from (optional, additive). */
   specSha256: z.string().regex(SHA256_PATTERN).optional(),
+  binding: EvidenceManifestBindingSchema.optional(),
 });
 
 export interface EvidenceOptions {
@@ -138,6 +232,9 @@ export interface EvidenceAcEntry {
     branchesPct: number;
     thresholds: { lines: number; branches: number };
   };
+  bindingStatus?: 'bound' | 'unverified';
+  bindingReasons?: EvidenceBindingReasonCode[];
+  testBindings?: EvidenceBoundTest[];
 }
 
 export interface EvidenceManifest {
@@ -164,6 +261,7 @@ export interface EvidenceManifest {
     coverageReportPath?: string;
     coverageSha256?: string;
   };
+  binding?: EvidenceManifestBinding;
 }
 
 export interface EvidenceResult {
