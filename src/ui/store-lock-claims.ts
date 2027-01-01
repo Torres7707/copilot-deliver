@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   atomicWriteJson,
+  isEnoent,
   readFileIfExists,
   removeFileIfExists,
   resolveSafeDirPath,
@@ -37,6 +38,24 @@ async function rmdirIfEmpty(dirPath: string): Promise<void> {
     if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') {
       throw err;
     }
+  }
+}
+
+async function ensureHitClaimsDir(gitDir: string, claimsDir: string, lockPath: string): Promise<string> {
+  try {
+    const prepared = await resolveSafeDirPath(gitDir, claimsDir, {
+      create: true,
+      label: 'worktree lock claims directory',
+    });
+    return prepared.path;
+  } catch (err) {
+    if (isEnoent(err)) {
+      throw lockConflict('Ownership claim directory disappeared', {
+        path: lockPath,
+        lost: true,
+      });
+    }
+    throw err;
   }
 }
 
@@ -96,18 +115,15 @@ export async function acquireOwnershipClaim(
   hooks?: OwnershipClaimHooks,
 ): Promise<OwnershipClaim> {
   const claimsDir = claimDirPath(lockPath);
-  const prepared = await resolveSafeDirPath(gitDir, claimsDir, {
-    create: true,
-    label: 'worktree lock claims directory',
-  });
   const maxAttempts = hooks?.maxAttempts ?? DEFAULT_CLAIM_ATTEMPTS;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const preparedPath = await ensureHitClaimsDir(gitDir, claimsDir, lockPath);
     const instance = randomUUID();
     // Deliberately no timestamp or ordering token: exclusivity is decided only by the absence
     // of any other active claim, never by name comparison.
     const name = `${instance}.claim`;
-    const claimPath = path.join(prepared.path, name);
+    const claimPath = path.join(preparedPath, name);
     if (attempt === 0 && hooks?.beforePublish) {
       await hooks.beforePublish(name);
     }

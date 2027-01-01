@@ -52,6 +52,27 @@ export const UiOpRecordSchema = z
         message: 'Pending op must not store a result',
       });
     }
+    if (value.status === 'completed' && value.result) {
+      if (
+        value.result.runId !== value.runId ||
+        value.result.scope !== value.scope ||
+        value.result.opId !== value.opId ||
+        value.result.rev !== value.revBefore + 1
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['result'],
+          message: 'Completed op result must match op identity and revBefore+1',
+        });
+      }
+      if (value.revAfter !== undefined && value.revAfter !== value.result.rev) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['revAfter'],
+          message: 'Completed op revAfter must match result rev',
+        });
+      }
+    }
   });
 export type UiOpRecord = z.infer<typeof UiOpRecordSchema>;
 
