@@ -1,4 +1,15 @@
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -406,5 +417,135 @@ describe('op journal and idempotent recovery', () => {
     );
     const quarantine = await readdir(uiQuarantineDir(repo, STATE_DIR, SCOPE));
     expect(quarantine.some((name) => name.includes('op-1'))).toBe(true);
+  });
+});
+
+describe('ui op directory safety, links, and permissions', () => {
+  const inputHash = computeUiOpInputHash({
+    action: 'stage0_verdict',
+    payload: { status: 'clear' },
+  });
+
+  async function makeOutsideDir(): Promise<string> {
+    const raw = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-ui-op-outside-'));
+    const dir = await realpath(raw);
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  function ctx(repo: string) {
+    return { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' };
+  }
+
+  it('rejects symlinked ops directories and op records without writing outside', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const opsDir = path.dirname(uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1'));
+    await mkdir(path.dirname(opsDir), { recursive: true });
+    await symlink(outside, opsDir);
+    await expectUiError(
+      beginUiOp({
+        ...ctx(repo),
+        opId: 'op-1',
+        action: 'stage0_verdict',
+        inputHash,
+        expectedRev: 1,
+      }),
+      'STATE_DIR_SYMLINK',
+      2,
+    );
+    expect(await readdir(outside)).toEqual([]);
+
+    const repo2 = await makeTempDir();
+    const outside2 = await makeOutsideDir();
+    await createUiRunState({ repoRoot: repo2, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const opPath2 = uiOpFilePath(repo2, STATE_DIR, SCOPE, 'run-01J', 'op-1');
+    await mkdir(path.dirname(opPath2), { recursive: true });
+    await symlink(path.join(outside2, 'missing.json'), opPath2);
+    await expectUiError(loadUiOpRecord({ ...ctx(repo2), opId: 'op-1' }), 'UNSAFE_PATH', 2);
+    await expectUiError(
+      beginUiOp({
+        ...ctx(repo2),
+        opId: 'op-1',
+        action: 'stage0_verdict',
+        inputHash,
+        expectedRev: 1,
+      }),
+      'UNSAFE_PATH',
+      2,
+    );
+    expect(await readdir(outside2)).toEqual([]);
+  });
+
+  it('rejects hardlinked op records', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const context = ctx(repo);
+    await beginUiOp({
+      ...context,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    const opPath = uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1');
+    await link(opPath, path.join(outside, 'hard-op.json'));
+    await expectUiError(loadUiOpRecord({ ...context, opId: 'op-1' }), 'UNSAFE_PATH', 2);
+    await expectUiError(listUiOps(context), 'UNSAFE_PATH', 2);
+    await expectUiError(
+      completeUiOp({
+        ...context,
+        opId: 'op-1',
+        inputHash,
+        result: stepEnvelope(2, { opId: 'op-1' }),
+      }),
+      'UNSAFE_PATH',
+      2,
+    );
+  });
+
+  it('rejects symlinked quarantine directories when isolating a corrupt op', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const context = ctx(repo);
+    await beginUiOp({
+      ...context,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    const opPath = uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1');
+    await writeFile(opPath, '{corrupt', 'utf8');
+    const quarantineParent = path.join(repo, '.copilot-deliver', 'state', 'ui-v1', 'quarantine');
+    await mkdir(quarantineParent, { recursive: true });
+    await symlink(outside, path.join(quarantineParent, SCOPE));
+    await expectUiError(loadUiOpRecord({ ...context, opId: 'op-1' }), 'STATE_DIR_SYMLINK', 2);
+    expect(await readdir(outside)).toEqual([]);
+    expect(await readFile(opPath, 'utf8')).toBe('{corrupt');
+  });
+
+  it('creates op records with owner-only permissions and no leftover temp files', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const context = ctx(repo);
+    const begun = await beginUiOp({
+      ...context,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    expect(begun.kind).toBe('started');
+    const opPath = uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1');
+    if (process.platform !== 'win32') {
+      const info = await stat(opPath);
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+    const opsDir = path.dirname(opPath);
+    expect((await readdir(opsDir)).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
   });
 });

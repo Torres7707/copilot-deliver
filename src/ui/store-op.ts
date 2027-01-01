@@ -17,6 +17,7 @@ import {
   atomicWriteJson,
   isEnoent,
   removeFileIfExists,
+  resolveSafeDirPath,
 } from './store-atomic.js';
 import {
   UiOpRecordSchema,
@@ -133,7 +134,7 @@ export async function beginUiOp(
     options.runId,
     options.opId,
   );
-  await atomicWriteJson(opPath, parsed.data);
+  await atomicWriteJson(opPath, parsed.data, { rootDir: options.repoRoot, label: 'ui op record' });
   return { kind: 'started', record: parsed.data };
 }
 
@@ -194,7 +195,7 @@ export async function completeUiOp(
     options.runId,
     options.opId,
   );
-  await atomicWriteJson(opPath, parsed.data);
+  await atomicWriteJson(opPath, parsed.data, { rootDir: options.repoRoot, label: 'ui op record' });
   return parsed.data;
 }
 
@@ -294,7 +295,7 @@ export async function reconcileUiOp(
       options.runId,
       options.opId,
     );
-    await removeFileIfExists(opPath);
+    await removeFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
     return { kind: 'not_applied' };
   }
   const record = await completeUiOp({
@@ -318,9 +319,16 @@ export async function listUiOps(options: UiOpStoreOptions): Promise<UiOpRecord[]
     options.scope,
     options.runId,
   );
+  const resolvedOps = await resolveSafeDirPath(options.repoRoot, opsDir, {
+    create: false,
+    label: 'ui ops directory',
+  });
+  if (!resolvedOps.exists) {
+    return [];
+  }
   let entries;
   try {
-    entries = await readdir(opsDir, { withFileTypes: true });
+    entries = await readdir(resolvedOps.path, { withFileTypes: true });
   } catch (err) {
     if (isEnoent(err)) {
       return [];

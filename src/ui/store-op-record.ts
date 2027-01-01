@@ -12,11 +12,8 @@ import {
   uiOpQuarantineMarkerPath,
   uiQuarantineDir,
 } from './scope.js';
-import {
-  quarantineRecord,
-  readFileIfExists,
-  readQuarantineMarker,
-} from './store-atomic.js';
+import { readFileIfExists } from './store-atomic.js';
+import { quarantineRecord, readQuarantineMarker } from './store-quarantine.js';
 import type { UiRunStoreOptions } from './store-run.js';
 
 export const UiOpStatusSchema = z.enum(['pending', 'completed']);
@@ -105,6 +102,7 @@ async function quarantineOpRecord(
     quarantineDir: uiQuarantineDir(options.repoRoot, options.stateDir, options.scope),
     markerPath,
     reason,
+    rootDir: options.repoRoot,
     metadata: {
       kind: 'op',
       runId: options.runId,
@@ -179,7 +177,7 @@ export async function loadUiOpRecord(
     options.runId,
     options.opId,
   );
-  const marker = await readQuarantineMarker(markerPath);
+  const marker = await readQuarantineMarker(markerPath, { rootDir: options.repoRoot });
   if (marker) {
     throw new UiProtocolError(`Op ${options.opId} is quarantined`, {
       reasonCode: 'QUARANTINED_RECORD',
@@ -187,7 +185,7 @@ export async function loadUiOpRecord(
       details: { opId: options.opId, runId: options.runId, scope: options.scope, marker },
     });
   }
-  const raw = await readFileIfExists(opPath);
+  const raw = await readFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
   if (raw === null) {
     return null;
   }

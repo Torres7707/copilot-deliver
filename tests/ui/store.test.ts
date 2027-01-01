@@ -1,4 +1,15 @@
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -452,5 +463,147 @@ describe('corruption quarantine and atomic writes', () => {
     expect(await readFile(target, 'utf8')).toBe('{\n  "ok": true\n}\n');
     const leftovers = (await readdir(repo)).filter((name) => name.startsWith('.tmp-'));
     expect(leftovers).toEqual([]);
+  });
+});
+
+describe('ui state directory safety, link rejection, and permissions', () => {
+  async function makeOutsideDir(): Promise<string> {
+    const raw = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-ui-outside-'));
+    const dir = await realpath(raw);
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it('rejects symlinked stateDir sublevels and never writes outside the worktree', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    const stateRoot = path.join(repo, '.copilot-deliver', 'state');
+    await mkdir(stateRoot, { recursive: true });
+    await symlink(outside, path.join(stateRoot, 'ui-v1'));
+    await expectUiError(
+      createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() }),
+      'STATE_DIR_SYMLINK',
+      2,
+    );
+    expect(await readdir(outside)).toEqual([]);
+
+    const repo2 = await makeTempDir();
+    const outside2 = await makeOutsideDir();
+    const uiRoot2 = path.join(repo2, '.copilot-deliver', 'state', 'ui-v1');
+    await mkdir(uiRoot2, { recursive: true });
+    await symlink(outside2, path.join(uiRoot2, SCOPE));
+    await expectUiError(
+      createUiRunState({ repoRoot: repo2, stateDir: STATE_DIR, scope: SCOPE, seed: seed() }),
+      'STATE_DIR_SYMLINK',
+      2,
+    );
+    expect(await readdir(outside2)).toEqual([]);
+  });
+
+  it('rejects symlinked and hardlinked run records without reading or overwriting them', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    const runPath = uiRunFilePath(repo, STATE_DIR, SCOPE, 'run-01J');
+    await mkdir(path.dirname(runPath), { recursive: true });
+    const outsideRecord = path.join(outside, 'record.json');
+    const valid = buildUiRunState(seed());
+    await writeFile(outsideRecord, `${JSON.stringify(valid, null, 2)}\n`, 'utf8');
+    await symlink(outsideRecord, runPath);
+    await expectUiError(
+      loadUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' }),
+      'UNSAFE_PATH',
+      2,
+    );
+    await expectUiError(
+      createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() }),
+      'UNSAFE_PATH',
+      2,
+    );
+
+    const repo2 = await makeTempDir();
+    const outside2 = await makeOutsideDir();
+    const runPath2 = uiRunFilePath(repo2, STATE_DIR, SCOPE, 'run-01J');
+    await mkdir(path.dirname(runPath2), { recursive: true });
+    const outsideHard = path.join(outside2, 'hard.json');
+    await writeFile(outsideHard, `${JSON.stringify(valid, null, 2)}\n`, 'utf8');
+    await link(outsideHard, runPath2);
+    await expectUiError(
+      loadUiRunState({ repoRoot: repo2, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' }),
+      'UNSAFE_PATH',
+      2,
+    );
+    const hardTarget = path.join(repo2, 'atomic-hard.json');
+    await link(outsideHard, hardTarget);
+    await expectUiError(atomicWriteJson(hardTarget, { ok: true }), 'UNSAFE_PATH', 2);
+    expect(JSON.parse(await readFile(outsideHard, 'utf8'))).toEqual(valid);
+  });
+
+  it('rejects overwriting a hardlinked existing run record on save', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    const created = await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed(),
+    });
+    const runPath = uiRunFilePath(repo, STATE_DIR, SCOPE, 'run-01J');
+    const hardLink = path.join(outside, 'linked-run.json');
+    await link(runPath, hardLink);
+    const before = await readFile(hardLink, 'utf8');
+    await expectUiError(
+      saveUiRunState({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        scope: SCOPE,
+        runId: 'run-01J',
+        state: { ...created, phase: 'stage1' },
+        expectedRev: 1,
+      }),
+      'UNSAFE_PATH',
+      2,
+    );
+    expect(await readFile(hardLink, 'utf8')).toBe(before);
+    await expectUiError(
+      loadUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' }),
+      'UNSAFE_PATH',
+      2,
+    );
+  });
+
+  it('rejects symlinked quarantine directories when isolating a corrupt record', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    const runPath = uiRunFilePath(repo, STATE_DIR, SCOPE, 'run-01J');
+    await mkdir(path.dirname(runPath), { recursive: true });
+    await writeFile(runPath, '{broken', 'utf8');
+    const quarantineParent = path.join(repo, '.copilot-deliver', 'state', 'ui-v1', 'quarantine');
+    await mkdir(quarantineParent, { recursive: true });
+    await symlink(outside, path.join(quarantineParent, SCOPE));
+    await expectUiError(
+      loadUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' }),
+      'STATE_DIR_SYMLINK',
+      2,
+    );
+    expect(await readdir(outside)).toEqual([]);
+    expect(await readFile(runPath, 'utf8')).toBe('{broken');
+  });
+
+  it('creates run records with owner-only permissions and no leftover temp files', async () => {
+    const repo = await makeTempDir();
+    const created = await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed(),
+    });
+    const runPath = uiRunFilePath(repo, STATE_DIR, SCOPE, 'run-01J');
+    expect(created.runId).toBe('run-01J');
+    if (process.platform !== 'win32') {
+      const info = await stat(runPath);
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+    const scopeEntries = await readdir(uiScopeDir(repo, STATE_DIR, SCOPE));
+    expect(scopeEntries.filter((name) => name.startsWith('.tmp-'))).toEqual([]);
   });
 });

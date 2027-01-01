@@ -1,0 +1,165 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, rename } from 'node:fs/promises';
+import path from 'node:path';
+import {
+  assertSafeRegularFile,
+  atomicWriteJson,
+  isEnoent,
+  readFileIfExists,
+  resolveSafeDirPath,
+  type FileAccessOptions,
+} from './store-atomic.js';
+
+export interface QuarantinedRecordInfo {
+  markerPath: string;
+  originalPath: string;
+  quarantinePath: string;
+  reason: string;
+  quarantinedAt: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface QuarantineRecordOptions {
+  filePath: string;
+  quarantineDir: string;
+  markerPath: string;
+  reason: string;
+  metadata?: Record<string, unknown>;
+  rootDir?: string;
+}
+
+export async function quarantineRecord(
+  options: QuarantineRecordOptions,
+): Promise<QuarantinedRecordInfo> {
+  let quarantineDir = options.quarantineDir;
+  let markerPath = options.markerPath;
+  let sourcePath = options.filePath;
+  let sourceExists = true;
+  if (options.rootDir) {
+    const qDir = await resolveSafeDirPath(options.rootDir, options.quarantineDir, {
+      create: true,
+      label: 'ui quarantine dir',
+    });
+    const markerParent = await resolveSafeDirPath(
+      options.rootDir,
+      path.dirname(options.markerPath),
+      { create: true, label: 'ui quarantine marker dir' },
+    );
+    quarantineDir = qDir.path;
+    markerPath = path.join(markerParent.path, path.basename(options.markerPath));
+    const sourceParent = await resolveSafeDirPath(
+      options.rootDir,
+      path.dirname(options.filePath),
+      { create: false, label: 'ui record dir' },
+    );
+    if (!sourceParent.exists) {
+      sourceExists = false;
+    } else {
+      sourcePath = path.join(sourceParent.path, path.basename(options.filePath));
+      const check = await assertSafeRegularFile(sourcePath, { label: 'ui record' });
+      sourceExists = check.exists;
+    }
+  } else {
+    await mkdir(quarantineDir, { recursive: true });
+  }
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const baseName = path.basename(options.filePath, '.json');
+  const quarantinePath = path.join(
+    quarantineDir,
+    `${baseName}-${timestamp}-${randomUUID().slice(0, 8)}.json`,
+  );
+  if (sourceExists) {
+    try {
+      await rename(sourcePath, quarantinePath);
+    } catch (err) {
+      if (!isEnoent(err)) {
+        throw err;
+      }
+    }
+  }
+  const info: QuarantinedRecordInfo = {
+    markerPath,
+    originalPath: options.filePath,
+    quarantinePath,
+    reason: options.reason,
+    quarantinedAt: new Date().toISOString(),
+    ...(options.metadata ? { metadata: options.metadata } : {}),
+  };
+  await atomicWriteJson(markerPath, info, {
+    ...(options.rootDir ? { rootDir: options.rootDir } : {}),
+    label: 'ui quarantine marker',
+  });
+  return info;
+}
+
+export async function readQuarantineMarker(
+  markerPath: string,
+  options?: FileAccessOptions,
+): Promise<QuarantinedRecordInfo | null> {
+  const raw = await readFileIfExists(markerPath, {
+    ...(options?.rootDir ? { rootDir: options.rootDir } : {}),
+    label: 'ui quarantine marker',
+  });
+  if (raw === null) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<QuarantinedRecordInfo>;
+    return {
+      markerPath,
+      originalPath: typeof parsed.originalPath === 'string' ? parsed.originalPath : '',
+      quarantinePath: typeof parsed.quarantinePath === 'string' ? parsed.quarantinePath : '',
+      reason: typeof parsed.reason === 'string' ? parsed.reason : 'QUARANTINED_RECORD',
+      quarantinedAt:
+        typeof parsed.quarantinedAt === 'string' ? parsed.quarantinedAt : '',
+      ...(parsed.metadata && typeof parsed.metadata === 'object'
+        ? { metadata: parsed.metadata as Record<string, unknown> }
+        : {}),
+    };
+  } catch {
+    return {
+      markerPath,
+      originalPath: '',
+      quarantinePath: '',
+      reason: 'CORRUPT_QUARANTINE_MARKER',
+      quarantinedAt: '',
+    };
+  }
+}
+
+export async function listQuarantineMarkers(
+  quarantineDir: string,
+  options?: { rootDir?: string },
+): Promise<QuarantinedRecordInfo[]> {
+  let dir = quarantineDir;
+  if (options?.rootDir) {
+    const resolved = await resolveSafeDirPath(options.rootDir, quarantineDir, {
+      create: false,
+      label: 'ui quarantine dir',
+    });
+    if (!resolved.exists) {
+      return [];
+    }
+    dir = resolved.path;
+  }
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return [];
+    }
+    throw err;
+  }
+  const markers: QuarantinedRecordInfo[] = [];
+  for (const entry of entries.sort()) {
+    if (!entry.endsWith('.marker.json')) {
+      continue;
+    }
+    const info = await readQuarantineMarker(path.join(dir, entry), options);
+    if (info) {
+      markers.push(info);
+    }
+  }
+  return markers;
+}

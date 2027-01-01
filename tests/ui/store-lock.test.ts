@@ -1,4 +1,17 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -33,6 +46,35 @@ async function makeTempDir(): Promise<string> {
   const dir = await realpath(raw);
   tempDirs.push(dir);
   return dir;
+}
+
+async function makeOutsideDir(): Promise<string> {
+  const raw = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-ui-lock-outside-'));
+  const dir = await realpath(raw);
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function getDeadPid(): Promise<number> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const pid = child.pid;
+    await new Promise<void>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', () => resolve());
+    });
+    if (pid === undefined) {
+      continue;
+    }
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+        return pid;
+      }
+    }
+  }
+  throw new Error('Unable to obtain a dead PID');
 }
 
 async function expectUiError(
@@ -91,7 +133,7 @@ describe('whole-worktree lock and lease', () => {
     ).toBe(true);
   });
 
-  it('renews and releases only for the owning instance and takes over expired leases', async () => {
+  it('renews and releases only for the owning instance', async () => {
     const repo = await makeTempDir();
     const first = await acquireWorktreeLock({
       repoRoot: repo,
@@ -120,7 +162,105 @@ describe('whole-worktree lock and lease', () => {
       now: 1_000_100,
     });
     expect(renewed.lease.expiresAt).toBe(new Date(1_002_100).toISOString());
+    await expectUiError(
+      releaseWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        instance: 'other-instance',
+      }),
+      'LOCK_CONFLICT',
+      2,
+    );
+    expect(
+      await isWorktreeLockActive({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_000_101,
+      }),
+    ).toBe(true);
+    expect(
+      await releaseWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        instance: first.record.instance,
+      }),
+    ).toBe(true);
+    expect(
+      await isWorktreeLockActive({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_000_101,
+      }),
+    ).toBe(false);
+  });
 
+  it('does not take over a live same-host PID after lease expiry (long-running command)', async () => {
+    const repo = await makeTempDir();
+    const active = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
+    // A fake clock past expiresAt alone must not allow stealing from a live same-host process.
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        ttlMs: 5000,
+        now: 1_010_000,
+      }),
+      'LOCK_CONFLICT',
+      2,
+    );
+    expect(
+      await isWorktreeLockActive({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_010_000,
+      }),
+    ).toBe(true);
+    const renewed = await renewWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      instance: active.record.instance,
+      ttlMs: 5000,
+      now: 1_010_000,
+    });
+    expect(renewed.lease.expiresAt).toBe(new Date(1_015_000).toISOString());
+    expect(
+      await releaseWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        instance: active.record.instance,
+      }),
+    ).toBe(true);
+  });
+
+  it('takes over an expired dead same-host lock and blocks old owner overwrite or delete', async () => {
+    // The previous test assumed a fake clock past expiresAt was enough to take over while using
+    // process.pid as the holder. Same-host live PIDs now fail closed, so expiry takeover uses a
+    // dead PID and live-PID behaviour is asserted separately above.
+    const repo = await makeTempDir();
+    const deadPid = await getDeadPid();
+    const first = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
     const second = await acquireWorktreeLock({
       repoRoot: repo,
       stateDir: STATE_DIR,
@@ -129,6 +269,22 @@ describe('whole-worktree lock and lease', () => {
       now: 1_003_000,
     });
     expect(second.record.instance).not.toBe(first.record.instance);
+    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const afterTakeover = await readFile(lockPath, 'utf8');
+
+    await expectUiError(
+      renewWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        instance: first.record.instance,
+        ttlMs: 9000,
+        now: 1_003_100,
+      }),
+      'LOCK_CONFLICT',
+      2,
+    );
+    expect(await readFile(lockPath, 'utf8')).toBe(afterTakeover);
     await expectUiError(
       releaseWorktreeLock({
         repoRoot: repo,
@@ -139,6 +295,7 @@ describe('whole-worktree lock and lease', () => {
       'LOCK_CONFLICT',
       2,
     );
+    expect(await readFile(lockPath, 'utf8')).toBe(afterTakeover);
     expect(
       await isWorktreeLockActive({
         repoRoot: repo,
@@ -155,14 +312,191 @@ describe('whole-worktree lock and lease', () => {
         instance: second.record.instance,
       }),
     ).toBe(true);
+  });
+
+  it('fails closed for remote or unknown liveness even after lease expiry', async () => {
+    const repo = await makeTempDir();
+    const remote = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      host: 'remote-host.invalid',
+      pid: 424242,
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        ttlMs: 5000,
+        now: 1_010_000,
+      }),
+      'LOCK_CONFLICT',
+      2,
+    );
     expect(
       await isWorktreeLockActive({
         repoRoot: repo,
         stateDir: STATE_DIR,
         worktreeKey: WORKTREE_KEY,
-        now: 1_003_001,
+        now: 1_010_000,
       }),
-    ).toBe(false);
+    ).toBe(true);
+    expect(
+      await releaseWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        instance: remote.record.instance,
+      }),
+    ).toBe(true);
+  });
+
+  it('recovers stale .takeover guard files and leaves no guard behind', async () => {
+    const repo = await makeTempDir();
+    const deadPid = await getDeadPid();
+    await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
+    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const guardPath = `${lockPath}.takeover`;
+    await writeFile(guardPath, '{corrupt', 'utf8');
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(guardPath, oldTime, oldTime);
+    const recovered = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      ttlMs: 5000,
+      now: Date.now(),
+    });
+    expect(recovered.record.pid).toBe(process.pid);
+    await expect(stat(guardPath)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const repo2 = await makeTempDir();
+    const deadPid2 = await getDeadPid();
+    await acquireWorktreeLock({
+      repoRoot: repo2,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid2,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
+    const lockPath2 = uiLockPath(repo2, STATE_DIR, WORKTREE_KEY);
+    const guardPath2 = `${lockPath2}.takeover`;
+    await writeFile(
+      guardPath2,
+      JSON.stringify({
+        version: 1,
+        host: os.hostname(),
+        pid: deadPid2,
+        instance: 'crashed-guard',
+        acquiredAt: new Date(1_000_000).toISOString(),
+        expiresAt: new Date(1_005_000).toISOString(),
+      }),
+      'utf8',
+    );
+    const recovered2 = await acquireWorktreeLock({
+      repoRoot: repo2,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      ttlMs: 5000,
+      now: 1_010_000,
+    });
+    expect(recovered2.record.pid).toBe(process.pid);
+    await expect(stat(guardPath2)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('serializes concurrent acquisitions and expired takeovers', async () => {
+    const repo = await makeTempDir();
+    const fresh = await Promise.allSettled(
+      Array.from({ length: 6 }, () =>
+        acquireWorktreeLock({
+          repoRoot: repo,
+          stateDir: STATE_DIR,
+          worktreeKey: WORKTREE_KEY,
+          ttlMs: 5000,
+          now: 1_000_000,
+        }),
+      ),
+    );
+    const freshWon = fresh.filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireWorktreeLock>>> =>
+        result.status === 'fulfilled',
+    );
+    expect(freshWon.length).toBe(1);
+    const freshLost = fresh.filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    expect(freshLost.length).toBe(5);
+    for (const result of freshLost) {
+      expect(result.reason).toBeInstanceOf(UiProtocolError);
+      expect((result.reason as UiProtocolError).reasonCode).toBe('LOCK_CONFLICT');
+    }
+    const winner = freshWon[0]?.value;
+    expect(winner).toBeDefined();
+    if (!winner) {
+      throw new Error('missing fresh lock winner');
+    }
+    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockDir = path.dirname(lockPath);
+    expect((await readdir(lockDir)).filter((name) => name.includes('.takeover'))).toEqual([]);
+    expect(
+      await releaseWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        instance: winner.record.instance,
+      }),
+    ).toBe(true);
+
+    const deadPid = await getDeadPid();
+    const expired = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 2_000_000,
+    });
+    const contenders = await Promise.allSettled(
+      Array.from({ length: 6 }, () =>
+        acquireWorktreeLock({
+          repoRoot: repo,
+          stateDir: STATE_DIR,
+          worktreeKey: WORKTREE_KEY,
+          ttlMs: 5000,
+          now: 2_010_000,
+        }),
+      ),
+    );
+    const takeoverWon = contenders.filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireWorktreeLock>>> =>
+        result.status === 'fulfilled',
+    );
+    expect(takeoverWon.length).toBe(1);
+    const takeoverWinner = takeoverWon[0]?.value;
+    expect(takeoverWinner).toBeDefined();
+    if (!takeoverWinner) {
+      throw new Error('missing takeover winner');
+    }
+    expect(takeoverWinner.record.instance).not.toBe(expired.record.instance);
+    const finalRecord = WorktreeLockSchema.parse(
+      JSON.parse(await readFile(lockPath, 'utf8')) as unknown,
+    );
+    expect(finalRecord.instance).toBe(takeoverWinner.record.instance);
+    expect((await readdir(lockDir)).filter((name) => name.includes('.takeover'))).toEqual([]);
   });
 
   it('fails closed on corrupt lock files', async () => {
@@ -188,5 +522,94 @@ describe('whole-worktree lock and lease', () => {
         now: 1_000_000,
       }),
     ).toBe(true);
+  });
+
+  it('rejects symlinked lock directories and lock files without writing outside', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockDir = path.dirname(lockPath);
+    await mkdir(path.dirname(lockDir), { recursive: true });
+    await symlink(outside, lockDir);
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_000_000,
+      }),
+      'STATE_DIR_SYMLINK',
+      2,
+    );
+    expect(await readdir(outside)).toEqual([]);
+
+    const repo2 = await makeTempDir();
+    const outside2 = await makeOutsideDir();
+    const lockPath2 = uiLockPath(repo2, STATE_DIR, WORKTREE_KEY);
+    await mkdir(path.dirname(lockPath2), { recursive: true });
+    await symlink(path.join(outside2, 'lock-target.json'), lockPath2);
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo2,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_000_000,
+      }),
+      'UNSAFE_PATH',
+      2,
+    );
+    expect(await readdir(outside2)).toEqual([]);
+  });
+
+  it('rejects hardlinked lock files and creates owner-only lock files', async () => {
+    const repo = await makeTempDir();
+    const outside = await makeOutsideDir();
+    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    await mkdir(path.dirname(lockPath), { recursive: true });
+    const outsideLock = path.join(outside, 'lock.json');
+    await writeFile(
+      outsideLock,
+      JSON.stringify({
+        version: 1,
+        worktreeKey: WORKTREE_KEY,
+        host: os.hostname(),
+        pid: process.pid,
+        instance: 'existing',
+        lease: {
+          acquiredAt: new Date(1_000_000).toISOString(),
+          renewedAt: new Date(1_000_000).toISOString(),
+          expiresAt: new Date(1_005_000).toISOString(),
+          ttlMs: 5000,
+        },
+        scope: SCOPE,
+      }),
+      'utf8',
+    );
+    await link(outsideLock, lockPath);
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_000_001,
+      }),
+      'UNSAFE_PATH',
+      2,
+    );
+
+    const repo2 = await makeTempDir();
+    const acquired = await acquireWorktreeLock({
+      repoRoot: repo2,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      now: 1_000_000,
+    });
+    if (process.platform !== 'win32') {
+      const info = await stat(acquired.path);
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+    const lockDirEntries = await readdir(path.dirname(acquired.path));
+    expect(lockDirEntries.filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+    expect(lockDirEntries.filter((name) => name.includes('.takeover'))).toEqual([]);
   });
 });
