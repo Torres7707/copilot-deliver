@@ -17,6 +17,14 @@ export interface OwnershipClaim {
   instance: string;
 }
 
+export interface OwnershipClaimHooks {
+  beforePublish?: (claimName: string) => Promise<void>;
+  retryDelayMs?: number;
+  maxAttempts?: number;
+}
+
+const DEFAULT_CLAIM_ATTEMPTS = 24;
+
 function claimDirPath(lockPath: string): string {
   return `${lockPath}.claims`;
 }
@@ -32,91 +40,127 @@ async function rmdirIfEmpty(dirPath: string): Promise<void> {
   }
 }
 
+async function delay(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function scanClaims(
+  gitDir: string,
+  claimsDir: string,
+  lockPath: string,
+  selfName: string,
+): Promise<{ dirPath: string; selfActive: boolean; otherActive: string[] }> {
+  const dir = await resolveSafeDirPath(gitDir, claimsDir, {
+    create: false,
+    label: 'worktree lock claims directory',
+  });
+  if (!dir.exists) {
+    throw lockConflict('Ownership claim directory disappeared', {
+      path: lockPath,
+      lost: true,
+    });
+  }
+  const entries = (await readdir(dir.path)).filter((entry) => entry.endsWith('.claim'));
+  let selfActive = false;
+  const otherActive: string[] = [];
+  for (const entry of entries) {
+    const candidatePath = path.join(dir.path, entry);
+    const raw = await readFileIfExists(candidatePath, {
+      rootDir: gitDir,
+      label: 'ownership claim',
+    });
+    if (raw === null) {
+      continue;
+    }
+    if (await isClaimStale(candidatePath, raw)) {
+      // Each claim has a unique filename, so removing a stale claim cannot affect a
+      // contender's live claim.
+      await removeFileIfExists(candidatePath, {
+        rootDir: gitDir,
+        label: 'ownership claim',
+      });
+      continue;
+    }
+    if (entry === selfName) {
+      selfActive = true;
+    } else {
+      otherActive.push(entry);
+    }
+  }
+  return { dirPath: dir.path, selfActive, otherActive };
+}
+
 export async function acquireOwnershipClaim(
   gitDir: string,
   lockPath: string,
+  hooks?: OwnershipClaimHooks,
 ): Promise<OwnershipClaim> {
   const claimsDir = claimDirPath(lockPath);
   const prepared = await resolveSafeDirPath(gitDir, claimsDir, {
     create: true,
     label: 'worktree lock claims directory',
   });
-  const instance = randomUUID();
-  const name = `${Date.now().toString().padStart(15, '0')}-${process.pid}-${instance}.claim`;
-  const claimPath = path.join(prepared.path, name);
-  await atomicWriteJson(
-    claimPath,
-    {
-      version: 1,
-      host: os.hostname(),
-      pid: process.pid,
-      instance,
-      name,
-      acquiredAt: new Date().toISOString(),
-    },
-    { rootDir: gitDir, label: 'ownership claim' },
-  );
+  const maxAttempts = hooks?.maxAttempts ?? DEFAULT_CLAIM_ATTEMPTS;
 
-  try {
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const dir = await resolveSafeDirPath(gitDir, claimsDir, {
-        create: false,
-        label: 'worktree lock claims directory',
-      });
-      if (!dir.exists) {
-        throw lockConflict('Ownership claim directory disappeared', {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const instance = randomUUID();
+    // Deliberately no timestamp or ordering token: exclusivity is decided only by the absence
+    // of any other active claim, never by name comparison.
+    const name = `${instance}.claim`;
+    const claimPath = path.join(prepared.path, name);
+    if (attempt === 0 && hooks?.beforePublish) {
+      await hooks.beforePublish(name);
+    }
+    try {
+      await atomicWriteJson(
+        claimPath,
+        {
+          version: 1,
+          host: os.hostname(),
+          pid: process.pid,
+          instance,
+          name,
+          acquiredAt: new Date().toISOString(),
+        },
+        { rootDir: gitDir, label: 'ownership claim' },
+      );
+    } catch (err) {
+      await removeFileIfExists(claimPath, {
+        rootDir: gitDir,
+        label: 'ownership claim',
+      }).catch(() => undefined);
+      await rmdirIfEmpty(claimsDir).catch(() => undefined);
+      throw err;
+    }
+    let entered = false;
+    try {
+      const scan = await scanClaims(gitDir, claimsDir, lockPath, name);
+      if (!scan.selfActive) {
+        throw lockConflict('Ownership claim lost during acquisition', {
           path: lockPath,
           lost: true,
         });
       }
-      const entries = (await readdir(dir.path))
-        .filter((entry) => entry.endsWith('.claim'))
-        .sort();
-      const active: string[] = [];
-      for (const entry of entries) {
-        const candidatePath = path.join(dir.path, entry);
-        const raw = await readFileIfExists(candidatePath, {
+      if (scan.otherActive.length === 0) {
+        entered = true;
+        return { claimPath, claimsDir: scan.dirPath, name, instance };
+      }
+    } finally {
+      if (!entered) {
+        await removeFileIfExists(claimPath, {
           rootDir: gitDir,
           label: 'ownership claim',
-        });
-        if (raw === null) {
-          continue;
-        }
-        if (await isClaimStale(candidatePath, raw)) {
-          // Each claim has a unique filename, so removing a stale claim cannot affect a
-          // contender's live claim.
-          await removeFileIfExists(candidatePath, {
-            rootDir: gitDir,
-            label: 'ownership claim',
-          });
-          continue;
-        }
-        active.push(entry);
+        }).catch(() => undefined);
       }
-      const winner = active[0];
-      if (winner === undefined) {
-        continue;
-      }
-      if (winner === name) {
-        return { claimPath, claimsDir: dir.path, name, instance };
-      }
-      throw lockConflict('Another writer is changing worktree lock ownership', {
-        path: lockPath,
-        takeover: true,
-        winner,
-      });
     }
-    throw lockConflict('Unable to serialize worktree lock ownership change', {
-      path: lockPath,
-      takeover: true,
-    });
-  } catch (err) {
-    await removeFileIfExists(claimPath, { rootDir: gitDir, label: 'ownership claim' }).catch(
-      () => undefined,
-    );
-    await rmdirIfEmpty(claimsDir).catch(() => undefined);
-    throw err;
+    const waitMs = hooks?.retryDelayMs ?? 2 + Math.floor(Math.random() * 6);
+    await delay(waitMs);
   }
+  await rmdirIfEmpty(claimsDir).catch(() => undefined);
+  throw lockConflict('Another writer is changing worktree lock ownership', {
+    path: lockPath,
+    takeover: true,
+  });
 }
 
 export async function releaseOwnershipClaim(
