@@ -38,6 +38,22 @@ export type {
 } from './types.js';
 export { isPlaceholderCodeowner } from './codeowners.js';
 export { STANDARD_POSIX_NODE_DIRS, checkNodePath } from './checks-env.js';
+export { runUiPreflight } from './ui.js';
+export type {
+  UiCapabilityState,
+  UiCapabilityStatus,
+  UiPreflightAuthorization,
+  UiPreflightCapabilities,
+  UiPreflightCheck,
+  UiPreflightCheckCategory,
+  UiPreflightCheckStatus,
+  UiPreflightCheckSummary,
+  UiPreflightDowngrade,
+  UiPreflightOptions,
+  UiPreflightProtocolVersion,
+  UiPreflightReport,
+  UiPreflightStaticReadiness,
+} from './ui.js';
 
 function buildModeReadiness(checks: readonly DoctorCheckItem[]): DoctorModeReadiness[] {
   const byId = new Map(checks.map((item) => [item.id, item]));

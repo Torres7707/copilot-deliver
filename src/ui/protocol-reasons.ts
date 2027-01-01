@@ -1,0 +1,168 @@
+import { z } from 'zod';
+import { CopilotDeliverError } from '../core/errors.js';
+
+export const UI_REASON_CODES = [
+  'OK',
+  'IDEMPOTENT_REPLAY',
+  'APPROVAL_SOURCE_UNVERIFIED',
+  'TRUSTED_SPEC_REGISTERED',
+  'WAITING_VERIFIER',
+  'POLICY_FORBIDDEN_FIELD',
+  'POLICY_FORBIDDEN_ACTION',
+  'POLICY_REFUSED',
+  'INVALID_INPUT',
+  'INVALID_STATE',
+  'INVALID_TRANSITION',
+  'INVALID_BRANCH_REF',
+  'INVALID_GENERATION',
+  'PRECONDITION_FAILED',
+  'INTERNAL_ERROR',
+  'IO_ERROR',
+  'PARSE_ERROR',
+  'STALE_REV',
+  'LOCK_CONFLICT',
+  'SCOPE_MISMATCH',
+  'WORKTREE_MISMATCH',
+  'BRANCH_MISMATCH',
+  'GENERATION_MISMATCH',
+  'OP_INPUT_MISMATCH',
+  'OP_PENDING',
+  'OP_RECONCILIATION_REQUIRED',
+  'UNKNOWN_RUN',
+  'UNKNOWN_OP',
+  'RUN_ALREADY_EXISTS',
+  'CORRUPT_RECORD',
+  'QUARANTINED_RECORD',
+  'UNSUPPORTED_VERSION',
+  'UNSAFE_PATH',
+  'STATE_DIR_NOT_IGNORED',
+  'STATE_DIR_SYMLINK',
+  'STATE_DIR_OUTSIDE_WORKTREE',
+  'DETACHED_HEAD',
+  'NOT_A_GIT_REPOSITORY',
+  'NO_CANDIDATE',
+  'MULTIPLE_CANDIDATES',
+  'ACTIVE_RUN',
+  'DRAFT_SAVED',
+  'AWAITING_APPROVAL',
+  'NEEDS_CLARIFICATION',
+  'CONTRACT_CONFLICT',
+  'BLOCKED',
+  'REPAIR_REQUIRED',
+  'REPAIR_BUDGET_EXHAUSTED',
+  'CIRCUIT_BREAKER_TRIPPED',
+  'LEGACY_UNVERIFIED',
+  'STALE',
+  'SPEC_DRIFT',
+  'SPEC_NOT_REGISTERED',
+  'SHA_MISMATCH',
+  'TRUST_ANCHOR_MISMATCH',
+  'UNTRUSTED_APPROVAL',
+  'APPROVAL_INVALID',
+  'APPROVAL_EXPIRED',
+  'APPROVAL_REPLAYED',
+  'REGISTRY_INVALID',
+  'DRAFT_INVALID',
+  'DRAFT_EXPIRED',
+  'BRANCH_CONFLICT',
+  'FOREIGN_STAGED_FILES',
+  'COMMIT_REFUSED',
+  'GATES_FAILED',
+  'EVIDENCE_MISSING',
+  'EVIDENCE_STALE',
+  'STALE_REPORT',
+  'PENDING_VERIFIER',
+  'REVIEWED_UNVERIFIED',
+  'INDEPENDENT_PASS_DISABLED',
+  'HANDOFF_PREFS_MISSING',
+  'HANDOFF_UNVERIFIED',
+  'MODEL_AMBIGUOUS',
+  'MODEL_OMITTED',
+  'SAME_MODEL',
+  'SAME_CHAT',
+  'IDENTITY_UNKNOWN',
+  'RECEIPT_INVALID',
+  'RECEIPT_EXPIRED',
+  'RECEIPT_REPLAYED',
+  'READONLY_VIOLATION',
+  'ROLE_DENIED',
+] as const;
+export type UiReasonCode = (typeof UI_REASON_CODES)[number];
+export const UiReasonCodeSchema = z.enum(UI_REASON_CODES);
+
+export const UI_EXIT_CODES = {
+  handled: 0,
+  error: 1,
+  policyRefusal: 2,
+  blocked: 3,
+} as const;
+export type UiExitCode = (typeof UI_EXIT_CODES)[keyof typeof UI_EXIT_CODES];
+
+const REASON_EXIT_CODES: Partial<Record<UiReasonCode, UiExitCode>> = {
+  POLICY_FORBIDDEN_FIELD: 2,
+  POLICY_FORBIDDEN_ACTION: 2,
+  POLICY_REFUSED: 2,
+  INVALID_TRANSITION: 2,
+  INVALID_BRANCH_REF: 2,
+  INVALID_GENERATION: 2,
+  PRECONDITION_FAILED: 2,
+  STALE_REV: 2,
+  LOCK_CONFLICT: 2,
+  SCOPE_MISMATCH: 2,
+  WORKTREE_MISMATCH: 2,
+  BRANCH_MISMATCH: 2,
+  GENERATION_MISMATCH: 2,
+  OP_INPUT_MISMATCH: 2,
+  RUN_ALREADY_EXISTS: 2,
+  UNSAFE_PATH: 2,
+  STATE_DIR_NOT_IGNORED: 2,
+  STATE_DIR_SYMLINK: 2,
+  STATE_DIR_OUTSIDE_WORKTREE: 2,
+  DETACHED_HEAD: 2,
+  UNTRUSTED_APPROVAL: 2,
+  APPROVAL_INVALID: 2,
+  APPROVAL_EXPIRED: 2,
+  APPROVAL_REPLAYED: 2,
+  REGISTRY_INVALID: 2,
+  DRAFT_INVALID: 2,
+  DRAFT_EXPIRED: 2,
+  SPEC_NOT_REGISTERED: 2,
+  SHA_MISMATCH: 2,
+  TRUST_ANCHOR_MISMATCH: 2,
+  BRANCH_CONFLICT: 2,
+  FOREIGN_STAGED_FILES: 2,
+  COMMIT_REFUSED: 2,
+  READONLY_VIOLATION: 2,
+  ROLE_DENIED: 2,
+  CONTRACT_CONFLICT: 3,
+  BLOCKED: 3,
+  REPAIR_BUDGET_EXHAUSTED: 3,
+  CIRCUIT_BREAKER_TRIPPED: 3,
+};
+
+export function uiExitCodeForReason(reasonCode: UiReasonCode): UiExitCode {
+  return REASON_EXIT_CODES[reasonCode] ?? UI_EXIT_CODES.error;
+}
+
+export interface UiProtocolErrorOptions {
+  reasonCode: UiReasonCode;
+  exitCode?: UiExitCode;
+  details?: Record<string, unknown>;
+  cause?: unknown;
+}
+
+export class UiProtocolError extends CopilotDeliverError {
+  readonly reasonCode: UiReasonCode;
+  readonly exitCode: UiExitCode;
+
+  constructor(message: string, options: UiProtocolErrorOptions) {
+    super(
+      message,
+      options.reasonCode,
+      options.details,
+      options.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.reasonCode = options.reasonCode;
+    this.exitCode = options.exitCode ?? uiExitCodeForReason(options.reasonCode);
+  }
+}
