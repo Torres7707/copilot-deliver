@@ -310,3 +310,23 @@ describe('config: runner models', () => {
     expect(explicitEmpty.runner.verifierModel).toBe('');
   });
 });
+
+describe('config: ui.requireTrustedApproval extension', () => {
+  it('stays backward compatible with legacy configs and parses the strict approval flag', () => {
+    const legacy = parseConfigJson(JSON.stringify({ version: 1, mode: 'enforce' }));
+    expect(legacy.ui.requireTrustedApproval).toBe(false);
+
+    const strict = parseConfigJson(
+      JSON.stringify({ version: 1, ui: { requireTrustedApproval: true } }),
+    );
+    expect(strict.ui.requireTrustedApproval).toBe(true);
+    expect(strict.mode).toBe('enforce');
+
+    expect(() =>
+      parseConfigJson(JSON.stringify({ ui: { requireTrustedApproval: 'yes' } })),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfigJson(JSON.stringify({ ui: { requireTrustedApproval: true, other: 1 } })),
+    ).toThrow(ConfigError);
+  });
+});
