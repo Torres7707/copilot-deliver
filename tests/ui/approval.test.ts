@@ -365,6 +365,123 @@ describe('resolveUiApproval: legacy explicit with policy confirmed absent', () =
   });
 });
 
+describe('resolveUiApproval: project boundary inside one Git worktree', () => {
+  const absentDeps: UiApprovalDependencies = { policyReader: async () => null };
+
+  async function createSubprojectFixture() {
+    const fixture = await createApprovalFixture({ specAtBase: false, registryAtBase: false });
+    const sub = path.join(fixture.root, 'packages/sub');
+    const rootConfig = JSON.stringify({ mode: 'enforce' }, null, 2);
+    const subConfig = JSON.stringify({ mode: 'enforce' }, null, 8);
+    // Root project gets its own governance + spec + registry.
+    await writeRepoFile(fixture.root, CONFIG_REL_PATH, rootConfig);
+    await writeRepoFile(fixture.root, SPEC_REL_PATH, '# Root Spec\n');
+    await writeRepoFile(
+      fixture.root,
+      REGISTRY_REL_PATH,
+      JSON.stringify({
+        version: 1,
+        specs: [{ path: SPEC_REL_PATH, sha256: sha256('# Root Spec\n') }],
+      }),
+    );
+    // Subproject lives under packages/sub inside the same Git worktree with its own
+    // identical governance config (different whitespace), a same-named spec and registry.
+    await writeRepoFile(sub, CONFIG_REL_PATH, subConfig);
+    await writeRepoFile(sub, SPEC_REL_PATH, '# Sub Spec\n');
+    await writeRepoFile(
+      sub,
+      REGISTRY_REL_PATH,
+      JSON.stringify({
+        version: 1,
+        specs: [{ path: SPEC_REL_PATH, sha256: sha256('# Sub Spec\n') }],
+      }),
+    );
+    await git(fixture.root, ['add', '-A']);
+    await git(fixture.root, ['commit', '-q', '-m', 'root and subproject governance']);
+    const base = (await git(fixture.root, ['rev-parse', 'HEAD'])).trim();
+    await git(fixture.root, ['update-ref', 'refs/remotes/origin/main', base]);
+    await git(fixture.root, ['update-ref', 'refs/heads/main', base]);
+    return { root: fixture.root, sub, base, worktreeKey: fixture.worktreeKey };
+  }
+
+  it('does not let a subproject obtain the root project legacy authorization', async () => {
+    const { root, sub, base, worktreeKey } = await createSubprojectFixture();
+    const resolution = await resolveUiApproval(
+      { cwd: sub, worktreeKey, specPath: SPEC_REL_PATH },
+      absentDeps,
+    );
+    expect(resolution.baseSha).toBe(base);
+    expect(resolution.candidates).toEqual([
+      {
+        specPath: SPEC_REL_PATH,
+        specDigest: sha256('# Sub Spec\n'),
+        origin: 'legacy_explicit',
+      },
+    ]);
+    expect(resolution.candidates[0]?.specDigest).not.toBe(sha256('# Root Spec\n'));
+
+    // Root must still see the root spec, not the subproject one.
+    const rootResolution = await resolveUiApproval(
+      { cwd: root, worktreeKey, specPath: SPEC_REL_PATH },
+      absentDeps,
+    );
+    expect(rootResolution.candidates[0]?.specDigest).toBe(sha256('# Root Spec\n'));
+  });
+
+  it('fails closed when a cwd is nested below the project root inside the Git worktree', async () => {
+    const { sub, worktreeKey } = await createSubprojectFixture();
+    // A directory below the project root is not itself a project with its own governance config.
+    const nested = path.join(sub, 'docs');
+    await expectPolicyRefusal(
+      resolveUiApproval({ cwd: nested, worktreeKey, specPath: SPEC_REL_PATH }, absentDeps),
+    );
+  });
+
+  it('does not let the root project adopt the subproject registry at B', async () => {
+    const { root, sub, base, worktreeKey } = await createSubprojectFixture();
+    const policyDeps: UiApprovalDependencies = {
+      policyReader: async () => ({
+        path: '/private/etc/copilot-deliver/trust.json',
+        digest: 'a'.repeat(64),
+        policy: {
+          version: 1,
+          worktrees: { [worktreeKey]: { baseRef: 'refs/remotes/origin/main', reviewedCommit: base } },
+        },
+      }),
+    };
+    const rootResolution = await resolveUiApproval(
+      { cwd: root, worktreeKey, specPath: SPEC_REL_PATH },
+      policyDeps,
+    );
+    expect(rootResolution.baseSha).toBe(base);
+    expect(rootResolution.candidates).toEqual([
+      {
+        specPath: SPEC_REL_PATH,
+        specDigest: sha256('# Root Spec\n'),
+        approvalRef: `trusted:${SPEC_REL_PATH}@${sha256('# Root Spec\n')}`,
+        origin: 'ui_trusted',
+      },
+    ]);
+    const subResolution = await resolveUiApproval(
+      { cwd: sub, worktreeKey, specPath: SPEC_REL_PATH },
+      policyDeps,
+    );
+    expect(subResolution.candidates[0]?.specDigest).toBe(sha256('# Sub Spec\n'));
+  });
+
+  it('fails closed when a subproject has no own governance config or spec', async () => {
+    const { root, sub, worktreeKey } = await createSubprojectFixture();
+    const bare = path.join(root, 'packages/no-config');
+    await writeRepoFile(bare, 'docs/specs/order-export.md', '# Bare Spec\n');
+    await expectPolicyRefusal(
+      resolveUiApproval({ cwd: bare, worktreeKey, specPath: SPEC_REL_PATH }, absentDeps),
+    );
+    await expectPolicyRefusal(
+      resolveUiApproval({ cwd: sub, worktreeKey, specPath: 'docs/specs/missing.md' }, absentDeps),
+    );
+  });
+});
+
 describe('resolveUiApproval: path and git bypass resistance', () => {
   const absentDeps: UiApprovalDependencies = { policyReader: async () => null };
 
@@ -388,15 +505,17 @@ describe('resolveUiApproval: path and git bypass resistance', () => {
     );
   });
 
-  it('anchors to canonical worktree root when called from a subdirectory', async () => {
+  it('fails closed when cwd is below the project root instead of using the worktree root', async () => {
     const fixture = await createApprovalFixture();
     const subdir = path.join(fixture.root, 'docs');
-    const resolution = await resolveUiApproval(
-      { cwd: subdir, worktreeKey: fixture.worktreeKey, specPath: SPEC_REL_PATH },
-      absentDeps,
+    // docs/ has no own governance config and is not the project root; do not silently
+    // borrow the worktree-root authorization for arbitrary subdirectories.
+    await expectPolicyRefusal(
+      resolveUiApproval(
+        { cwd: subdir, worktreeKey: fixture.worktreeKey, specPath: SPEC_REL_PATH },
+        absentDeps,
+      ),
     );
-    expect(resolution.candidates).toHaveLength(1);
-    expect(resolution.baseSha).toBe(fixture.baseSha);
   });
 
   it('ignores git replace objects when resolving baseline commits', async () => {
