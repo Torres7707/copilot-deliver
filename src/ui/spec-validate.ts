@@ -1,0 +1,354 @@
+import { parseSpecMarkdown, type AcceptanceCriterion } from '../core/spec-parser.js';
+
+export interface SpecValidationIssue {
+  code: string;
+  message: string;
+  line?: number;
+}
+
+export interface ValidatedSpec {
+  title: string;
+  slug: string;
+  acceptanceCriteria: AcceptanceCriterion[];
+  outOfScope: string[];
+  contractSection: string;
+  counts: { total: number; ui: number; logic: number };
+}
+
+export interface SpecValidationOptions {
+  sourcePath?: string;
+}
+
+export type SpecValidationResult =
+  | { ok: true; spec: ValidatedSpec }
+  | { ok: false; issues: SpecValidationIssue[] };
+
+export class SpecValidationError extends Error {
+  readonly code = 'SPEC_VALIDATION_FAILED';
+  readonly issues: SpecValidationIssue[];
+
+  constructor(issues: SpecValidationIssue[]) {
+    super(`Spec validation failed: ${issues.map((issue) => issue.code).join(', ')}`);
+    this.name = 'SpecValidationError';
+    this.issues = issues;
+  }
+}
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+const HEADING_PATTERN = /^(#{1,6})\s+(.+?)\s*$/;
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    const allowedWhitespace = code === 9 || code === 10 || code === 13;
+    if ((code <= 31 && !allowedWhitespace) || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+const SEPARATOR_ROW_PATTERN = /^\s*\|?[\s:-]+\|[\s|:-]+\s*$/;
+const AC_TABLE_ROW_PATTERN = /^\s*\|\s*(?:\*\*)?(AC-\d+)(?:\*\*)?\s*\|\s*([^|]+?)\s*(?:\|.*)?$/i;
+const AC_LINE_PATTERN =
+  /^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)?(?:\*\*)?(AC-\d+)(?:\*\*)?\s*(?:[:：\-–—]\s*|\s+[:：\-–—]\s*)(.+?)\s*$/i;
+const SOURCE_TAG_PATTERN = /\[\s*(?:sources?|sourceFiles|源文件)\s*[:：]\s*([^\]]*)\]/gi;
+const KNOWN_MODE_TAG_PATTERN =
+  /\[\s*(?:(?:evidence|证据)(?:\s*mode|模式)?\s*[:：]\s*)?(ui|logic|界面|逻辑)\s*\]/gi;
+const GENERIC_EVIDENCE_TAG_PATTERN =
+  /\[\s*(?:evidence|证据)(?:\s*mode|模式)?\s*[:：]\s*([^\]]*)\]/gi;
+const isTableRow = (line: string): boolean => /^\s*\|/.test(line);
+const EVIDENCE_COLUMN_HEADERS: ReadonlySet<string> = new Set([
+  'evidence',
+  'evidence mode',
+  '证据',
+  '证据模式',
+]);
+
+function decodeInput(
+  input: string | Uint8Array,
+): { ok: true; text: string } | { ok: false; issue: SpecValidationIssue } {
+  if (typeof input === 'string') {
+    return { ok: true, text: input };
+  }
+  if (input instanceof Uint8Array) {
+    try {
+      return { ok: true, text: utf8Decoder.decode(input) };
+    } catch {
+      return {
+        ok: false,
+        issue: { code: 'INVALID_UTF8', message: 'Spec draft must be valid UTF-8.' },
+      };
+    }
+  }
+  return {
+    ok: false,
+    issue: { code: 'INVALID_UTF8', message: 'Spec draft must be a UTF-8 string or Uint8Array.' },
+  };
+}
+
+function normalizeModeToken(value: string): 'ui' | 'logic' | null {
+  const token = value.replace(/[*`]/g, '').trim().toLowerCase();
+  if (token === 'ui' || token === '界面') {
+    return 'ui';
+  }
+  if (token === 'logic' || token === '逻辑') {
+    return 'logic';
+  }
+  return null;
+}
+
+function stripInlineTags(line: string): string {
+  return line
+    .replace(SOURCE_TAG_PATTERN, ' ')
+    .replace(KNOWN_MODE_TAG_PATTERN, ' ')
+    .replace(GENERIC_EVIDENCE_TAG_PATTERN, ' ');
+}
+
+function normalizeAcId(rawId: string): string | null {
+  const parsed = Number.parseInt(rawId.replace(/^AC-/i, ''), 10);
+  return Number.isNaN(parsed) ? null : `AC-${parsed}`;
+}
+
+function splitTableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((cell) => cell.trim());
+}
+
+function normalizeHeaderCell(cell: string): string {
+  return cell.replace(/[*`]/g, '').trim().toLowerCase();
+}
+
+function collectModeIssues(lines: string[], issues: SpecValidationIssue[]): void {
+  lines.forEach((line, index) => {
+    GENERIC_EVIDENCE_TAG_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = GENERIC_EVIDENCE_TAG_PATTERN.exec(line)) !== null) {
+      if (normalizeModeToken(match[1] ?? '') === null) {
+        issues.push({
+          code: 'INVALID_EVIDENCE_MODE',
+          message: `Unsupported evidence mode "${(match[1] ?? '').trim()}"; use ui or logic.`,
+          line: index + 1,
+        });
+      }
+    }
+  });
+
+  let index = 0;
+  while (index < lines.length) {
+    if (!isTableRow(lines[index] ?? '')) {
+      index += 1;
+      continue;
+    }
+    const start = index;
+    while (index < lines.length && isTableRow(lines[index] ?? '')) {
+      index += 1;
+    }
+    const end = index;
+    let headerRow = -1;
+    for (let row = start; row < end && row < start + 3; row += 1) {
+      if (SEPARATOR_ROW_PATTERN.test(lines[row] ?? '')) {
+        continue;
+      }
+      headerRow = row;
+      break;
+    }
+    if (headerRow < 0) {
+      continue;
+    }
+    const headerCells = splitTableCells(lines[headerRow] ?? '');
+    const evidenceIndex = headerCells.findIndex((cell) =>
+      EVIDENCE_COLUMN_HEADERS.has(normalizeHeaderCell(cell)),
+    );
+    if (evidenceIndex < 0) {
+      continue;
+    }
+    for (let row = headerRow + 1; row < end; row += 1) {
+      const line = lines[row] ?? '';
+      if (SEPARATOR_ROW_PATTERN.test(line)) {
+        continue;
+      }
+      const cell = splitTableCells(line)[evidenceIndex];
+      if (cell === undefined || cell.trim().length === 0) {
+        continue;
+      }
+      if (normalizeModeToken(cell) === null) {
+        issues.push({
+          code: 'INVALID_EVIDENCE_MODE',
+          message: `Unsupported evidence mode "${cell.trim()}"; use ui or logic.`,
+          line: row + 1,
+        });
+      }
+    }
+  }
+}
+
+function collectDuplicateAcIssues(lines: string[], issues: SpecValidationIssue[]): void {
+  const seen = new Map<string, number>();
+  lines.forEach((rawLine, index) => {
+    if (SEPARATOR_ROW_PATTERN.test(rawLine)) {
+      return;
+    }
+    const cleaned = stripInlineTags(rawLine);
+    const match = AC_TABLE_ROW_PATTERN.exec(cleaned) ?? AC_LINE_PATTERN.exec(cleaned);
+    if (!match) {
+      return;
+    }
+    const id = normalizeAcId(match[1] ?? '');
+    if (id === null) {
+      return;
+    }
+    const firstLine = seen.get(id);
+    if (firstLine !== undefined) {
+      issues.push({
+        code: 'DUPLICATE_AC',
+        message: `Criterion ${id} is defined more than once (first on line ${firstLine}).`,
+        line: index + 1,
+      });
+    } else {
+      seen.set(id, index + 1);
+    }
+  });
+}
+
+function isSafeSourcePattern(source: string): boolean {
+  if (source.length === 0) {
+    return false;
+  }
+  if (source.includes('\\') || source.includes('\0')) {
+    return false;
+  }
+  if (source.startsWith('/') || source.startsWith('~') || /^[A-Za-z]:/.test(source)) {
+    return false;
+  }
+  if (source.includes('://')) {
+    return false;
+  }
+  const segments = source.split('/');
+  return segments.every((segment) => segment.length > 0 && segment !== '.' && segment !== '..');
+}
+
+function collectCriteriaIssues(
+  criteria: AcceptanceCriterion[],
+  issues: SpecValidationIssue[],
+): void {
+  if (criteria.length === 0) {
+    issues.push({
+      code: 'MISSING_ACCEPTANCE_CRITERIA',
+      message: 'Spec must declare at least one acceptance criterion.',
+    });
+    return;
+  }
+
+  for (const criterion of criteria) {
+    if (criterion.description.trim().length === 0) {
+      issues.push({
+        code: 'EMPTY_AC_DESCRIPTION',
+        message: `Criterion ${criterion.id} must have a non-empty description.`,
+      });
+    }
+    if (criterion.evidenceMode !== 'logic') {
+      continue;
+    }
+    if (criterion.sourceFiles.length === 0) {
+      issues.push({
+        code: 'LOGIC_SOURCES_REQUIRED',
+        message: `Criterion ${criterion.id} uses logic mode but declares no sources.`,
+      });
+      continue;
+    }
+    for (const source of criterion.sourceFiles) {
+      if (!isSafeSourcePattern(source)) {
+        issues.push({
+          code: 'INVALID_SOURCE_PATH',
+          message: `Criterion ${criterion.id} has an unsafe source path "${source}".`,
+        });
+      }
+    }
+  }
+}
+
+export function validateSpecDraft(
+  input: string | Uint8Array,
+  options: SpecValidationOptions = {},
+): SpecValidationResult {
+  const decoded = decodeInput(input);
+  if (!decoded.ok) {
+    return { ok: false, issues: [decoded.issue] };
+  }
+
+  const withoutBom = decoded.text.startsWith('\uFEFF') ? decoded.text.slice(1) : decoded.text;
+  if (hasControlCharacter(withoutBom)) {
+    return {
+      ok: false,
+      issues: [
+        {
+          code: 'CONTROL_CHARACTER',
+          message: 'Spec draft must not contain control characters.',
+        },
+      ],
+    };
+  }
+
+  const lines = withoutBom.split(/\r?\n/);
+  const issues: SpecValidationIssue[] = [];
+
+  const parsed = parseSpecMarkdown(withoutBom, options.sourcePath);
+  const hasTitle = lines.some((line) => {
+    const match = HEADING_PATTERN.exec(line);
+    return match !== null && (match[1] ?? '').length === 1 && (match[2] ?? '').trim().length > 0;
+  });
+  if (!hasTitle) {
+    issues.push({ code: 'MISSING_TITLE', message: 'Spec must start with a non-empty H1 title.' });
+  }
+
+  collectDuplicateAcIssues(lines, issues);
+  collectModeIssues(lines, issues);
+  collectCriteriaIssues(parsed.acceptanceCriteria, issues);
+
+  if (parsed.contractSection.trim().length === 0) {
+    issues.push({
+      code: 'MISSING_FROZEN_CONTRACT',
+      message: 'Spec must include a non-empty frozen contract section.',
+    });
+  }
+  if (parsed.outOfScope.length === 0) {
+    issues.push({
+      code: 'MISSING_OUT_OF_SCOPE',
+      message: 'Spec must include at least one out-of-scope item.',
+    });
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, issues };
+  }
+
+  const uiCount = parsed.acceptanceCriteria.filter((ac) => ac.evidenceMode === 'ui').length;
+  const logicCount = parsed.acceptanceCriteria.length - uiCount;
+  return {
+    ok: true,
+    spec: {
+      title: parsed.title,
+      slug: parsed.slug,
+      acceptanceCriteria: parsed.acceptanceCriteria,
+      outOfScope: parsed.outOfScope,
+      contractSection: parsed.contractSection,
+      counts: { total: parsed.acceptanceCriteria.length, ui: uiCount, logic: logicCount },
+    },
+  };
+}
+
+export function assertValidSpecDraft(
+  input: string | Uint8Array,
+  options: SpecValidationOptions = {},
+): ValidatedSpec {
+  const result = validateSpecDraft(input, options);
+  if (!result.ok) {
+    throw new SpecValidationError(result.issues);
+  }
+  return result.spec;
+}
