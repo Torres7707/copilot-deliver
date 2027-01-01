@@ -146,7 +146,7 @@ fixture 两项 AC 的命中测试（均与导出无关，证明裸 AC 号/标题
 
 ## 建议字段与隔离策略（供 T04/T08）
 
-- 报告级身份/新鲜度：`schemaVersion`、`runId`、`startedAt/finishedAt`、`commitSha`、`baseSha`、`treeSha`、`repoRoot`、`specPath/specSha256`、构建产物摘要（`distTreeSha256` 或 build id）、preview `url/port/pid/startedBy`、配置摘要、运行命令与工具版本、报告自身 SHA-256。
+- 报告级身份/新鲜度：`schemaVersion`、`runId`、`startedAt/finishedAt`、`commitSha`、`baseSha`、`treeSha`、`repoRoot`、`specPath/specSha256`、构建产物摘要（`distTreeSha256` 或 build id）、preview `url/port/pid/startedBy`、配置摘要、运行命令与工具版本；原始报告自身 SHA-256 置于外部元数据（manifest/封存记录），不写入报告自身，避免自引用。
 - 测试级来源：`testId`、仓库相对 `file`（含目录）、`location{line,column}`、`projectName`、`viewport`（取自解析后的项目配置并保留来源标记，禁止只靠 annotation）、浏览器/设备、`title/fullTitle`、原始 annotations、`retries/attempt`、`status`、开始/结束时间、失败断言位置与 `message/expected/actual`（来自 result.errors）、附件 `sha256/contentType/role`、`state/route` 与截图/axe 来源。
 - AC 绑定：显式测试元数据（文件+testId+项目）到 `(specPath, specSha256, AC id)` 的映射；AC 不得仅凭标题文本或裸 AC 号归属；同号异文件/异项目/标题冒充必须被过滤或判未验证；旧格式明确降级标记，不参与“独立通过”。
 - 报告与预览隔离：每次运行使用唯一临时输出目录和报告文件（如按 runId/H 分目录），启动前安全归档并清空旧产物；不复用固定 `.copilot-deliver/evidence/playwright-raw.json` 与默认 `test-results`；证据运行时 `reuseExistingServer:false`，使用独立空闲端口或先探测占用即拒绝；构建到每次运行独立输出目录，预览只服务该目录并记录 PID/端口，结束后校验进程与端口清理。

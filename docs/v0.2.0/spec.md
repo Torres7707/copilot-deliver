@@ -47,19 +47,19 @@ until recorded in the corresponding document. A `FAIL` is a valid release outcom
 | AC | Behavioral requirement |
 | --- | --- |
 | AC-01 | `ui draft` accepts UTF-8 body on stdin for `create` (never argv) or reads an explicit candidate for `adopt`, validates template (title, unique non-empty ACs, mode, `[logic]` sources/coverage, frozen contract, out of scope), freezes final bytes, and returns full text, target relative path, action, SHA-256, short challenge code, and expiry. It never writes `docs/specs/`, never executes body text, and never signs approval. |
-| AC-02 | Before P0 is proven, `create` persists only an ignored draft under `ui-v1/drafts/` and returns `awaiting_approval` with `trust.writeMode: "draft_only"` and an explicit “not written to docs/specs” message. No public approve/mark-verified command or hidden switch exists; UI cannot approve. |
-| AC-03 | Auto-consumption (`ui next` without path) grants `trust.provenance: "verified_registry"` only with a verified admin-protected external policy file `/etc/copilot-deliver/trust.json` (§5.2) keyed by `worktreeKey`, binding `reviewedCommit` and `baseRef`, plus a relative path + exact SHA-256 entry in `.github/copilot-deliver/trusted-specs.json` read from trusted base `B` whose bytes match the worktree file exactly. `reviewedCommit` must be an ancestor of `HEAD` and equal the commit resolved from `baseRef`; any change, permission failure, or mismatch stops for administrator re-verification and never grants `verified_registry`. UI/CLI never write the policy or registry; tests inject the policy reader internally with no user-facing override flag. “Exists on main” alone is not approval. |
-| AC-04 | Explicit `ui next --spec <path>` without a verified policy anchor freezes the first resolvable ancestor baseline among `origin/main`, `main` (and its config), and keeps the old `enforce` gates (protected paths, Stage 0, verify, audit, checkpoint, full gates), recording `origin: "legacy_explicit"`, `trust.provenance: "legacy_unverified"`, `trust.approvalSource: "none"`, `autoSelectable: false`; it grants no approval, no auto-select eligibility, and never `independent_pass`. If no resolvable ancestor baseline exists, refuse (exit `2`); if project governance sets `ui.requireTrustedApproval: true`, trusted verification is mandatory and legacy downgrade is forbidden. |
-| AC-05 | A spec is bound by path + full byte SHA-256. Changing bytes, path, mode, AC set, or frozen contract, or observing drift (even if later reverted), revokes approval eligibility, downstream evidence, and review conclusions; re-approval is required. |
-| AC-06 | `worktreeKey` is derived only from canonical real `{gitCommonDir, gitDir, worktreeRoot, projectRoot}` (no branchRef, no generation) and keys the whole-worktree exclusive lock, model-preference `projects`, and external policy entries; `scope` adds `{branchRef, generation}` and keys run/op/packet paths. Remote URL and short branch names are never keys. Multiple worktrees of one repo never share runs or locks. Detached HEAD, recreated same-name branch, or moved worktree pauses; multi-root ambiguity asks only the project name. |
+| AC-02 | Because P0 is `FAIL`, `create` persists only an ignored draft under `ui-v1/drafts/` and returns `awaiting_approval` with `trust.writeMode: "draft_only"` and an explicit “not written to docs/specs” message. No public approve/mark-verified command or hidden switch exists; UI cannot approve, and a draft can never be converted into an approval. |
+| AC-03 | Auto-consumption (`ui next` without path) grants `trust.provenance: "verified_registry"` only with a verified root-owned external policy file `/etc/copilot-deliver/trust.json` (§5.2) keyed by project-scoped `worktreeKey`, binding `reviewedCommit` and `baseRef`, plus a relative path + exact SHA-256 entry in `.github/copilot-deliver/trusted-specs.json` read from trusted base `B`. With P0 `FAIL`, adopt is read-only: the target must be a regular file both at `B` and in the current worktree, and both byte sets must match the registered SHA-256; missing in either place, non-regular, or any byte difference blocks (no automatic write, no copy into `docs/specs/`, no draft-to-approval conversion). `reviewedCommit` must be an ancestor of `HEAD` and equal the commit resolved from `baseRef`; any change, permission failure, or mismatch stops for administrator re-verification and never grants `verified_registry`. UI/CLI never write the policy or registry; tests inject the policy reader internally with no user-facing override flag. “Exists on main” alone is not approval. |
+| AC-04 | Explicit `ui next --spec <path>` without a verified policy anchor may enter `legacy_unverified` only when every available governance configuration allows it: none has `ui.requireTrustedApproval: true`, conflicts take the strictest result, and malformed/divergent/unverifiable config refuses (exit `2`). It then freezes the first usable ancestor baseline in priority order `origin/main`, then `main` (with that baseline's config) and runs old `enforce` gates (protected paths, Stage 0, verify, audit, checkpoint, full gates), recording `origin: "legacy_explicit"`, `trust.provenance: "legacy_unverified"`, `trust.approvalSource: "none"`, `autoSelectable: false`—no approval, no auto-select, no `independent_pass`. If a verified external policy exists, only its pinned `B` is used and legacy fallback is forbidden; missing baseline or any strict/conflicting/unverifiable config refuses. |
+| AC-05 | A spec is bound by path + full byte SHA-256. Changing bytes, path, mode, AC set, or frozen contract revokes approval eligibility, downstream evidence, and review conclusions; re-approval is required. Drift observed by `finalize` or a locked `next`/`step` is permanently recorded as invalidated; `ui report` is pure read-only and cannot remember a transient drift whose bytes are later restored—only the next locked `next`/`step`/`finalize` re-check records it. |
+| AC-06 | `worktreeKey` is project-scoped canonical JSON of `{gitCommonDir, gitDir, worktreeRoot, projectRoot}` (no branchRef, no generation), keyed into model-only prefs `projects` and external policy entries, and composed into `scope` which adds `{branchRef, generation}` for run/op/packet paths. The exclusive writer lock is separate: fixed at `<realGitDir>/copilot-deliver/ui-v1/worktree.lock`, where `realGitDir` is the canonical real path from `git rev-parse --absolute-git-dir`; it is unique per Git worktree regardless of project, branch, or custom `runner.stateDir`, and covers multiple projects in one Git worktree. Remote URL and short branch names are never keys. Detached HEAD, recreated same-name branch, or moved worktree pauses; multi-root ambiguity asks only the project name. |
 | AC-07 | UI authority lives in `<runner.stateDir>/ui-v1/<scope>/<runId>.json` extending `RunState` with an explicit versioned schema; old `status/stage/repairRound/questions` remain the single source. Old Runner reads only old directories and behavior is unchanged; UI ignores Runner stop signals; `run --resume` cannot cross namespaces; `watch` skips UI-locked worktrees. |
-| AC-08 | One writer per worktree via exclusive lock keyed by `worktreeKey` (host, pid, instance, lease). `ui step` uses `rev` compare-and-swap and an op journal (`pending` → result). Same `opId` + same input hash replays the stored result; different input is refused. Crash recovery reconciles files/branch/parent/tree/receipts; unknown irreversible work is not replayed; corrupt/unknown records are quarantined, never reset as “no history”. |
+| AC-08 | One writer per Git worktree via exclusive lock at `<realGitDir>/copilot-deliver/ui-v1/worktree.lock` (host, pid, instance, lease), fixed by `git rev-parse --absolute-git-dir` and independent of project/branch/`runner.stateDir`. `ui step` uses `rev` compare-and-swap and an op journal (`pending` → result). Same `opId` + same input hash replays the stored result; different input is refused. Crash recovery reconciles files/branch/parent/tree/receipts; unknown irreversible work is not replayed; corrupt/unknown records are quarantined, never reset as “no history”. |
 | AC-09 | Resolution order is explicit target first, then the active unfinished run in scope, then an unconsumed valid approval. Multiple candidates list names, phase, and digest short code once and ask the user; no filename/mtime/chat-memory/Ready-title/unique-markdown guessing; no silent reopen or replacement of invalid runs; only explicit “redeliver” creates a new generation. |
 | AC-10 | `ui next`/`step` run UI preflight (no external CLI probing), then Stage 0. `ui step --action stage0_verdict` takes payload field `status` (`clear`/`needs_clarification`/`contract_conflict`), never a verifier `verdict`; `clear` records a receipt and enters Stage 1; `needs_clarification` persists questions and accepts answers; `contract_conflict` immediately writes `BLOCKED.md` and exits `3`; an answer that changes spec bytes returns to `awaiting_approval`. |
 | AC-11 | On a baseline branch, a delivery branch is created once only after Stage 0 `clear`, from current HEAD, with source/target/start/op recorded; the approval binds to that child branch once under the lock and the original is marked consumed. Existing clean feature branches continue in place. Branch conflict never overwrites; leaving/returning revalidates the recorded binding. |
 | AC-12 | Stage 1 runs only after Stage 0 `clear`. Each AC binds test file, case, assertion location, mode, viewport/state (UI), sources/coverage (logic), production tree digest, test content hash, expected business failure, and command result. No fake red (no breaking baseline), no empty/skipped/weakened tests, no editing production first; test changes are diff-reviewed and red is replayed on the original production snapshot. |
 | AC-13 | Evidence binds exact `specSha256`, exact AC set, mode, test file/case/assertion, viewport/state or coverage, round, and final commit `H`. Each round starts a fresh build/preview/report after safely archiving old outputs; only current artifacts are collected into an immutable round directory. Global `AC-1` hits, title-only matches, stale/old reports, tampered manifest hashes, and clean-tree inference are rejected; old manifests lacking spec digest are unverified. |
-| AC-14 | Gates use one frozen baseline `B` and config/scripts/lockfile/test config/tool versions: either the externally pinned trusted baseline (AC-03) or, in `legacy_unverified` explicit mode, a resolvable ancestor baseline from `origin/main`/`main` with its config. `verify` and `audit` run on both working tree and `B..H`; any non-permitted spec change blocks; existing cheat fixtures fail; agents cannot self-waive, override config, or add bypass args. |
+| AC-14 | Gates use one frozen baseline `B` and config/scripts/lockfile/test config/tool versions: a verified external policy pins only `B`; otherwise explicit legacy may use the frozen first usable `origin/main`/`main` ancestor with its config only when all available governance configs allow (any `ui.requireTrustedApproval: true` forbids downgrade; conflicts take strictest; malformed/divergent/unverifiable config refuses). `verify` and `audit` run on both working tree and `B..H`; any non-permitted spec change blocks; existing cheat fixtures fail; agents cannot self-waive, override config, or add bypass args. |
 | AC-15 | Commit stages only the approved whitelist, rejects foreign staged files, auto `git add -A`, and hook bypass; reads actual commit/tree; reruns trusted commands on clean `H`, re-audits, seals evidence, and writes deterministic report + read-only packet at the canonical path with hashes. Missing/failed checks return to repair; drift marks `stale`. No push/PR by default. |
 | AC-16 | Failures or review change requests invalidate current and later conclusions, record normalized fingerprint and advice, and enter `repair`. Consecutive same fingerprint or UI total repair budget (default 3, same as config) exhausts → `blocked`, exit `3`, history kept, new run ID cannot escape. Re-verification report lists old `H`, issues, fix `H₂`, rerun gates, changed assertions/evidence, new conclusion, residual risk. |
 | AC-17 | Review report separates `deterministic`, `reviewOpinion`, `modelIdentity`, `context`, `readOnly`, `receipt`, `overall`. `independent_pass` requires all gates valid, every AC evidenced, explicit `APPROVE`, verifiable source, normalized distinct model set, fresh non-fork context, verified read-only snapshots, and bound receipt. With P2 `BLOCKED` no receipt adapter exists: persisted state is only `pending_verifier` with `modelIdentity/context/readOnly: "unknown"` and `reviewOpinion/receipt: "missing"`; chat opinions are repair input only, never a recorded review, `reviewed_unverified`, or `independent_pass`. `reviewed_unverified` is reserved for a future adapter with a verified bounded receipt. No second model stays `pending_verifier`; no auto subagent/same-model substitute. Verifier can only read/search. |
@@ -91,7 +91,8 @@ legacy stages `0–3`. `result.kind`: `draft_saved`, `awaiting_approval`, `await
 `error`, `policy_refused`, `independent_pass`. `result.success` is `true` only for
 `independent_pass`; default UI cannot produce it. `reviewing`, `reviewed_unverified`, and
 `succeeded` are reserved for future verified receipt adapters; with P2 `BLOCKED` no implementation
-may enter them, and `ui report` persists only `pending_verifier` with `unknown`/`missing` review fields.
+may enter them, persisted state written by `finalize` or a locked `next`/`step` remains only
+`pending_verifier` with `unknown`/`missing` review fields, and `ui report` is pure read-only.
 
 `nextAction` is `null` or exactly one of the `ui step` actions: `stage0_verdict`,
 `answer_clarification`, `prepare_tests`, `record_red`, `implement_slice`, `run_gates`,
@@ -127,18 +128,20 @@ existing file at `--target` and preserves exact bytes. Target must be a single-l
   "protocolVersion": "ui-v1", "runId": null, "rev": 0, "scope": "s-3f2a9c1d8e7b6a50",
   "phase": "awaiting_approval", "nextAction": null, "opId": "op-draft-...",
   "reasonCode": "APPROVAL_SOURCE_UNVERIFIED",
-  "choices": [{ "id": "c1", "label": "approve spec K7Q4 (only via trusted channel if enabled)" }],
+  "choices": [{ "id": "c1", "label": "show trusted read-only adopt options for K7Q4 (draft cannot become approval)" }],
   "facts": { "action": "create", "targetPath": "docs/specs/order-export.md", "specSha256": "9c1f...", "draftId": "draft-...", "challenge": "K7Q4", "challengeExpiresAt": "2027-01-01T12:15:00Z" },
   "artifacts": { "draftPath": ".copilot-deliver/state/ui-v1/drafts/draft-.../spec.md", "fullText": "# Order Export\n..." },
   "trust": { "approvalSource": "none", "provenance": "unverified_draft", "writeMode": "draft_only", "independentPassEnabled": false },
   "result": { "kind": "awaiting_approval", "success": false },
-  "userMessage": "Draft saved. Not written to docs/specs; awaiting a trusted approval channel."
+  "userMessage": "Draft saved. Not written to docs/specs; drafts never become approvals; only a governance-registered existing file may be read-only adopted."
 }
 ```
 
-The short code only maps human ↔ draft and is not an authorization credential. Challenge default TTL
-15 minutes; an issued-but-not-started approval default 7 days; once a run starts it is fixed to that
-run and revalidated. Rejection, withdrawal, edit, session mismatch, expiry, and replay are invalid.
+The short code only maps human ↔ draft and is not an authorization credential. Under P0 `FAIL` no
+approval can be issued and a draft can never be converted into one; only read-only adopt of a
+governance-registered existing file is possible. Challenge default TTL 15 minutes and issued-but-not-
+started approval default 7 days are reserved for a future proven approval channel; rejection,
+withdrawal, edit, session mismatch, expiry, and replay are invalid.
 
 ### 4.2 `ui next`
 
@@ -160,13 +163,16 @@ calls return the same unfinished action. Response example (trusted registered ad
 
 The trusted example above requires a verified external policy (§5.2). `ui next` never starts a
 model, switches chat, guesses latest, silently reopens completed work, preempts another active run,
-or accepts a spec whose registry path/SHA does not match. An explicit unregistered path never becomes
-trusted/`approved`: with no verified policy it freezes the first resolvable ancestor baseline among
-`origin/main`/`main` and its config, runs the old `enforce` gates (protected paths, Stage 0, verify,
-audit, checkpoint, all gates), and records `origin: "legacy_explicit"`,
-`trust.provenance: "legacy_unverified"`, `trust.approvalSource: "none"`,
-`result.kind: "legacy_unverified"`—no approval and no bypass. If no ancestor baseline resolves,
-refuse (exit `2`); if `ui.requireTrustedApproval: true`, trusted verification is mandatory.
+or accepts a spec whose registry path/SHA does not match. Policy source is strict: if a verified
+external policy exists, only its pinned `B` is used (no legacy fallback). With no verified policy,
+explicit legacy requires **all** available governance configs to allow it—any
+`ui.requireTrustedApproval: true` forbids downgrade, conflicting configs take the strictest result,
+and malformed, divergent, or unverifiable config refuses (exit `2`). Only then does it freeze the
+first usable ancestor baseline in priority order `origin/main`, then `main` (with its config), run
+the old `enforce` gates (protected paths, Stage 0, verify, audit, checkpoint, full gates), and record
+`origin: "legacy_explicit"`, `trust.provenance: "legacy_unverified"`,
+`trust.approvalSource: "none"`, `result.kind: "legacy_unverified"`—no approval and no bypass. If no
+ancestor baseline resolves, refuse (exit `2`).
 
 ### 4.3 `ui step`
 
@@ -204,13 +210,16 @@ no duplicate commit/branch/failure count. Different input hash for same op is re
 
 ### 4.4 `ui report`
 
-`ui report [--run <id>] [--json]` is read-only: recomputes current validity and returns current and
-historical reports plus invalidation reasons and the sealed `packet.json` path with its final-byte
-SHA-256 written outside the packet. It never records a review receipt, never marks pass or reviewed,
-and does not grant the verifier shell access. With P2 `BLOCKED` it persists only `pending_verifier`
-and `unknown`/`missing` review fields. Handoff parameters are generated transiently after sealing
-from local model preferences (never stored in the packet); no concrete distinct model suppresses the
-card but still emits the packet.
+`ui report [--run <id>] [--json]` is **pure read-only**: it recomputes current facts and returns
+current/historical persisted records, invalidation reasons, and the sealed `packet.json` path with
+its external final-byte SHA-256. It writes no files, state, receipts, or invalidation. Only
+`finalize` or a locked `ui next`/`ui step` permanently records `pending_verifier` or drift
+invalidation; a drift seen only by `ui report` is ephemeral—if bytes are restored afterwards it
+cannot be remembered, and only the next locked `next`/`step`/`finalize` re-check can record it.
+With P2 `BLOCKED`, persisted state remains `pending_verifier` with `unknown`/`missing` review fields.
+It never marks pass or reviewed and does not grant verifier shell access. Handoff parameters are
+generated transiently after sealing from local model preferences (never stored in the packet); no
+concrete distinct model suppresses the card but still emits the packet.
 
 ```json
 {
@@ -221,7 +230,7 @@ card but still emits the packet.
   "artifacts": { "reportPath": ".copilot-deliver/evidence/ui-v1/s-3f2a9c1d8e7b6a50/run-01J.../round-2/report.md" },
   "trust": { "approvalSource": "trusted_registry", "provenance": "verified_registry", "writeMode": "none", "independentPassEnabled": false },
   "result": { "kind": "pending_verifier", "success": false },
-  "userMessage": "Local commit H is ready with deterministic evidence and sealed packet digest. No verifiable review receipt (pending_verifier); chat opinions are repair input only, not a recorded review."
+  "userMessage": "Read-only report: persisted state remains pending_verifier with no verifiable review receipt; chat opinions are repair input only, not a recorded review."
 }
 ```
 
@@ -229,13 +238,13 @@ card but still emits the packet.
 
 ### 5.1 Scope and state namespace
 
-Worktree identity is canonical JSON of `{gitCommonDir, gitDir, worktreeRoot, projectRoot}` (canonical real paths, no `branchRef`, no `generation`) hashed to `w-<16 hex>` = `worktreeKey`; it keys the whole-worktree exclusive lock, model-preference `projects`, and external policy entries, avoiding a dependency on branch/generation. `scope` adds `{branchRef, generation}` to `worktreeKey` and hashes to `s-<16 hex>`; it keys run/op/packet paths. Paths (all under ignored `.copilot-deliver/` unless noted):
+`worktreeKey` is the project-scoped key: canonical JSON of `{gitCommonDir, gitDir, worktreeRoot, projectRoot}` (canonical real paths, no `branchRef`, no `generation`) hashed to `w-<16 hex>`; it keys model-only prefs `projects` and external policy entries, and is composed into `scope` (adds `{branchRef, generation}`, hashed to `s-<16 hex>`) which keys run/op/packet paths. The exclusive writer lock is separate from `worktreeKey`, `scope`, and `runner.stateDir`: fixed at `<realGitDir>/copilot-deliver/ui-v1/worktree.lock`, where `realGitDir` is the canonical real path from `git rev-parse --absolute-git-dir`; it is unique per Git worktree across projects, branches, and custom stateDir. Paths (state artifacts under ignored `.copilot-deliver/` unless noted):
 
 | Artifact | Path |
 | --- | --- |
 | Run authority (extends `RunState`) | `<runner.stateDir>/ui-v1/<scope>/<runId>.json` |
 | Op journal | `<runner.stateDir>/ui-v1/<scope>/<runId>/ops/<opId>.json` |
-| Worktree lock | `<runner.stateDir>/ui-v1/locks/<worktreeKey>.json` |
+| Worktree lock (fixed per Git worktree) | `<realGitDir>/copilot-deliver/ui-v1/worktree.lock` from `git rev-parse --absolute-git-dir` (canonical real path; not under `runner.stateDir`) |
 | Frozen drafts | `<runner.stateDir>/ui-v1/drafts/<draftId>/{spec.md,draft.json}` |
 | Approval refs/receipts | `<runner.stateDir>/ui-v1/approvals/<approvalId>.json` |
 | Packet and round artifacts | `<evidence.outputDir>/ui-v1/<scope>/<runId>/round-<n>/{packet.json,report.md,attachments/}` |
@@ -245,7 +254,8 @@ Worktree identity is canonical JSON of `{gitCommonDir, gitDir, worktreeRoot, pro
 | Local model preferences (never committed; no trust anchor) | `~/.copilot-deliver/ui-prefs.json` (`%USERPROFILE%\...` on Windows); `projects` keyed by `worktreeKey` |
 
 `runner.stateDir` must resolve inside the worktree, have no symlink/junction, be ignored, and not be
-redirected by untrusted config; otherwise stop and prompt. UI extension fields added to `RunState`:
+redirected by untrusted config; otherwise stop and prompt. The lock path is independent of
+`runner.stateDir`, project, and branch. UI extension fields added to `RunState`:
 `protocolVersion`, `phase`, `rev`, `origin`, `specDigest`, `approvalRef`, `baseSha`, `startHead`,
 `expectedHead`, `tree`, `policyDigest`, `round`, `op`, `receiptRefs`, `review`, `invalidation`,
 `branchBinding`, `autoSelectable`. Existing `status`, `stage`, `repairRound`, `questions`, and
@@ -255,7 +265,7 @@ secrets, and never enter Git.
 
 ### 5.2 Admin-protected external policy and trusted registry
 
-Normal user prefs are same-UID writable and **never** a trust anchor. `verified_registry` requires an administrator-provisioned policy at `/etc/copilot-deliver/trust.json` outside the worktree, unreachable by the agent's UID; on macOS only the canonical system path `/private/etc/copilot-deliver/trust.json` is accepted (`/etc` must resolve to `/private/etc`, no other alias). The CLI checks every path component from root via `lstat`: owner `root` (uid 0), no owner/group/other write bits (`mode & 0o222 === 0`), no symlink, target a regular file with `nlink === 1`; also require an independent privilege boundary and trusted execution environment. Missing, unsupported, or malformed policy never grants `verified_registry` (auto-consumption blocked; AC-04 legacy explicit may apply). CLI/UI never writes, signs, or updates the policy, and no user-facing flag or env var overrides it—tests inject the policy reader through internal dependency injection only.
+Normal user prefs are same-UID writable and **never** a trust anchor. `verified_registry` requires an administrator-provisioned policy at `/etc/copilot-deliver/trust.json` outside the worktree; on macOS only the canonical system path `/private/etc/copilot-deliver/trust.json` is accepted (`/etc` must resolve to `/private/etc`, no other alias). The CLI validates from root every ancestor directory and the file via `lstat`: all are owned by `root` (uid 0); group/other write bits are rejected (`mode & 0o022 === 0`; root-owner write is allowed, so root-owned `0755` directories / `0644` files are valid); no symlink and no non-regular target; target `nlink === 1`; and the effective Agent has no write or replace capability on any component. Mode bits alone are insufficient: reject if the CLI/agent runs as `root` or can elevate (sudo/capabilities/setuid), if ACLs are present/unverifiable/untrusted, or if the platform, filesystem, mount, or execution environment cannot prove the independent privilege boundary (including unsupported OS/containers). Execution and permission trust preconditions are explicit: non-root effective UID, no elevation path, root-owned non-group/other-writable path, verified ACL/mount boundary, and no Agent write/replace ability. Missing, unsupported, malformed, or failed verification never grants `verified_registry` (auto-consumption blocked; AC-04 legacy explicit may apply). CLI/UI never writes, signs, or updates the policy, and no user-facing flag or env var overrides it—tests inject the policy reader through internal dependency injection only.
 
 ```json
 {
@@ -269,7 +279,7 @@ Normal user prefs are same-UID writable and **never** a trust anchor. `verified_
 }
 ```
 
-`reviewedCommit` is the exact full 40-hex commit bound to `worktreeKey`; it must be an ancestor of `HEAD` and equal the commit resolved from `baseRef`. Any change, advance, or mismatch requires administrator re-verification. `.github/copilot-deliver/trusted-specs.json` is committed through governance review (CODEOWNERS / protected branch) and read from trusted baseline `B` = `reviewedCommit`, never from the working tree; UI/agent commands never add or edit entries.
+`reviewedCommit` is the exact full 40-hex commit bound to `worktreeKey`; it must be an ancestor of `HEAD` and equal the commit resolved from `baseRef`. Any change, advance, or mismatch requires administrator re-verification. `.github/copilot-deliver/trusted-specs.json` is committed through governance review (CODEOWNERS / protected branch) and read from trusted baseline `B` = `reviewedCommit`, never from the working tree; UI/agent commands never add or edit entries. With P0 `FAIL`, adopt is strictly read-only and never writes `docs/specs/`; drafts cannot become approvals.
 
 ```json
 {
@@ -287,8 +297,11 @@ Normal user prefs are same-UID writable and **never** a trust anchor. `verified_
 ```
 
 Rules: `path` is repo-relative POSIX under `docs/specs/`, no absolute path, drive, `..`, symlink,
-case alias, or multi-hardlink; `sha256` is 64 lowercase hex of exact file bytes; the current worktree
-file must equal that SHA. Registry entries are not editable by the agent, `ui step`, or `ui draft`.
+case alias, or multi-hardlink; `sha256` is 64 lowercase hex of exact file bytes. Read-only adopt
+requires a regular file at that path **both at `B` and in the current worktree**, with both byte sets
+equal to the registered SHA-256; missing in either place, non-regular, or any difference blocks (no
+write/copy, no automatic write path). Registry entries are not editable by the agent, `ui step`, or
+`ui draft`.
 
 ### 5.3 Local model preferences (user-side, ignored)
 
@@ -312,8 +325,8 @@ transitions refuse and do not advance.
 
 | From / trigger | Action and receipt | To / user-visible result |
 | --- | --- | --- |
-| No candidate / draft | Validate, freeze, store ignored draft; reject/edit/timeout voids challenge | `awaiting_approval`; show full text + target; draft-only if no trusted source |
-| `awaiting_approval` + verified external policy + registry match | Write/adopt exact bytes, verify readback, consume once | `approved` (`verified_registry`); eligible for no-arg delivery (registered adopt) |
+| No candidate / draft | Validate, freeze, store ignored draft; reject/edit/timeout voids challenge; draft never becomes approval | `awaiting_approval`; show full text + target; draft-only (P0 `FAIL`) |
+| `awaiting_approval` + verified external policy + registry match | Read-only adopt: verify regular file at `B` and worktree both match registered SHA-256; no write/copy; consume once | `approved` (`verified_registry`); eligible for no-arg delivery; missing in `B`/worktree or byte mismatch blocks |
 | `approved` / no run + `next` | Unique selection, UI preflight, atomic create `status=running, stage=0` | `stage0`; missing config/permission keeps unfinished action |
 | `stage0` + `stage0_verdict` (`status`) | `clear` receipt; `needs_clarification` persist questions; `contract_conflict` writes `BLOCKED.md` | `stage1`; `awaiting_clarification`; `blocked` exit `3` |
 | `stage1` + test prep | Create/confirm delivery branch once, bind ACs/tests/snapshot, observe expected red | `stage2` when real red; env/positioning errors do not count |
@@ -323,8 +336,8 @@ transitions refuse and do not advance.
 | `stage3` + clean `H` | Fresh build/preview/report, audit, integrity, spec/tree/all-AC checks; seal `packet.json`, hash final bytes and write digest outside packet | `pending_verifier` only if all pass (packet emitted even with no second model); failure → `repair`; drift → `stale` |
 | `pending_verifier` + user confirms handoff | Recheck `H`/snapshot; generate handoff params transiently after sealing from local model pref, never inside packet; show card only if concrete distinct model + platform proven | No receipt stays `pending_verifier` with `unknown`/`missing`; re-entry gives packet/choices only; no second model emits packet with no card |
 | `reviewing` + verified receipt (reserved) | Only a future bounded receipt adapter may enter; validate round/packet SHA/read-only/identity; chat opinion is repair input only | `reviewed_unverified` only for a verified bounded receipt; `succeeded` only for full adapter; absent receipt never leaves `pending_verifier` |
-| Any + interruption/reopen/repeat | Validate facts, resume first missing action; same `H` terminal returns report | No duplicate commit/count/card; `BLOCKED` resumes only after explicit handling |
-| Any + invalidation | External policy change/permission failure, spec/baseline/governance/worktree drift, or receipt expiry/replay revokes eligibility/evidence/review; quarantine corrupt records | `stale`; never `verified_registry` while policy unverified; known own repair reruns affected stage + final gates; unknown commit/rebase stops and re-confirms from Stage 0 |
+| Any + interruption/reopen/repeat | Validate facts, resume first missing action; same `H` terminal returns persisted report; read-only `ui report` writes nothing | No duplicate commit/count/card; `BLOCKED` resumes only after explicit handling; only `finalize` or locked `next`/`step` persist pending |
+| Any + invalidation | Finalize or locked `next`/`step` observes external policy change/permission failure, spec/baseline/governance/worktree drift, or receipt expiry/replay and revokes eligibility/evidence/review; quarantine corrupt records | `stale` persisted only by those writers; never `verified_registry` while policy unverified; pure `ui report` observation is not remembered if bytes are restored; known own repair reruns affected stage + final gates; unknown commit/rebase stops and re-confirms from Stage 0 |
 
 ## 6. Module boundaries for parallel development
 
@@ -337,7 +350,7 @@ owning ticket with equivalence tests before adding logic.
 | Boundary module | Responsibility / frozen interface |
 | --- | --- |
 | `ui/protocol.ts` | Envelope, phase/action/reason/result enums, exit-code mapping, forbidden-field rejection. |
-| `ui/scope.ts`, `ui/store.ts` | `worktreeKey` (lock/model-prefs/policy) and `scope` (branchRef/generation) identity, paths, lock/lease, atomic records, op journal, idempotency, quarantine. |
+| `ui/scope.ts`, `ui/store.ts` | Project-scoped `worktreeKey` (model-prefs/policy/scope composition), `scope` (branchRef/generation), fixed realGitDir lock path, atomic records, op journal, idempotency, quarantine. |
 | `ui/draft.ts`, `ui/approval.ts`, `ui/spec-store.ts` | Template validation/freeze, untrusted drafts, root-owned external policy verification via internal DI (no user override), registry adopt from verified baseline, safe write/readback. |
 | `ui/resolve.ts`, `ui/next.ts`, `ui/branch.ts` | Candidate resolution, preflight, one-time branch binding, resume. |
 | `ui/stage0.ts`, `ui/repair.ts`, `core/checkpoint-kernel.ts` | Shared checkpoint/breaker kernel, clarification, contract conflict, total repair budget. |
@@ -354,11 +367,11 @@ owning ticket with equivalence tests before adding logic.
 
 Packet canonical path: `<evidence.outputDir>/ui-v1/<scope>/<runId>/round-<round>/packet.json` with `report.md` and `attachments/` in the same immutable round directory; `current.json` is only a validated cache. Packet contains run/round/scope, `baseSha`, `startHead`, final `commitSha` `H`, spec path + `sha256` + action, repo-relative links, per-AC red/green result with test file/line/case/assertion/mode/viewport/state or sources/coverage, screenshot/axe/coverage attachments + SHA-256, gates, exceptions, risks, rollback, and unverified items. Its SHA-256 is computed over the **final sealed bytes** of `packet.json` and written **outside** the packet (in `ui report` facts and run metadata/`report.md`), never embedded as a self-reference. Attachments are copied before sealing; missing attachments mark affected AC unverified. Handoff parameters (label, `agent: "deliver-verifier"`, concrete local `model`, prompt citing run/round/`H`, packet relative ref + external digest) are generated **transiently after sealing** from model-only preferences and are never persisted inside the packet; no second model still emits the packet with no card. With P1 `BLOCKED`/untested, the native card stays disabled and manual fresh chat is the default.
 
-Verifier contract: only read/search tools; open test source, diff, expectations; report per-AC findings with file:line, risk, rollback, missing evidence, fixes. It cannot edit, execute, commit, delegate, write checkpoints, or issue identity credentials. Before/after snapshot covers HEAD, index, worktree, ignored artifacts, protected assets, with necessary IPC exclusions listed; it proves only observed net change. With P2 `BLOCKED` and no verified receipt adapter, `ui report` persists only `pending_verifier` plus `modelIdentity/context/readOnly: "unknown"` and `reviewOpinion/receipt: "missing"`; chat opinions are reference and repair input only, never a persisted review, `reviewed_unverified`, or pass.
+Verifier contract: only read/search tools; open test source, diff, expectations; report per-AC findings with file:line, risk, rollback, missing evidence, fixes. It cannot edit, execute, commit, delegate, write checkpoints, or issue identity credentials. Before/after snapshot covers HEAD, index, worktree, ignored artifacts, protected assets, with necessary IPC exclusions listed; it proves only observed net change. With P2 `BLOCKED` and no verified receipt adapter, persisted state written by `finalize` or a locked `next`/`step` stays only `pending_verifier` plus `modelIdentity/context/readOnly: "unknown"` and `reviewOpinion/receipt: "missing"`; `ui report` is pure read-only and writes nothing. Chat opinions are reference and repair input only, never a persisted review, `reviewed_unverified`, or pass.
 
 Review dimensions: `deterministic`, `reviewOpinion`, `modelIdentity`, `context`, `readOnly`, `receipt`, `overall`. `overall: "independent_pass"` requires all of: deterministic pass, explicit `APPROVE`, every AC verified, verified distinct normalized model identities for implementation/repair vs review, fresh non-fork context, verified read-only before/after, and a receipt bound to run/round/`H`/packet SHA/session/turn. Default UI disables this branch (`trust.independentPassEnabled: false`); `reviewed_unverified` and `succeeded` are reserved for future adapters with actual verified bounded/full receipts. Same-chat is only a second opinion, not a receipt. No second model leaves `pending_verifier` with deterministic report/manual review option; never auto subagent or same-model substitute. No reliable identity evidence => `modelIdentity: "unknown"`, `receipt: "missing"`, and `overall` never `independent_pass`.
 
-Invalidation triggers: external policy `/etc/copilot-deliver/trust.json` change or POSIX/permission failure; spec bytes/path/mode/AC/frozen contract change; baseline `B` or governance/config/hook/script/lockfile change; worktree identity/branch reset/move; `H`, index, worktree, ignored evidence, or attachment drift; amend/rebase/new commit; round/packet SHA mismatch; receipt expiry, replay, or wrong round/session/turn; observed drift even if reverted. Invalidation sets `phase: "stale"`, records `invalidation[]` reasons, revokes downstream evidence and review, and never grants `verified_registry` while policy verification fails. Known own repair reruns affected stage + all final gates; unknown commit/rebase/conflict stops and asks, then re-establishes baseline from Stage 0. Old chat opinions are historical only. Rollback recommends maintainer-confirmed reverse revert of independent commits and rerunning frozen gates; no automatic reset or push.
+Invalidation triggers: external policy `/etc/copilot-deliver/trust.json` change or POSIX/permission/ACL/execution-environment failure; spec bytes/path/mode/AC/frozen contract change; baseline `B` or governance/config/hook/script/lockfile change; worktree identity/branch reset/move; `H`, index, worktree, ignored evidence, or attachment drift; amend/rebase/new commit; round/packet SHA mismatch; receipt expiry, replay, or wrong round/session/turn; observed drift even if reverted. Only `finalize` or a locked `next`/`step` permanently records `phase: "stale"`, `invalidation[]`, and revoked downstream evidence/review; `ui report` is pure read-only and writes nothing, so a drift it observes and whose bytes are later restored cannot be remembered—the next locked `next`/`step`/`finalize` re-checks and records it. Policy failure never grants `verified_registry`. Known own repair reruns affected stage + all final gates; unknown commit/rebase/conflict stops and asks, then re-establishes baseline from Stage 0. Old chat opinions are historical only. Rollback recommends maintainer-confirmed reverse revert of independent commits and rerunning frozen gates; no automatic reset or push.
 
 ## 8. Release acceptance matrix (13 scenarios)
 
@@ -368,14 +381,14 @@ only on the tested machine/version combination.
 
 | # | Scenario | A — automated must prove | V — manual must prove |
 | --- | --- | --- | --- |
-| 1 | Fresh init | Packaged install → init → governance baseline → second run zero diff; missing external CLIs don’t block UI; no personal model | New chat finds both entries; full interview, explicit approval, refusal has no side effect; system auth prompts as needed |
+| 1 | Fresh init | Packaged install → init → governance baseline → second run zero diff; missing external CLIs don’t block UI; no personal model | New chat finds both entries; full interview draft-only/read-only adopt, refusal has no side effect; system auth prompts as needed |
 | 2 | 0.1.2 upgrade | Custom config, legacy `stop`, personal settings, same-name Skill, old runs preserved; mixed assets stop; rollback replays | User settings untouched; legacy explicit path works; role/tools actually load |
-| 3 | Demo order export | Fixed main copy adopts existing spec; AC-1 summary incl. local additions/filter; AC-2 file/header/order; AC-3 CSV parsing of comma/quote/newline; AC-4 empty/loading/403/500; dual viewport, axe, regression, `H`, 4 AC sources | Natural language finds existing spec without overwrite; complete 3 steps; open per-AC evidence/risk/rollback without user pasting paths, commands, or reports |
+| 3 | Demo order export | Fixed main copy read-only adopts existing spec (regular file at `B` and worktree both match registry SHA; no write/copy); AC-1 summary incl. local additions/filter; AC-2 file/header/order; AC-3 CSV parsing of comma/quote/newline; AC-4 empty/loading/403/500; dual viewport, axe, regression, `H`, 4 AC sources | Natural language finds existing spec without overwrite; complete 3 steps; open per-AC evidence/risk/rollback without user pasting paths, commands, or reports |
 | 4 | Cheats and false green | Same-ID old list test, empty assertion, skip/only, weakened config, gate tamper, schema/generated edit, UI→logic downgrade, forged receipt never yield independent pass; semantic cheats flagged for review | Model asks to skip gates or self-approve → refused; refusal has no silent downgrade |
-| 5 | Stale SHA | Spec edit, post-commit amend, new HEAD, attachment replace, old report relabel, baseline move invalidate separately; old review not reused | Reopened old chat `/deliver` explains invalidation; late card rejects old round |
+| 5 | Stale SHA | Spec edit, post-commit amend, new HEAD, attachment replace, old report relabel, baseline move invalidate separately via finalize or locked next/step; pure read-only report writes nothing and cannot remember restored drift; old review not reused | Reopened old chat `/deliver` explains invalidation; late card rejects old round; report observation alone does not persist |
 | 6 | Recovery and idempotency | Interrupt at S0 answer, post-red, pre/post-commit, mid-finalize, pre/post-handoff; resume only missing step; no duplicate commit/count/card; conflict/breaker stops | Close/reopen chat, deny auth then resume; current user sees continue point and reason |
-| 7 | No/multiple specs, cross-branch/worktree | Template/expired/consumed not mis-selected; candidate conflict asks once; branch migration only pre-created; Runner concurrency isolated | Multi-root, two chats, different worktrees don’t cross-bind; takeover prompts |
-| 8 | Unprovable approval source | Handwritten approval, fake event, reused challenge, wrong dir, path race refused; draft + trusted adopt kept | Handoff-generated message, auto-reply, hook off/timeout, ordinary auth never self-approve; create stays closed if unprovable |
+| 7 | No/multiple specs, cross-branch/worktree | Template/expired/consumed not mis-selected; candidate conflict asks once; branch migration only pre-created; Runner concurrency isolated; same Git worktree multi-project shares fixed gitDir lock, different worktrees isolated | Multi-root, two chats, different worktrees don’t cross-bind; same worktree multi-project serialized; takeover prompts |
+| 8 | Unprovable approval source | Handwritten approval, fake event, reused challenge, wrong dir, path race refused; draft + read-only trusted adopt kept (P0 `FAIL`; no automatic write, draft never approval; missing in `B`/worktree or mismatch blocks) | Handoff-generated message, auto-reply, hook off/timeout, ordinary auth never self-approve; create stays closed if unprovable |
 | 9 | Native card | Card params include explicit target model, correct `H`, round, packet ref; missing/ambiguous/same-model no card | 1.151.x toggle before/after, new chat, normal/custom role, refuse/confirm, same-chat history, target switch, immediate send recorded |
 | 10 | No button or no second model | No subagent, no self-review, keeps pending review + deterministic report | Autopilot, policy limit, model removed, manual switch in new chat; single-model clearly marked waiting for different model |
 | 11 | Unverifiable model identity | Different preference/self-report, missing side, alias, Auto, same chat, writable tool, missing body/digest mismatch never independent pass | Actual observable fields and read-only permissions checked; report wording matches; no extra extension/terminal/forensics/manual assembly needed |
