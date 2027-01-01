@@ -1,7 +1,12 @@
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { runCli } from '../../src/cli/index.js';
 import { VsCodeAgentDriver } from '../../src/core/agent-driver.js';
+import {
+  CIRCUIT_BREAKER_EXIT_CODE as KERNEL_CIRCUIT_BREAKER_EXIT_CODE,
+  evaluateFailureBreaker,
+  writeCheckpointBlockedReport,
+} from '../../src/core/checkpoint-kernel.js';
 import { type CommandResult, type CommandRunner } from '../../src/core/exec.js';
 import { loadRunState, saveRunState } from '../../src/core/run-state.js';
 import { CIRCUIT_BREAKER_EXIT_CODE, runCheckpoint, runHookStop } from '../../src/hooks/index.js';
@@ -230,4 +235,94 @@ describe('hooks', () => {
     expect(matched.signal?.stage).toBe(2);
     expect(matched.path).toBe(path.join(wtA, '.copilot-deliver', 'signals', 'run-wt-a.stop.json'));
   });
+
+  it('shared checkpoint kernel preserves legacy breaker semantics and safe BLOCKED write', async () => {
+    const cwd = await makeTempDir();
+    const kernel = evaluateFailureBreaker({
+      errorText: 'TypeError: first failure',
+      repairRound: 0,
+      maxRepairRounds: 3,
+    });
+    expect(kernel.sameErrorCount).toBe(1);
+    expect(kernel.repairRound).toBe(1);
+    expect(kernel.tripped).toBe(false);
+    expect(kernel.exitCode).toBe(0);
+    const alternating = evaluateFailureBreaker({
+      errorText: 'TypeError: second failure',
+      lastErrorFingerprint: kernel.fingerprint,
+      sameErrorCount: kernel.sameErrorCount,
+      repairRound: kernel.repairRound,
+      maxRepairRounds: 3,
+      attemptedRepairs: kernel.attemptedRepairs,
+    });
+    expect(alternating.sameErrorCount).toBe(1);
+    expect(alternating.repairRound).toBe(2);
+    expect(alternating.tripped).toBe(false);
+    expect(evaluateFailureBreaker({
+      errorText: 'TypeError: third failure',
+      lastErrorFingerprint: alternating.fingerprint,
+      sameErrorCount: alternating.sameErrorCount,
+      repairRound: alternating.repairRound,
+      maxRepairRounds: 3,
+      totalBudget: 3,
+    })).toMatchObject({ tripped: true, tripKind: 'total_budget', exitCode: KERNEL_CIRCUIT_BREAKER_EXIT_CODE });
+
+    // Legacy hook uses the shared kernel with total budget disabled: alternating errors do not trip.
+    for (const [index, text] of ['Error: alpha', 'Error: beta', 'Error: gamma'].entries()) {
+      const res = await runCheckpoint({
+        cwd,
+        runId: 'run-kernel-legacy',
+        stage: 2,
+        status: 'failed',
+        error: text,
+      });
+      expect(res.exitCode).toBe(0);
+      expect(res.sameErrorCount).toBe(1);
+      expect(res.checkpoint.sameErrorCount).toBe(1);
+      expect((await loadRunState(cwd, '.copilot-deliver/state', 'run-kernel-legacy'))?.repairRound).toBe(index + 1);
+    }
+
+    const specPath = path.join(cwd, 'docs', 'specs', 'kernel.md');
+    await mkdirForTest(path.dirname(specPath));
+    await writeFile(specPath, '# Kernel Spec\n\n## Acceptance Criteria\n- AC-1: Block safely\n', 'utf8');
+    const blocked = await writeCheckpointBlockedReport({
+      cwd,
+      runId: 'run-kernel-legacy',
+      slug: 'kernel',
+      stage: 'stage-0-disambiguate',
+      problemType: 'contract-conflict',
+      errorOutput: 'Frozen contract conflict',
+      errorFingerprint: 'deadbeefdeadbeef',
+      attemptedFixes: [],
+      specPath,
+    });
+    expect(blocked.blockedFilePath).toBe(path.join(cwd, 'BLOCKED.md'));
+    expect(await readFile(blocked.blockedFilePath, 'utf8')).toContain('**AC-1**: Block safely');
+
+    // Symlinked BLOCKED.md must be rejected, never followed.
+    const outside = path.join(cwd, 'outside.md');
+    await writeFile(outside, 'keep', 'utf8');
+    await rm(path.join(cwd, 'BLOCKED.md'), { force: true });
+    await symlink(outside, path.join(cwd, 'BLOCKED.md'));
+    await expect(
+      writeCheckpointBlockedReport({
+        cwd,
+        runId: 'run-kernel-legacy',
+        slug: 'kernel',
+        stage: 'stage-0-disambiguate',
+        problemType: 'contract-conflict',
+        errorOutput: 'Conflict',
+        errorFingerprint: 'deadbeefdeadbeef',
+        attemptedFixes: [],
+        specPath,
+      }),
+    ).rejects.toThrow(/BLOCKED\.md/);
+    expect(await readFile(outside, 'utf8')).toBe('keep');
+  });
 });
+
+async function mkdirForTest(dir: string): Promise<void> {
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(dir, { recursive: true });
+}
+
