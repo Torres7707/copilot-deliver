@@ -3,11 +3,15 @@ import type {
   EvidenceBindingReasonCode,
   EvidenceBoundTest,
 } from '../evidence/schema.js';
+import { groupCaseAttempts } from './bindings-attempts.js';
 import {
   addReason,
   buildFailureAssertions,
   checkReportOwnership,
-  evaluateCandidate,
+  evaluateCandidateForAc,
+  groupDeclaresAcOrExplicitMissing,
+  groupDeclaresTitleOnly,
+  groupHasMappingDeclaration,
   toDocument,
 } from './bindings-candidates.js';
 import { buildMappingIndex, normalizeRepoPath } from './bindings-mapping.js';
@@ -19,6 +23,16 @@ import type {
   EvidenceFailureAssertion,
   EvidenceUnboundTest,
 } from './bindings-types.js';
+
+function attemptFromEntry(test: PlaywrightReporterTestEntry): number | undefined {
+  if (typeof test.attempt === 'number' && Number.isInteger(test.attempt) && test.attempt >= 1) {
+    return test.attempt;
+  }
+  if (typeof test.retry === 'number' && Number.isInteger(test.retry) && test.retry >= 0) {
+    return test.retry + 1;
+  }
+  return undefined;
+}
 
 function failureAssertionsFromRawTest(
   test: PlaywrightReporterTestEntry,
@@ -55,6 +69,7 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
   const owned = reportReasons.length === 0;
   const expectedSpecPath = normalizeRepoPath(expectation.specPath);
   const mappingIndex = buildMappingIndex(expectation);
+  const attemptGrouping = groupCaseAttempts(doc.tests, mappingIndex);
 
   const unboundMap = new Map<
     PlaywrightReporterTestEntry,
@@ -96,45 +111,46 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
       continue;
     }
 
-    const groups = new Map<string, CandidateEvaluation[]>();
-    let singletonIndex = 0;
-    for (const test of doc.tests) {
-      const evaluation = evaluateCandidate(test, {
-        expectation,
-        expectedSpecPath,
-        mappingIndex,
-        ac,
-      });
-      if (evaluation === undefined) {
-        continue;
-      }
-      const groupKey =
-        evaluation.identityKey ??
-        `singleton:${singletonIndex++}:${test.title}:${test.file ?? ''}`;
-      const group = groups.get(groupKey) ?? [];
-      group.push(evaluation);
-      groups.set(groupKey, group);
-    }
-
     const boundTests: EvidenceBoundTest[] = [];
     const latestInvalidAssertions: EvidenceFailureAssertion[] = [];
     let duplicateConflict = false;
     let latestConflict = false;
-    for (const group of groups.values()) {
-      const attempts = group.map((item) => item.attempt);
+    for (const identityGroup of attemptGrouping.groups) {
+      const groupedDeclaration = groupDeclaresAcOrExplicitMissing(identityGroup, ac.id);
+      if (
+        !groupedDeclaration &&
+        !groupHasMappingDeclaration(identityGroup, ac.id) &&
+        !groupDeclaresTitleOnly(identityGroup, ac.id)
+      ) {
+        continue;
+      }
+      const context = { expectation, expectedSpecPath, mappingIndex, ac };
+      const evaluated: CandidateEvaluation[] = [];
+      for (const entry of identityGroup.entries) {
+        const evaluation = evaluateCandidateForAc(
+          entry,
+          context,
+          identityGroup.identityKey,
+          groupedDeclaration,
+        );
+        if (evaluation !== undefined) {
+          evaluated.push(evaluation);
+        }
+      }
+      if (evaluated.length === 0) {
+        continue;
+      }
+      const attempts = evaluated.map((item) => item.attempt ?? attemptFromEntry(item.test));
       const distinctAttempts = new Set(attempts);
       let latest: CandidateEvaluation | undefined;
-      if (group.length === 1) {
-        latest = group[0];
-      } else if (
-        attempts.every((value) => value !== undefined) &&
-        distinctAttempts.size === group.length
-      ) {
-        latest = [...group].sort((a, b) => (b.attempt ?? 0) - (a.attempt ?? 0))[0];
+      if (attempts.every((value) => value !== undefined) && distinctAttempts.size === evaluated.length) {
+        latest = [...evaluated].sort((a, b) => (b.attempt ?? 0) - (a.attempt ?? 0))[0];
+      } else if (evaluated.length === 1) {
+        latest = evaluated[0];
       } else {
         duplicateConflict = true;
         addReason(acReasons, 'DUPLICATE_CASE');
-        for (const item of group) {
+        for (const item of evaluated) {
           recordUnbound(item.test, ac.id, ['DUPLICATE_CASE']);
         }
         continue;
@@ -149,7 +165,7 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
       for (const code of latest.reasons) {
         addReason(acReasons, code);
       }
-      const hadEarlierSuccess = group.some(
+      const hadEarlierSuccess = evaluated.some(
         (item) => item !== latest && item.boundTest !== undefined,
       );
       const codes: EvidenceBindingReasonCode[] = [...latest.reasons];
