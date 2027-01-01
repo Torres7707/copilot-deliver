@@ -135,6 +135,7 @@ export function parsePlaywrightReportDocument(
     collectBuiltInSuiteTests(rec.suites, [], undefined, tests, {
       rootDir,
       projectViewports,
+      useProjectViewport: !legacy,
       ...(metadata.mode !== undefined ? { defaultMode: metadata.mode } : {}),
     });
     return { format: 'builtin-playwright', schemaVersion, legacy, metadata, tests };
