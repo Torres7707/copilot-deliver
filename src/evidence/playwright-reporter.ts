@@ -1,5 +1,9 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  readUiExecutionContextEnv,
+  type UiExecutionContext,
+} from './playwright-reporter-execution.js';
 import { extractFailures } from './playwright-reporter-failures.js';
 import {
   buildProjectViewportMap,
@@ -16,6 +20,13 @@ import {
   resolveTestFile,
   resolveTestLocation,
 } from './playwright-reporter-provenance.js';
+import {
+  MAX_ROUTE_LENGTH,
+  MAX_STATE_LENGTH,
+  sanitizeAnnotations,
+  sanitizeFailures,
+  sanitizeText,
+} from './playwright-reporter-sanitize.js';
 import type {
   PlaywrightAnnotationLike,
   PlaywrightAttachmentLike,
@@ -55,11 +66,26 @@ export type {
   PlaywrightViewportSource,
 } from './playwright-reporter-types.js';
 export { parseAxeAttachmentBody } from './playwright-reporter-provenance.js';
+export {
+  UI_EXECUTION_ENV,
+  parseUiExecutionContextJson,
+  readUiExecutionContextEnv,
+  serializeUiExecutionContext,
+} from './playwright-reporter-execution.js';
+export type { UiExecutionContext } from './playwright-reporter-execution.js';
+export {
+  MAX_ANNOTATION_COUNT,
+  MAX_ANNOTATION_DESCRIPTION_LENGTH,
+  MAX_FAILURE_COUNT,
+  MAX_FAILURE_MESSAGE_LENGTH,
+  MAX_FAILURE_VALUE_LENGTH,
+  MAX_ROUTE_LENGTH,
+  MAX_STATE_LENGTH,
+} from './playwright-reporter-sanitize.js';
 
 const DEFAULT_OUTPUT_FILE = '.copilot-deliver/evidence/playwright-raw.json';
 
-const EXTENDED_OPTION_KEYS: ReadonlyArray<keyof PlaywrightReporterOptions> = [
-  'rootDir',
+const V2_METADATA_OPTION_KEYS: ReadonlyArray<keyof PlaywrightReporterOptions> = [
   'runId',
   'round',
   'commitSha',
@@ -69,28 +95,43 @@ const EXTENDED_OPTION_KEYS: ReadonlyArray<keyof PlaywrightReporterOptions> = [
   'specSha256',
   'mode',
   'configSha256',
-  'projectViewports',
 ];
 
-function hasExtendedOptions(options: PlaywrightReporterOptions): boolean {
-  return EXTENDED_OPTION_KEYS.some((key) => options[key] !== undefined);
+function hasV2Options(options: PlaywrightReporterOptions): boolean {
+  return V2_METADATA_OPTION_KEYS.some((key) => options[key] !== undefined);
+}
+
+function optionsExecutionContext(options: PlaywrightReporterOptions): Partial<UiExecutionContext> {
+  const context: Partial<UiExecutionContext> = {};
+  if (options.runId !== undefined) context.runId = options.runId;
+  if (options.round !== undefined) context.round = options.round;
+  if (options.commitSha !== undefined) context.commitSha = options.commitSha;
+  if (options.baseSha !== undefined) context.baseSha = options.baseSha;
+  if (options.treeSha !== undefined) context.treeSha = options.treeSha;
+  if (options.specPath !== undefined) context.specPath = options.specPath;
+  if (options.specSha256 !== undefined) context.specSha256 = options.specSha256;
+  if (options.configSha256 !== undefined) context.configSha256 = options.configSha256;
+  if (options.mode !== undefined) context.mode = options.mode;
+  return context;
 }
 
 export class CopilotDeliverPlaywrightReporter {
   readonly options: PlaywrightReporterOptions;
   private entries: PlaywrightReporterTestEntry[] = [];
   private extended = false;
-  private rootDir = process.cwd();
+  private executionContext: Partial<UiExecutionContext> = {};
+  private rootDir: string;
   private viewportMap = new Map<string, string>();
   private startedAt: string | undefined;
 
   constructor(options: PlaywrightReporterOptions = {}) {
     this.options = options;
-    if (hasExtendedOptions(options)) {
-      this.extended = true;
-      if (options.rootDir !== undefined) {
-        this.rootDir = options.rootDir;
-      }
+    const envContext = readUiExecutionContextEnv(process.env);
+    const optionContext = optionsExecutionContext(options);
+    this.executionContext = { ...(envContext ?? {}), ...optionContext };
+    this.extended = envContext !== undefined || hasV2Options(options);
+    this.rootDir = options.rootDir ?? process.cwd();
+    if (this.extended) {
       this.viewportMap = buildProjectViewportMap(undefined, options.projectViewports);
     }
   }
@@ -101,19 +142,14 @@ export class CopilotDeliverPlaywrightReporter {
 
   onBegin(config?: unknown, _suite?: PlaywrightSuiteLike): void {
     this.entries = [];
-    if (config !== undefined) {
-      this.extended = true;
-    }
     if (this.extended) {
       const configLike =
         typeof config === 'object' && config !== null
           ? (config as PlaywrightReporterConfigLike)
           : undefined;
-      if (this.options.rootDir !== undefined) {
-        this.rootDir = this.options.rootDir;
-      } else if (typeof configLike?.rootDir === 'string' && configLike.rootDir.length > 0) {
-        this.rootDir = configLike.rootDir;
-      }
+      // The execution cwd (or explicit project-root option) is the relative file root;
+      // Playwright config.rootDir is often tests/e2e and must not drop path prefixes.
+      this.rootDir = this.options.rootDir ?? process.cwd();
       this.viewportMap = buildProjectViewportMap(configLike, this.options.projectViewports);
       this.startedAt = new Date().toISOString();
     }
@@ -214,16 +250,30 @@ export class CopilotDeliverPlaywrightReporter {
     result: PlaywrightTestResultLike,
     annotations: PlaywrightAnnotationLike[],
   ): void {
+    const sanitizedAnnotations = sanitizeAnnotations(annotations);
+    const sanitizedState = extractAnnotationValue(sanitizedAnnotations, 'state');
+    if (sanitizedState !== undefined) {
+      entry.state = sanitizeText(sanitizedState, MAX_STATE_LENGTH);
+    } else {
+      delete entry.state;
+    }
+    const sanitizedRoute = extractAnnotationValue(sanitizedAnnotations, 'route');
+    if (sanitizedRoute !== undefined) {
+      entry.route = sanitizeText(sanitizedRoute, MAX_ROUTE_LENGTH);
+    } else {
+      delete entry.route;
+    }
+
     const location = resolveTestLocation(test);
     const file = resolveTestFile(test, this.rootDir);
     const testId = deriveTestId(test, file, location);
     const projectName = resolveProjectName(test, this.viewportMap);
-    const annotationViewport = extractAnnotationValue(annotations, 'viewport');
+    const annotationViewport = extractAnnotationValue(sanitizedAnnotations, 'viewport');
     const projectViewport =
       projectName !== undefined ? this.viewportMap.get(projectName) : undefined;
     const resolvedViewport = projectViewport ?? annotationViewport;
 
-    entry.mode = resolveEntryMode(annotations, this.options.mode);
+    entry.mode = resolveEntryMode(annotations, this.options.mode ?? this.executionContext.mode);
     entry.explicitAcIds = collectExplicitAcIds(annotations);
     const specBinding = extractSpecBindingFromAnnotations(annotations);
     if (specBinding.specPath !== undefined) {
@@ -232,8 +282,8 @@ export class CopilotDeliverPlaywrightReporter {
     if (specBinding.specSha256 !== undefined) {
       entry.specSha256 = specBinding.specSha256;
     }
-    entry.annotations = annotations.map((annotation) => ({ ...annotation }));
-    entry.failures = extractFailures(result.errors, this.rootDir);
+    entry.annotations = sanitizedAnnotations;
+    entry.failures = sanitizeFailures(extractFailures(result.errors, this.rootDir));
 
     if (testId !== undefined) {
       entry.testId = testId;
@@ -261,7 +311,7 @@ export class CopilotDeliverPlaywrightReporter {
   }
 
   private buildExtendedReport(now: string): PlaywrightRawReport {
-    const o = this.options;
+    const context = this.executionContext;
     const report: PlaywrightRawReport = {
       version: 1,
       schemaVersion: 2,
@@ -270,15 +320,15 @@ export class CopilotDeliverPlaywrightReporter {
       finishedAt: now,
       tests: [...this.entries],
     };
-    if (o.runId !== undefined) report.runId = o.runId;
-    if (o.round !== undefined) report.round = o.round;
-    if (o.commitSha !== undefined) report.commitSha = o.commitSha;
-    if (o.baseSha !== undefined) report.baseSha = o.baseSha;
-    if (o.treeSha !== undefined) report.treeSha = o.treeSha;
-    if (o.specPath !== undefined) report.specPath = o.specPath;
-    if (o.specSha256 !== undefined) report.specSha256 = o.specSha256;
-    if (o.mode !== undefined) report.mode = o.mode;
-    if (o.configSha256 !== undefined) report.configSha256 = o.configSha256;
+    if (context.runId !== undefined) report.runId = context.runId;
+    if (context.round !== undefined) report.round = context.round;
+    if (context.commitSha !== undefined) report.commitSha = context.commitSha;
+    if (context.baseSha !== undefined) report.baseSha = context.baseSha;
+    if (context.treeSha !== undefined) report.treeSha = context.treeSha;
+    if (context.specPath !== undefined) report.specPath = context.specPath;
+    if (context.specSha256 !== undefined) report.specSha256 = context.specSha256;
+    if (context.mode !== undefined) report.mode = context.mode;
+    if (context.configSha256 !== undefined) report.configSha256 = context.configSha256;
     return report;
   }
 }

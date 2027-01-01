@@ -372,6 +372,59 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
     );
   });
 
+  it('rejects missing or invalid generatedAt when roundStartedAt is expected and checks configSha256', () => {
+    const missingTime = bind([baseTest()], { metadata: { generatedAt: undefined } });
+    expect(missingTime.owned).toBe(false);
+    expect(missingTime.reasonCodes).toContain('MISSING_REPORT_TIME');
+    expect(missingTime.acs['AC-1']?.status).toBe('unverified');
+    const invalidTime = bind([baseTest()], { metadata: { generatedAt: 'not-a-date' } });
+    expect(invalidTime.owned).toBe(false);
+    expect(invalidTime.reasonCodes).toContain('INVALID_REPORT_TIME');
+
+    const configSha256 = 'e'.repeat(64);
+    const goodConfig = bind([baseTest()], {
+      metadata: { configSha256 },
+      expectation: { configSha256 },
+    });
+    expect(goodConfig.owned).toBe(true);
+    expect(goodConfig.reasonCodes).toEqual([]);
+    const badConfig = bind([baseTest()], {
+      metadata: { configSha256: 'f'.repeat(64) },
+      expectation: { configSha256 },
+    });
+    expect(badConfig.owned).toBe(false);
+    expect(badConfig.reasonCodes).toContain('CONFIG_MISMATCH');
+    const missingConfig = bind([baseTest()], {
+      metadata: { configSha256: undefined },
+      expectation: { configSha256 },
+    });
+    expect(missingConfig.owned).toBe(false);
+    expect(missingConfig.reasonCodes).toContain('CONFIG_DIGEST_MISSING');
+  });
+
+  it('does not treat execution context metadata as per-test attribution', () => {
+    const result = bind([
+      baseTest({
+        testId: 'env-title-only',
+        title: 'AC-1 summary bar',
+        explicitAcIds: [],
+        annotations: [],
+      }),
+      baseTest({
+        testId: 'env-missing-spec',
+        title: 'AC-1 missing spec annotation',
+        specPath: undefined,
+        specSha256: undefined,
+      }),
+    ]);
+    expect(result.owned).toBe(true);
+    expect(result.acs['AC-1']?.status).toBe('unverified');
+    expect(result.acs['AC-1']?.tests).toEqual([]);
+    expect(result.acs['AC-1']?.reasonCodes).toEqual(
+      expect.arrayContaining(['TITLE_ONLY_AC', 'MISSING_SPEC_BINDING', 'NO_BOUND_TEST']),
+    );
+  });
+
   it('binds via explicit metadata mapping and refuses mapping/inline conflicts', () => {
     const mapping = [
       {

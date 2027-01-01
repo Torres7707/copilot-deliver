@@ -80,4 +80,3 @@ export function normalizeFormatAEntry(raw: unknown): PlaywrightReporterTestEntry
   applyExtendedEntryFields(entry, rec);
   return entry;
 }
-

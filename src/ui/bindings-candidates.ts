@@ -126,14 +126,30 @@ export function checkReportOwnership(
   } else if (meta.specSha256 !== expectation.specSha256) {
     addReason(reasons, 'SPEC_MISMATCH');
   }
+  if (expectation.configSha256 !== undefined) {
+    if (meta.configSha256 === undefined) {
+      addReason(reasons, 'CONFIG_DIGEST_MISSING');
+    } else if (
+      !SHA256_PATTERN.test(meta.configSha256) ||
+      meta.configSha256 !== expectation.configSha256
+    ) {
+      addReason(reasons, 'CONFIG_MISMATCH');
+    }
+  }
   if (expectation.mode !== undefined && meta.mode !== undefined && meta.mode !== expectation.mode) {
     addReason(reasons, 'MODE_MISMATCH');
   }
-  if (expectation.roundStartedAt !== undefined && meta.generatedAt !== undefined) {
-    const generated = Date.parse(meta.generatedAt);
-    const started = Date.parse(expectation.roundStartedAt);
-    if (Number.isFinite(generated) && Number.isFinite(started) && generated < started) {
-      addReason(reasons, 'STALE_REPORT_TIME');
+  if (expectation.roundStartedAt !== undefined) {
+    if (meta.generatedAt === undefined) {
+      addReason(reasons, 'MISSING_REPORT_TIME');
+    } else {
+      const generated = Date.parse(meta.generatedAt);
+      const started = Date.parse(expectation.roundStartedAt);
+      if (!Number.isFinite(generated) || !Number.isFinite(started)) {
+        addReason(reasons, 'INVALID_REPORT_TIME');
+      } else if (generated < started) {
+        addReason(reasons, 'STALE_REPORT_TIME');
+      }
     }
   }
   return reasons;

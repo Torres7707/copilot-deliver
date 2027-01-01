@@ -33,6 +33,7 @@ export interface EvidenceBindingExpectation {
   commitSha: string;
   baseSha?: string;
   treeSha?: string;
+  configSha256?: string;
   roundStartedAt?: string;
   mode?: EvidenceMode;
   requiredViewports?: readonly string[];
@@ -92,6 +93,7 @@ export interface EvidenceBindingResult {
     treeSha?: string;
     specPath?: string;
     specSha256?: string;
+    configSha256?: string;
     generatedAt?: string;
   };
   acs: Record<string, EvidenceAcBinding>;

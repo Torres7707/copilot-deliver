@@ -1,11 +1,16 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CopilotDeliverPlaywrightReporter,
+  parseUiExecutionContextJson,
+  readUiExecutionContextEnv,
+  serializeUiExecutionContext,
+  UI_EXECUTION_ENV,
   type PlaywrightRawReport,
   type PlaywrightReporterTestEntry,
+  type UiExecutionContext,
 } from '../../src/evidence/playwright-reporter.js';
 import {
   parsePlaywrightReportDocument,
@@ -24,10 +29,22 @@ const FIXTURE_REPORT_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../fixtures/evidence/ui-orders/reports/legacy-orders-console.json',
 );
+const CONFIG_SHA = 'e'.repeat(64);
+const EXECUTION_CONTEXT: UiExecutionContext = {
+  runId: 'run-env-1',
+  round: 4,
+  commitSha: COMMIT_SHA,
+  baseSha: BASE_SHA,
+  treeSha: TREE_SHA,
+  specPath: SPEC_PATH,
+  specSha256: SPEC_SHA,
+  configSha256: CONFIG_SHA,
+  mode: 'ui',
+};
 
 function extendedConfig() {
   return {
-    rootDir: '/repo',
+    rootDir: '/repo/tests/e2e',
     projects: [
       { name: 'desktop', use: { viewport: { width: 1440, height: 900 } } },
       { name: 'mobile', use: { viewport: { width: 390, height: 844 } } },
@@ -405,5 +422,254 @@ describe('playwright parser provenance document', () => {
         location: { file: 'tests/e2e/order-export.spec.ts', line: 14, column: 20 },
       },
     ]);
+  });
+});
+
+async function withExecutionEnv<T>(
+  value: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = process.env[UI_EXECUTION_ENV];
+  if (value === undefined) {
+    Reflect.deleteProperty(process.env, UI_EXECUTION_ENV);
+  } else {
+    process.env[UI_EXECUTION_ENV] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) {
+      Reflect.deleteProperty(process.env, UI_EXECUTION_ENV);
+    } else {
+      process.env[UI_EXECUTION_ENV] = previous;
+    }
+  }
+}
+
+describe('execution context JSON and v2 opt-in safety', () => {
+  it('strictly parses and serializes the limited UiExecutionContext JSON', () => {
+    const json = serializeUiExecutionContext(EXECUTION_CONTEXT);
+    expect(parseUiExecutionContextJson(json)).toEqual(EXECUTION_CONTEXT);
+    expect(readUiExecutionContextEnv({})).toBeUndefined();
+    expect(
+      readUiExecutionContextEnv({ [UI_EXECUTION_ENV]: json }),
+    ).toEqual(EXECUTION_CONTEXT);
+
+    const invalidValues: unknown[] = [
+      { ...EXECUTION_CONTEXT, outputFile: '/tmp/evil.json' },
+      { ...EXECUTION_CONTEXT, projectViewports: { desktop: '390x844' } },
+      { ...EXECUTION_CONTEXT, viewport: '390x844' },
+      { ...EXECUTION_CONTEXT, tools: ['bash'] },
+      { ...EXECUTION_CONTEXT, rootDir: '/tmp' },
+      { ...EXECUTION_CONTEXT, runId: '   ' },
+      { ...EXECUTION_CONTEXT, runId: 'run with space' },
+      { ...EXECUTION_CONTEXT, round: 1.5 },
+      { ...EXECUTION_CONTEXT, round: -1 },
+      { ...EXECUTION_CONTEXT, commitSha: 'abc123' },
+      { ...EXECUTION_CONTEXT, specSha256: 'A'.repeat(64) },
+      { ...EXECUTION_CONTEXT, configSha256: 'not-a-sha' },
+      { ...EXECUTION_CONTEXT, specPath: '/abs/spec.md' },
+      { ...EXECUTION_CONTEXT, specPath: '../escape.md' },
+      { ...EXECUTION_CONTEXT, mode: 'other' },
+    ];
+    for (const invalid of invalidValues) {
+      expect(() => parseUiExecutionContextJson(JSON.stringify(invalid))).toThrow();
+      expect(() =>
+        serializeUiExecutionContext(invalid as unknown as UiExecutionContext),
+      ).toThrow();
+    }
+    expect(() => parseUiExecutionContextJson('not-json')).toThrow();
+    expect(() => parseUiExecutionContextJson('[]')).toThrow();
+    expect(() => readUiExecutionContextEnv({ [UI_EXECUTION_ENV]: '{}' })).toThrow();
+  });
+
+  it('keeps legacy output for a real onBegin(config) without v2 options or env', async () => {
+    await withExecutionEnv(undefined, async () => {
+      const dir = await createTempDir();
+      const outputFile = path.join(dir, 'legacy-config.json');
+      const reporter = new CopilotDeliverPlaywrightReporter({ outputFile });
+      reporter.onBegin({
+        configFile: '/repo/playwright.config.ts',
+        rootDir: '/repo/tests/e2e',
+        version: '1.66.1',
+        projects: [{ name: 'desktop', use: { viewport: { width: 1440, height: 900 } } }],
+      });
+      reporter.onTestEnd(
+        {
+          id: 'case-legacy',
+          title: 'legacy AC-1',
+          titlePath: () => ['desktop', 'order-export.spec.ts', 'legacy AC-1'],
+          location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 12, column: 3 },
+          parent: { project: () => ({ name: 'desktop' }) },
+          annotations: [
+            { type: 'ac', description: 'AC-1' },
+            { type: 'state', description: 'loaded' },
+            { type: 'viewport', description: '390x844' },
+            { type: 'debug-secret', description: 'token=supersecret' },
+          ],
+        },
+        {
+          status: 'failed',
+          duration: 10,
+          attachments: [],
+          errors: [
+            {
+              message: 'boom token=supersecret',
+              location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 12, column: 9 },
+            },
+          ],
+        },
+      );
+      await reporter.onEnd();
+
+      const rawText = await readFile(outputFile, 'utf8');
+      const raw = JSON.parse(rawText) as PlaywrightRawReport;
+      expect(raw.schemaVersion).toBeUndefined();
+      expect(raw.runId).toBeUndefined();
+      expect(raw.tests[0]).toEqual({
+        title: 'legacy AC-1',
+        fullTitle: 'desktop > order-export.spec.ts > legacy AC-1',
+        status: 'failed',
+        durationMs: 10,
+        acIds: ['AC-1'],
+        state: 'loaded',
+        viewport: '390x844',
+        images: [],
+        axe: [],
+      });
+      expect(rawText).not.toContain('supersecret');
+      expect(rawText).not.toContain('annotations');
+      expect(rawText).not.toContain('failures');
+    });
+  });
+
+  it('enables v2 via per-execution env and keeps repo-relative file prefixes from execution cwd', async () => {
+    const cwdDir = await createTempDir('copilot-deliver-reporter-cwd-');
+    await mkdir(path.join(cwdDir, 'tests', 'e2e'), { recursive: true });
+    const outputFile = path.join(cwdDir, 'env-v2.json');
+    const previousCwd = process.cwd();
+    await withExecutionEnv(serializeUiExecutionContext(EXECUTION_CONTEXT), async () => {
+      process.chdir(cwdDir);
+      try {
+        const reporter = new CopilotDeliverPlaywrightReporter({ outputFile });
+        reporter.onBegin({
+          rootDir: path.join(cwdDir, 'tests', 'e2e'),
+          projects: [{ name: 'desktop', use: { viewport: { width: 1440, height: 900 } } }],
+        });
+        reporter.onTestEnd(
+          {
+            id: 'case-env',
+            title: 'AC-1 summary bar',
+            location: {
+              file: path.join(cwdDir, 'tests', 'e2e', 'order-export.spec.ts'),
+              line: 12,
+              column: 2,
+            },
+            parent: { project: () => ({ name: 'desktop' }) },
+            annotations: [
+              { type: 'ac', description: 'AC-1' },
+              { type: 'spec', description: SPEC_PATH },
+              { type: 'spec-sha256', description: SPEC_SHA },
+              { type: 'state', description: 'loaded' },
+            ],
+          },
+          { status: 'passed', duration: 5, attachments: [] },
+        );
+        await reporter.onEnd();
+
+        const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+        expect(raw.schemaVersion).toBe(2);
+        expect(raw).toMatchObject(EXECUTION_CONTEXT);
+        expect(raw.tests[0]).toMatchObject({
+          testId: 'case-env',
+          file: 'tests/e2e/order-export.spec.ts',
+          viewport: '1440x900',
+          viewportSource: 'project_config',
+          state: 'loaded',
+          mode: 'ui',
+          explicitAcIds: ['AC-1'],
+          specPath: SPEC_PATH,
+          specSha256: SPEC_SHA,
+        });
+      } finally {
+        process.chdir(previousCwd);
+      }
+    });
+  });
+
+  it('redacts and length-limits v2 annotations and failure fields', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'sanitized.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({
+      outputFile,
+      rootDir: '/repo',
+      runId: 'run-sanitize',
+      round: 1,
+      commitSha: COMMIT_SHA,
+      specPath: SPEC_PATH,
+      specSha256: SPEC_SHA,
+    });
+    reporter.onBegin(extendedConfig());
+    const secret = 'topsecret123';
+    const longSecret = `Authorization: Bearer ${'s'.repeat(1500)} password=hunter2 api_key=k123456`;
+    reporter.onTestEnd(
+      {
+        id: 'case-sanitize',
+        title: 'AC-1 sanitized',
+        location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 10, column: 2 },
+        parent: { project: () => ({ name: 'desktop' }) },
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'spec', description: SPEC_PATH },
+          { type: 'spec-sha256', description: SPEC_SHA },
+          { type: 'state', description: 'loaded' },
+          { type: 'debug-secret', description: `token=${secret}` },
+          { type: 'custom-payload', description: 'x'.repeat(5000) },
+          { type: 'route', description: `/orders?token=${secret}` },
+        ],
+      },
+      {
+        status: 'failed',
+        duration: 10,
+        attachments: [],
+        errors: [
+          {
+            message: longSecret,
+            location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 10, column: 9 },
+            expected: `Expected token=${secret} ${longSecret} ${'z'.repeat(500)}`,
+            actual: `Actual password=hunter2 ${longSecret} ${'z'.repeat(500)}`,
+          },
+        ],
+      },
+    );
+    await reporter.onEnd();
+
+    const rawText = await readFile(outputFile, 'utf8');
+    const raw = JSON.parse(rawText) as PlaywrightRawReport;
+    const entry = raw.tests[0];
+    expect(rawText).not.toContain(secret);
+    expect(rawText).not.toContain('hunter2');
+    expect(rawText).not.toContain('k123456');
+    expect(rawText).not.toContain('x'.repeat(100));
+    expect(entry?.annotations).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'ac', description: 'AC-1' })]),
+    );
+    expect(entry?.annotations?.map((annotation) => annotation.type)).not.toContain('debug-secret');
+    expect(entry?.annotations?.map((annotation) => annotation.type)).not.toContain('custom-payload');
+    expect(JSON.stringify(entry?.annotations ?? [])).not.toContain(secret);
+    expect(entry?.route).not.toContain(secret);
+    expect(entry?.failures).toHaveLength(1);
+    const failure = entry?.failures?.[0];
+    expect(failure?.message.length).toBeLessThanOrEqual(1000);
+    expect(failure?.message).toContain('[REDACTED]');
+    expect(failure?.expected?.length).toBeLessThanOrEqual(300);
+    expect(failure?.actual?.length).toBeLessThanOrEqual(300);
+    expect(failure?.expected).toBeDefined();
+    expect(failure?.actual).toBeDefined();
+    expect(
+      Object.keys(failure ?? {}).every((key) =>
+        ['message', 'location', 'expected', 'actual'].includes(key),
+      ),
+    ).toBe(true);
   });
 });

@@ -4,6 +4,10 @@ import {
   extractSpecBindingFromAnnotations,
   parseAnnotationArray,
 } from './playwright-reporter-provenance.js';
+import {
+  sanitizeAnnotations,
+  sanitizeFailures,
+} from './playwright-reporter-sanitize.js';
 import type {
   PlaywrightReporterFailure,
   PlaywrightReporterFailureLocation,
@@ -151,7 +155,7 @@ export function applyExtendedEntryFields(
   if (mode !== undefined) entry.mode = mode;
 
   const annotations = Array.isArray(rec.annotations)
-    ? parseAnnotationArray(rec.annotations)
+    ? sanitizeAnnotations(parseAnnotationArray(rec.annotations))
     : undefined;
   if (annotations !== undefined) entry.annotations = annotations;
 
@@ -174,7 +178,7 @@ export function applyExtendedEntryFields(
   }
 
   const failures = parseFailures(rec.failures);
-  if (failures !== undefined) entry.failures = failures;
+  if (failures !== undefined) entry.failures = sanitizeFailures(failures);
 
   const retry = optionalNonNegativeInt(rec, 'retry');
   if (retry !== undefined) entry.retry = retry;

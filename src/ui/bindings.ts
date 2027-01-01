@@ -205,6 +205,9 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
       ...(doc.metadata.treeSha !== undefined ? { treeSha: doc.metadata.treeSha } : {}),
       ...(doc.metadata.specPath !== undefined ? { specPath: doc.metadata.specPath } : {}),
       ...(doc.metadata.specSha256 !== undefined ? { specSha256: doc.metadata.specSha256 } : {}),
+      ...(doc.metadata.configSha256 !== undefined
+        ? { configSha256: doc.metadata.configSha256 }
+        : {}),
       ...(doc.metadata.generatedAt !== undefined ? { generatedAt: doc.metadata.generatedAt } : {}),
     },
     acs,
