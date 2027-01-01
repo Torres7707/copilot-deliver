@@ -1,4 +1,4 @@
-import { readFile, symlink } from 'node:fs/promises';
+import { readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -205,6 +205,39 @@ describe('UI Stage 0 verdict kernel', () => {
         actualSha256,
       }),
     ]);
+  });
+
+  it('treats a symlinked spec with identical bytes as drift', async () => {
+    const fixture = await createUiFixtureWithSpec();
+    const run = await loadUiRunState(fixture);
+    if (!run) {
+      throw new Error('expected seeded run');
+    }
+    const needs = await applyStage0Verdict(
+      run,
+      { status: 'needs_clarification', questions: QUESTIONS },
+      { repoRoot: fixture.repoRoot },
+    );
+    const specPath = path.join(fixture.repoRoot, 'docs', 'specs', 'order-export.md');
+    const copyPath = path.join(fixture.repoRoot, 'docs', 'specs', 'order-export-copy.md');
+    await writeFile(copyPath, await readFile(specPath, 'utf8'), 'utf8');
+    await rm(specPath);
+    await symlink(copyPath, specPath);
+
+    const outcome = await applyClarificationAnswer(
+      needs.state,
+      { answer: 'Desktop + mobile' },
+      { repoRoot: fixture.repoRoot, now: '2027-01-01T00:00:40.000Z' },
+    );
+    expect(outcome.phase).toBe('awaiting_approval');
+    expect(outcome.reasonCode).toBe('SPEC_DRIFT');
+    expect(outcome.nextAction).toBeNull();
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.state.status).toBe('pending');
+    expect(outcome.state.invalidation).toEqual([
+      expect.objectContaining({ reason: 'SPEC_DRIFT', expectedSha256: fixture.specSha256 }),
+    ]);
+    expect(outcome.state.invalidation[0]).not.toHaveProperty('actualSha256');
   });
 
   it('refuses out-of-order verdict or answer with invalid transition exit 2', async () => {

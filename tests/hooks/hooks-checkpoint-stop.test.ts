@@ -325,4 +325,3 @@ async function mkdirForTest(dir: string): Promise<void> {
   const { mkdir } = await import('node:fs/promises');
   await mkdir(dir, { recursive: true });
 }
-

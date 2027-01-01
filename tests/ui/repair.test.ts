@@ -19,7 +19,7 @@ import {
   loadUiRunState,
   saveUiRunState,
 } from '../../src/ui/store.js';
-import { deriveUiTrust } from '../../src/ui/stage0.js';
+import { applyStage0Verdict, deriveUiTrust } from '../../src/ui/stage0.js';
 import {
   createUiFixtureWithSpec,
   expectUiError,
@@ -312,5 +312,58 @@ describe('UI repair breaker and budget', () => {
     await expect(
       assertScopeRepairBudget({ ...ctx, scope: otherScope }),
     ).resolves.toBeUndefined();
+  });
+
+  it('keys repair budget blockers on structured invalidation rather than blocker copy', async () => {
+    const fixture = await createUiFixtureWithSpec({
+      phase: 'stage2',
+      stage: 'stage-2-implement',
+      maxRepairRounds: 3,
+    });
+    const run = await loadUiRunState(fixture);
+    if (!run) {
+      throw new Error('expected seeded run');
+    }
+    const opts = { repoRoot: fixture.repoRoot };
+    let state = run;
+    for (let i = 0; i < 3; i += 1) {
+      const res = await applyRepairRequest(state, { error: 'TypeError: same failure' }, opts);
+      state = res.state;
+    }
+    expect(state.phase).toBe('blocked');
+    expect(state.invalidation[state.invalidation.length - 1]).toMatchObject({
+      reason: 'CIRCUIT_BREAKER_TRIPPED',
+      tripKind: 'same_fingerprint',
+      repairBudgetExhausted: true,
+    });
+
+    // Rewriting the human-readable blocker copy must not let a new run escape the budget.
+    await saveUiRunState({
+      ...fixture,
+      state: { ...state, blockerReason: '已停止：请人工处理（本地化文案）' },
+      expectedRev: run.rev,
+    });
+    const ctx = { repoRoot: fixture.repoRoot, stateDir: UI_STATE_DIR, scope: UI_SCOPE };
+    expect((await findScopeRepairBlocker(ctx))?.runId).toBe(fixture.runId);
+    await expectUiError(assertScopeRepairBudget(ctx), 'REPAIR_BUDGET_EXHAUSTED', 3);
+  });
+
+  it('does not treat a contract_conflict blocker as a repair budget blocker', async () => {
+    const fixture = await createUiFixtureWithSpec();
+    const run = await loadUiRunState(fixture);
+    if (!run) {
+      throw new Error('expected seeded run');
+    }
+    const outcome = await applyStage0Verdict(
+      run,
+      { status: 'contract_conflict', summary: 'Missing avatarUrl field in OpenAPI schema' },
+      { repoRoot: fixture.repoRoot },
+    );
+    expect(outcome.state.phase).toBe('blocked');
+    await saveUiRunState({ ...fixture, state: outcome.state, expectedRev: run.rev });
+
+    const ctx = { repoRoot: fixture.repoRoot, stateDir: UI_STATE_DIR, scope: UI_SCOPE };
+    expect(await findScopeRepairBlocker(ctx)).toBeNull();
+    await expect(assertScopeRepairBudget(ctx)).resolves.toBeUndefined();
   });
 });

@@ -139,9 +139,16 @@ export async function applyRepairRequest(
     attemptedRepairs: run.attemptedRepairs,
   });
   const invalidation = {
-    reason: 'REPAIR_REQUIRED',
+    reason: decision.tripped
+      ? decision.tripKind === 'total_budget'
+        ? 'REPAIR_BUDGET_EXHAUSTED'
+        : 'CIRCUIT_BREAKER_TRIPPED'
+      : 'REPAIR_REQUIRED',
     fingerprint: decision.fingerprint,
     summary: decision.summary,
+    ...(decision.tripped
+      ? { repairBudgetExhausted: true, ...(decision.tripKind ? { tripKind: decision.tripKind } : {}) }
+      : {}),
     ...(payload.advice ? { advice: payload.advice } : {}),
     ...(payload.failedGates ? { failedGates: payload.failedGates } : {}),
     ...(payload.issues ? { issues: payload.issues } : {}),
@@ -291,6 +298,19 @@ export async function applyRepairRetry(
   };
 }
 
+function hasRepairBudgetTripInvalidation(state: UiRunState): boolean {
+  return state.invalidation.some((entry) => {
+    if (typeof entry === 'string') {
+      return false;
+    }
+    return (
+      entry.reason === 'REPAIR_BUDGET_EXHAUSTED' ||
+      entry.reason === 'CIRCUIT_BREAKER_TRIPPED' ||
+      entry.repairBudgetExhausted === true
+    );
+  });
+}
+
 export async function findScopeRepairBlocker(
   options: UiRunStoreOptions,
 ): Promise<UiRunState | null> {
@@ -300,7 +320,7 @@ export async function findScopeRepairBlocker(
       (state) =>
         state.phase === 'blocked' &&
         state.status === 'blocked' &&
-        state.blockerReason?.includes('Circuit breaker tripped') === true,
+        hasRepairBudgetTripInvalidation(state),
     ) ?? null
   );
 }
