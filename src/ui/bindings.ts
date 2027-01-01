@@ -9,6 +9,7 @@ import {
   buildFailureAssertions,
   checkReportOwnership,
   evaluateCandidateForAc,
+  groupDeclaresAcBySpec,
   groupDeclaresAcOrExplicitMissing,
   groupDeclaresTitleOnly,
   groupHasMappingDeclaration,
@@ -116,7 +117,9 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
     let duplicateConflict = false;
     let latestConflict = false;
     for (const identityGroup of attemptGrouping.groups) {
-      const groupedDeclaration = groupDeclaresAcOrExplicitMissing(identityGroup, ac.id);
+      const groupedDeclaration =
+        groupDeclaresAcOrExplicitMissing(identityGroup, ac.id) ||
+        groupDeclaresAcBySpec(identityGroup, ac.id, expectedSpecPath);
       if (
         !groupedDeclaration &&
         !groupHasMappingDeclaration(identityGroup, ac.id) &&
@@ -175,7 +178,9 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
         latestConflict = true;
       }
       recordUnbound(latest.test, ac.id, codes);
-      latestInvalidAssertions.push(...failureAssertionsFromRawTest(latest.test));
+      if (!latest.reasons.includes('SPEC_MISMATCH')) {
+        latestInvalidAssertions.push(...failureAssertionsFromRawTest(latest.test));
+      }
     }
 
     const failureAssertions = [

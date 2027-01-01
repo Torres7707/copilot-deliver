@@ -184,6 +184,25 @@ export function groupDeclaresAcOrExplicitMissing(group: AttemptIdentityGroup, ac
   );
 }
 
+export function groupDeclaresAcBySpec(
+  group: AttemptIdentityGroup,
+  acId: string,
+  expectedSpecPath: string | undefined,
+): boolean {
+  return group.entries.some((entry) => {
+    if (entry.specPath === undefined || normalizeRepoPath(entry.specPath) !== expectedSpecPath) {
+      return false;
+    }
+    if (explicitAcIdsDeclared(entry, acId)) {
+      return true;
+    }
+    return (
+      entry.acIds.includes(acId) &&
+      !extractAcIds(entry.title).includes(acId)
+    );
+  });
+}
+
 export function groupHasMappingDeclaration(group: AttemptIdentityGroup, acId: string): boolean {
   if (group.mapping !== undefined && normalizeAcIds(group.mapping.acIds).includes(acId)) {
     return true;
@@ -204,6 +223,33 @@ export function groupDeclaresTitleOnly(group: AttemptIdentityGroup, acId: string
 }
 
 export function evaluateCandidateForAc(
+  test: PlaywrightReporterTestEntry,
+  context: CandidateContext,
+  identityOverride?: string,
+  groupDeclaresAc = false,
+): CandidateEvaluation | undefined {
+  const evaluation = evaluateCandidateForAcInternal(test, context, identityOverride, groupDeclaresAc);
+  if (evaluation === undefined) {
+    return undefined;
+  }
+  const ownSpecPath =
+    test.specPath !== undefined ? normalizeRepoPath(test.specPath) : undefined;
+  if (test.specPath !== undefined && (context.expectedSpecPath === undefined || ownSpecPath !== context.expectedSpecPath)) {
+    addReason(evaluation.reasons, 'SPEC_MISMATCH');
+  }
+  if (
+    test.specSha256 !== undefined &&
+    (test.specSha256.length === 0 || test.specSha256 !== context.expectation.specSha256)
+  ) {
+    addReason(evaluation.reasons, 'SPEC_MISMATCH');
+  }
+  if (evaluation.reasons.length > 0) {
+    delete evaluation.boundTest;
+  }
+  return evaluation;
+}
+
+function evaluateCandidateForAcInternal(
   test: PlaywrightReporterTestEntry,
   context: CandidateContext,
   identityOverride?: string,
@@ -231,24 +277,12 @@ export function evaluateCandidateForAc(
     test.bindingAmbiguous === true || hasAmbiguousBindingAnnotations(test.annotations);
 
   if (ambiguousAnnotations || mappingConflictAcIds !== undefined) {
-    const possible = new Set<string>([
-      ...inlineAcIds,
-      ...(mapping !== undefined ? normalizeAcIds(mapping.acIds) : []),
-      ...(mappingConflictAcIds ?? []),
-    ]);
-    if (legacyHit) {
-      possible.add(ac.id);
-    }
-    if (possible.has(ac.id)) {
-      addReason(reasons, 'BINDING_CONFLICT');
-      return {
-        reasons,
-        test,
-        ...(identityKey !== undefined ? { identityKey } : {}),
-        ...(attempt !== undefined ? { attempt } : {}),
-      };
-    }
-    return undefined;
+    return {
+      reasons: ['BINDING_CONFLICT'],
+      test,
+      ...(identityKey !== undefined ? { identityKey } : {}),
+      ...(attempt !== undefined ? { attempt } : {}),
+    };
   }
 
   let effectiveAcIds = inlineAcIds;
