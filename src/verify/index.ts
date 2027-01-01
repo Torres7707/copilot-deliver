@@ -1,14 +1,10 @@
 import { chmodSync, writeFileSync } from 'node:fs';
-import { chmod, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { chmod, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import {
-  DEFAULT_CONFIG_FILENAME,
-  type DeliverConfig,
-  loadConfig,
-  parseConfigJson,
-} from '../core/config.js';
+import type { DeliverConfig } from '../core/config.js';
 import { type CommandRunner, NodeCommandRunner } from '../core/exec.js';
 import { ExecGitClient, type GitClient } from '../core/git.js';
+import { loadVerifyConfig, toPosixPath, toRepoRelativePath } from './frozen-config.js';
 import { parseTestRunOutput } from './test-output-parser.js';
 
 export interface VerifyOptions {
@@ -16,6 +12,8 @@ export interface VerifyOptions {
   canary?: boolean;
   canaryFile?: string;
   configPath?: string;
+  /** T10 UI gates: load config only from this explicit frozen baseline commit. */
+  frozenConfigRef?: string;
   commandRunner?: CommandRunner;
   git?: GitClient;
   env?: NodeJS.ProcessEnv;
@@ -36,7 +34,7 @@ export interface VerifyStageResult {
 export interface VerifyReport {
   ok: boolean;
   cwd: string;
-  configSource?: 'base-ref' | 'working-tree';
+  configSource?: 'base-ref' | 'working-tree' | 'frozen';
   stages: VerifyStageResult[];
   canary?: {
     enabled: boolean;
@@ -93,74 +91,6 @@ function findCiBypassEnvVars(env: NodeJS.ProcessEnv): string[] {
   }
 
   return violations;
-}
-
-function toPosixPath(value: string): string {
-  return value.replaceAll('\\', '/');
-}
-
-async function resolveWithExistingParent(targetPath: string): Promise<string> {
-  try {
-    return await realpath(targetPath);
-  } catch {
-    const parent = path.dirname(targetPath);
-    if (parent === targetPath) {
-      return targetPath;
-    }
-    const resolvedParent = await resolveWithExistingParent(parent);
-    return path.join(resolvedParent, path.basename(targetPath));
-  }
-}
-
-async function toRepoRelativePath(
-  cwd: string,
-  repoRoot: string,
-  targetPath: string,
-): Promise<string | null> {
-  const realCwd = await realpath(cwd).catch(() => cwd);
-  const realRepoRoot = await realpath(repoRoot).catch(() => repoRoot);
-  const absTarget = path.isAbsolute(targetPath) ? targetPath : path.resolve(realCwd, targetPath);
-  const resolvedTarget = await resolveWithExistingParent(absTarget);
-  const rel = path.relative(realRepoRoot, resolvedTarget);
-  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) {
-    return null;
-  }
-  return toPosixPath(rel);
-}
-
-async function loadVerifyConfig(
-  cwd: string,
-  _env: NodeJS.ProcessEnv,
-  git: GitClient,
-  configPath?: string,
-): Promise<{ config: DeliverConfig; configSource: 'base-ref' | 'working-tree' }> {
-  if (await git.isGitRepo(cwd)) {
-    const repoRoot = await git.getRepoRoot(cwd).catch(() => cwd);
-    const relPath = await toRepoRelativePath(
-      cwd,
-      repoRoot,
-      configPath ?? DEFAULT_CONFIG_FILENAME,
-    );
-    if (relPath !== null) {
-      for (const ref of ['origin/main', 'main']) {
-        const resolved = await git.resolveRef(cwd, ref);
-        if (resolved !== null) {
-          const raw = await git.getFileAtRef(cwd, ref, relPath);
-          if (raw !== null) {
-            return {
-              config: parseConfigJson(raw, `${ref}:${relPath}`),
-              configSource: 'base-ref',
-            };
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    config: await loadConfig(cwd, configPath),
-    configSource: 'working-tree',
-  };
 }
 
 function findForbiddenCommand(
@@ -296,7 +226,31 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
     }
   }
 
-  const { config, configSource } = await loadVerifyConfig(cwd, env, git, options.configPath);
+  let loadedConfig: Awaited<ReturnType<typeof loadVerifyConfig>>;
+  try {
+    loadedConfig = await loadVerifyConfig(cwd, env, git, options.configPath, {
+      ...(options.frozenConfigRef !== undefined ? { frozenRef: options.frozenConfigRef } : {}),
+    });
+  } catch (err) {
+    if (options.frozenConfigRef === undefined) {
+      throw err;
+    }
+    return {
+      ok: false,
+      cwd,
+      stages: [
+        {
+          name: 'trust-boundary',
+          command: '',
+          passed: false,
+          exitCode: 1,
+          durationMs: 0,
+          reason: err instanceof Error ? err.message : String(err),
+        },
+      ],
+    };
+  }
+  const { config, configSource } = loadedConfig;
   const apiGenCmd =
     config.contract.type === 'generated-from-schema'
       ? (config.commands.apiGen ?? config.contract.apiGenCommand)
@@ -339,6 +293,26 @@ export async function runVerify(options: VerifyOptions = {}): Promise<VerifyRepo
   }
   if (config.commands.e2e) {
     plannedStages.push({ name: 'e2e', command: config.commands.e2e });
+  }
+  if (
+    options.frozenConfigRef !== undefined &&
+    (plannedStages.length === 0 || !plannedStages.some((stage) => stage.name === 'test' || stage.name === 'e2e'))
+  ) {
+    return {
+      ok: false,
+      cwd,
+      configSource,
+      stages: [
+        {
+          name: 'trust-boundary',
+          command: '',
+          passed: false,
+          exitCode: 1,
+          durationMs: 0,
+          reason: 'Frozen configuration has no runnable test or e2e verification stage',
+        },
+      ],
+    };
   }
 
   const stages: VerifyStageResult[] = [];
