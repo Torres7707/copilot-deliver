@@ -8,7 +8,7 @@ export type UiPreflightCheckStatus = 'pass' | 'warn' | 'fail' | 'skip' | 'unknow
 export type UiPreflightCheckCategory =
   | 'dependencies'
   | 'static_assets'
-  | 'live_signal'
+  | 'static_hooks'
   | 'policy_allowance'
   | 'report_adapter'
   | 'tests'
@@ -101,36 +101,30 @@ export interface UiPreflightOptions {
 }
 
 interface CapabilityInput {
-  policy: string;
-  policyAllowed: boolean;
-  liveSignalCheck: UiPreflightCheck | undefined;
+  workspacePolicyHint: string;
+  hooksConfigCheck: UiPreflightCheck | undefined;
 }
 
 function buildCapabilities(input: CapabilityInput): UiPreflightCapabilities {
-  const liveDetails = input.liveSignalCheck?.details ?? {};
-  const stopSignal = typeof liveDetails.stopSignal === 'string' ? liveDetails.stopSignal : null;
-  const legacyStopOnly = liveDetails.legacyStopOnly === true;
-  const signalConfigured = input.liveSignalCheck?.status === 'pass';
-  const nativeReasonCode =
-    input.policy === 'disabled'
-      ? 'POLICY_DISABLED'
-      : input.policy === 'enabled'
-        ? 'P1_UNVERIFIED'
-        : 'POLICY_NOT_ENABLED';
+  const hooksDetails = input.hooksConfigCheck?.details ?? {};
+  const stopSignal = typeof hooksDetails.stopSignal === 'string' ? hooksDetails.stopSignal : null;
+  const legacyStopOnly = hooksDetails.legacyStopOnly === true;
+  const staticHooksConfigured = input.hooksConfigCheck?.status === 'pass';
 
   return {
     nativeHandoffCard: {
       status: 'disabled',
       verified: false,
       enabled: false,
-      reasonCode: nativeReasonCode,
+      reasonCode: 'P1_UNVERIFIED',
       summary:
         'Native handoff card is disabled by default: P1 (card behavior and read-only tool enforcement) is not proven on this machine.',
       downgrade: MANUAL_FRESH_CHAT_ACTION,
       details: {
         p1Status: 'untested',
-        policy: input.policy,
-        policyAllowed: input.policyAllowed,
+        workspacePolicyHint: input.workspacePolicyHint,
+        effectivePolicy: 'unknown',
+        policyAllowed: false,
         nativeCardDefault: 'disabled',
       },
     },
@@ -139,15 +133,17 @@ function buildCapabilities(input: CapabilityInput): UiPreflightCapabilities {
       verified: false,
       enabled: false,
       reasonCode: 'P1_UNVERIFIED',
-      summary: signalConfigured
-        ? `Static hook config uses the ${stopSignal ?? 'stop'} signal, but live host signal delivery and receipt binding are not verified at runtime.`
-        : 'No verified live host stop signal; static hook config is missing or uses an unknown runtime signal.',
+      summary: staticHooksConfigured
+        ? `Static hooks config defines ${stopSignal ?? 'stop'}, but the active host signal and receipt binding remain unknown at runtime.`
+        : 'Static hooks config is missing or uses an unknown event; the active host signal remains unknown.',
       downgrade:
         'Do not treat hook config as a verified review receipt; a missing reliable Stop body persists "no verifiable receipt".',
       details: {
-        staticSignalConfigured: signalConfigured,
+        staticHooksConfigured,
         stopSignal,
         legacyStopOnly,
+        activeSignal: 'unknown',
+        activeSignalVerified: false,
       },
     },
     readOnlyVerifierTools: {
@@ -225,8 +221,8 @@ function buildDowngrades(checks: readonly UiPreflightCheck[]): UiPreflightDowngr
     },
   ];
 
-  const liveSignal = checks.find((check) => check.id === 'ui-live-signal');
-  if (liveSignal?.details?.legacyStopOnly === true) {
+  const hooksConfig = checks.find((check) => check.id === 'ui-hooks-config');
+  if (hooksConfig?.details?.legacyStopOnly === true) {
     downgrades.push({
       id: 'legacy-stop-compat',
       reasonCode: 'LEGACY_STOP',
@@ -282,11 +278,11 @@ export async function runUiPreflight(options: UiPreflightOptions = {}): Promise<
 
   const policyCheck = checks.find((check) => check.id === 'ui-policy');
   const policyDetails = policyCheck?.details ?? {};
-  const policy = typeof policyDetails.policy === 'string' ? policyDetails.policy : 'unknown';
-  const policyAllowed = policyDetails.policyAllowed === true;
-  const liveSignalCheck = checks.find((check) => check.id === 'ui-live-signal');
+  const workspacePolicyHint =
+    typeof policyDetails.workspaceHint === 'string' ? policyDetails.workspaceHint : 'unknown';
+  const hooksConfigCheck = checks.find((check) => check.id === 'ui-hooks-config');
 
-  const capabilities = buildCapabilities({ policy, policyAllowed, liveSignalCheck });
+  const capabilities = buildCapabilities({ workspacePolicyHint, hooksConfigCheck });
   const authorization = buildAuthorization();
   const downgrades = buildDowngrades(checks);
   const userMessage = buildUserMessage(ready, blockers, capabilities, authorization);

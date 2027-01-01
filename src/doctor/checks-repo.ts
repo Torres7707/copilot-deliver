@@ -307,4 +307,3 @@ export async function checkConfig(cwd: string): Promise<DoctorCheckItem> {
 }
 
 export { checkRunnerModels, checkUnitEvidence } from './checks-repo-evidence.js';
-

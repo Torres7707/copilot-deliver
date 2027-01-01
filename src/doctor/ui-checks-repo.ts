@@ -30,6 +30,11 @@ const TEST_CONFIG_CANDIDATES = [
   'jest.config.json',
 ] as const;
 
+const GRILL_SPEC_ASSET_CANDIDATES = [
+  '.github/skills/grill-spec/SKILL.md',
+  '.github/prompts/grill-spec.prompt.md',
+] as const;
+
 export async function checkUiReportAdapter(cwd: string): Promise<UiPreflightCheck> {
   const fullPath = path.join(cwd, DEFAULT_CONFIG_FILENAME);
   const base = {
@@ -247,5 +252,47 @@ export async function checkUiTests(cwd: string): Promise<UiPreflightCheck> {
     downgrade:
       'Only Stage 0 can proceed; do not claim AC evidence until tests and report config exist.',
     details,
+  };
+}
+
+export async function checkUiGrillSpecAsset(cwd: string): Promise<UiPreflightCheck> {
+  const found: string[] = [];
+  for (const candidate of GRILL_SPEC_ASSET_CANDIDATES) {
+    if (await fileExists(path.join(cwd, candidate))) {
+      found.push(candidate);
+    }
+  }
+  const base = {
+    id: 'ui-grill-spec',
+    category: 'static_assets' as const,
+    name: 'Optional grill-spec asset (v0.2.0)',
+    blocking: false,
+  };
+  if (found.length > 0) {
+    return {
+      ...base,
+      status: 'pass',
+      summary: `New v0.2.0 grill-spec asset present (${found[0]}).`,
+      details: {
+        candidates: [...GRILL_SPEC_ASSET_CANDIDATES],
+        present: true,
+        foundPath: found[0],
+      },
+    };
+  }
+  return {
+    ...base,
+    status: 'warn',
+    summary:
+      'New v0.2.0 grill-spec asset not found; existing projects can upgrade to add /grill-spec.',
+    remediation:
+      'Upgrade the project assets (for example with the v0.2.0 init or upgrade flow) to add the optional grill-spec skill; legacy explicit /deliver <path> remains available.',
+    downgrade:
+      'Continue using legacy explicit spec paths; /grill-spec remains unavailable until the asset is added.',
+    details: {
+      candidates: [...GRILL_SPEC_ASSET_CANDIDATES],
+      present: false,
+      foundPath: null,
+    },
   };
 }
