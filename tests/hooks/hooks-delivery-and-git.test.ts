@@ -390,6 +390,36 @@ describe('hooks', () => {
     });
     expect(res.decision, 'expected deny for unterminated heredoc (reason: ' + res.reason + ')').toBe('deny');
 
+    // 1b. Unterminated heredocs fail closed when the input ends before the delimiter line, including
+    // when the command ends right at the heredoc declaration with no newline at all.
+    for (const command of [
+      `cat > tests/e2e/new.spec.ts << EOF`,
+      `cat > tests/e2e/new.spec.ts << 'EOF'`,
+      `cat > tests/e2e/new.spec.ts <<- EOF`,
+      `cat > tests/e2e/new.spec.ts << EOF\ntest('x', () => {});`,
+      `cat > tests/e2e/new.spec.ts <<- EOF\n\ttest('x', () => {});`,
+    ]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(
+        res.decision,
+        'expected deny for unterminated heredoc: ' + JSON.stringify(command) + ' (reason: ' + res.reason + ')',
+      ).toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for unterminated heredoc: ' + JSON.stringify(command)).toBe(2);
+    }
+
+    // 1c. Control: a delimiter line closes the heredoc, both with and without a trailing newline.
+    for (const command of [
+      `cat > tests/e2e/heredoc-new.spec.ts << EOF\ntest('x', () => {});\nEOF`,
+      `cat > tests/e2e/heredoc-new.spec.ts << EOF\ntest('x', () => {});\nEOF\n`,
+    ]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(
+        res.decision,
+        'expected allow for terminated heredoc: ' + JSON.stringify(command) + ' (reason: ' + res.reason + ')',
+      ).toBe('allow');
+      expect(res.exitCode).toBe(0);
+    }
+
     // 2. Plain `>` creates the same new spec.
     res = await runHookPreTool({ cwd: repo, tool: 'bash', command: `echo 'x' > ${newSpecRel}` });
     expect(res.decision, 'expected allow for > new spec (reason: ' + res.reason + ')').toBe('allow');

@@ -1141,6 +1141,17 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
     i += 1;
   }
 
+  // A heredoc declared at the very end of input (no newline ever triggers body scanning) is
+  // necessarily unterminated; fail closed on the segment(s) carrying the pending heredoc.
+  if (pendingHeredocs.length > 0) {
+    current.hasUnclosedQuote = true;
+    if (pendingHeredocSegmentStart !== null) {
+      for (const segment of segments.slice(pendingHeredocSegmentStart)) {
+        segment.hasUnclosedQuote = true;
+      }
+    }
+  }
+
   finishSegment(command.length, null);
   return segments;
 }
