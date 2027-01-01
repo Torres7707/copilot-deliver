@@ -1,4 +1,5 @@
 import { readdir } from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   UI_PROTOCOL_VERSION,
@@ -11,6 +12,7 @@ import {
 import {
   assertSafeUiToken,
   uiOpFilePath,
+  uiQuarantineDir,
   uiRunOpsDir,
 } from './scope.js';
 import {
@@ -19,6 +21,7 @@ import {
   removeFileIfExists,
   resolveSafeDirPath,
 } from './store-atomic.js';
+import { listQuarantineMarkers } from './store-quarantine.js';
 import {
   UiOpRecordSchema,
   loadUiOpRecord,
@@ -352,7 +355,29 @@ export async function reconcileUiOp(
   return { kind: 'recovered', record };
 }
 
+async function assertNoQuarantinedOps(options: UiOpStoreOptions): Promise<void> {
+  const quarantineDir = uiQuarantineDir(options.repoRoot, options.stateDir, options.scope);
+  const markers = await listQuarantineMarkers(quarantineDir, { rootDir: options.repoRoot });
+  const prefix = `op--${options.runId.length}_${options.runId}-`;
+  const runMarkers = markers.filter((marker) => {
+    const name = path.basename(marker.markerPath);
+    return name.startsWith(prefix);
+  });
+  if (runMarkers.length > 0) {
+    throw new UiProtocolError(`Run ${options.runId} has quarantined op records`, {
+      reasonCode: 'QUARANTINED_RECORD',
+      exitCode: 1,
+      details: {
+        runId: options.runId,
+        scope: options.scope,
+        markers: runMarkers,
+      },
+    });
+  }
+}
+
 export async function listUiOps(options: UiOpStoreOptions): Promise<UiOpRecord[]> {
+  await assertNoQuarantinedOps(options);
   const opsDir = uiRunOpsDir(
     options.repoRoot,
     options.stateDir,

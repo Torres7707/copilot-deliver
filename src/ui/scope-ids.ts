@@ -19,7 +19,10 @@ function sha256Short(value: string): string {
 }
 
 function normalizeIdentityPath(value: string): string {
-  return value.replaceAll('\\', '/');
+  if (process.platform === 'win32') {
+    return value.replaceAll('\\', '/');
+  }
+  return value;
 }
 
 export function assertWorktreeKey(worktreeKey: string): string {
