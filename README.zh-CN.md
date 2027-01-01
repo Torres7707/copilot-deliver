@@ -24,12 +24,14 @@ spec / issue
 需要 Node.js `>= 22` 和 Git。
 
 ```sh
-# 零安装：初始化目标项目
-npx copilot-deliver init --cwd /path/to/your-app
+# 在项目目录中直接初始化（推荐）
+cd /path/to/your-app
+npx copilot-deliver init
 
-# 或全局安装
+# 或全局安装后初始化
 npm install -g copilot-deliver
-copilot-deliver init --cwd /path/to/your-app --yes
+cd /path/to/your-app
+copilot-deliver init --yes
 
 # 或作为项目 devDependency 共享版本
 npm install -D copilot-deliver
@@ -42,7 +44,7 @@ npx copilot-deliver init
 pnpm add -D github:Torres7707/copilot-deliver
 ```
 
-`init` 会生成配置、治理钩子与 VS Code Agent 资产；不会安装项目依赖，也不会覆盖自定义 `.vscode/settings.json`。可先用 `--dry-run` 预览。运行 `copilot-deliver doctor` 查看各模式就绪情况；缺失可选 CLI 不会阻塞 UI 模式。
+`--cwd` 默认是当前目录，从别处运行时才需要显式传入。`init` 会生成配置、治理钩子与 VS Code Agent 资产；不会安装项目依赖，也不会覆盖自定义 `.vscode/settings.json`。可先用 `--dry-run` 预览。运行 `copilot-deliver doctor` 查看各模式就绪情况；缺失可选 CLI 不会阻塞 UI 模式。
 
 ### 模式 1：VS Code Agent UI
 
