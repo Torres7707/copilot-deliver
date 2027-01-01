@@ -642,16 +642,17 @@ describe('T08 strict UI evidence and pre-execution isolation', () => {
     const staleFixture = await createProject();
     const staleRound = await isolateAndWrite(staleFixture, {
       reportOverrides: (raw) => {
-        raw.generatedAt = '2027-01-01T09:00:00.000Z';
+        raw.startedAt = '2027-01-01T09:00:00.000Z';
+        raw.generatedAt = '2027-01-01T09:30:00.000Z';
       },
     });
-    const staleBuilt = await archiveStrictEvidenceRound({
-      ...staleFixture.expectation,
-      reportPath: staleRound.reportPath,
-      roundDir: staleRound.isolation.paths.roundDir,
-    });
-    expect(staleBuilt.ok).toBe(false);
-    expect(staleBuilt.reasonCodes).toEqual(expect.arrayContaining(['STALE_REPORT_TIME']));
+    await expect(
+      archiveStrictEvidenceRound({
+        ...staleFixture.expectation,
+        reportPath: staleRound.reportPath,
+        roundDir: staleRound.isolation.paths.roundDir,
+      }),
+    ).rejects.toThrow(/startedAt >= roundStartedAt/i);
 
     const forgedFixture = await createProject();
     const forgedRound = await isolateAndWrite(forgedFixture, {

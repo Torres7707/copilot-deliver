@@ -36,6 +36,7 @@ export interface StrictEvaluateInput {
   reportPath: string;
   reportDir: string;
   binding: EvidenceBindingResult;
+  roundStartedAt?: string;
   config: DeliverConfig;
   viewports: readonly string[];
   requireAxe: boolean;
@@ -327,6 +328,13 @@ export async function evaluateStrictEntries(
     ...(ctx.coverageReportPath !== undefined ? { coverageReportPath: ctx.coverageReportPath } : {}),
   };
   const logic = await loadLogicInputs(logicContext);
+  let timingProblem = false;
+  if (ctx.roundStartedAt !== undefined) {
+    const reportStarted = Date.parse(ctx.report.metadata.startedAt ?? '');
+    const reportGenerated = Date.parse(ctx.report.metadata.generatedAt ?? '');
+    const roundStarted = Date.parse(ctx.roundStartedAt);
+    timingProblem = reportStarted < roundStarted || reportGenerated < reportStarted;
+  }
   let externalAxe: ParsedAxeReport | undefined;
   if (ctx.axeReportPath !== undefined) {
     externalAxe = parseAxeReportPayload(
@@ -364,11 +372,15 @@ export async function evaluateStrictEntries(
 
   const entries: StrictEvidenceAcEntry[] = [];
   for (const ac of ctx.spec.acceptanceCriteria) {
-    if (ac.evidenceMode === 'logic') {
-      entries.push(await evaluateStrictLogicAc(ac, logicContext, logic, unitArchive, coverageArchive));
-    } else {
-      entries.push(await evaluateStrictUiAc(ac, ctx, rawTests, externalAxe));
+    const entry =
+      ac.evidenceMode === 'logic'
+        ? await evaluateStrictLogicAc(ac, logicContext, logic, unitArchive, coverageArchive)
+        : await evaluateStrictUiAc(ac, ctx, rawTests, externalAxe);
+    if (timingProblem) {
+      addStrictReason(entry.reasonCodes, 'STALE_REPORT_STARTED_AT');
+      entry.status = 'unverified';
     }
+    entries.push(entry);
   }
   return entries;
 }
