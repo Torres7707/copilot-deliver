@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-> **Pre-release status:** `package.json` is currently `0.1.2`, which is a pre-release version: it has not been published to npm or turned into a GitHub Release, and no `v0.1.2` tag has been created. The entries below cover PRs `#4`–`#13`. Subsequent internal P0/P1 modularization PRs can also be recorded under `[Unreleased]`. Once the first public release ships, each release will get its own bumped version number, a dated changelog section (`## [X.Y.Z] - YYYY-MM-DD`), and a `vX.Y.Z` tag.
+### Added
+
+### Changed
+
+### Fixed
+
+### Notes
+
+## [0.1.2] - 2027-01-01
 
 ### Added
 
