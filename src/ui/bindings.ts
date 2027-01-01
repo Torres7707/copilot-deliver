@@ -16,8 +16,26 @@ import type {
   CandidateEvaluation,
   EvidenceAcBinding,
   EvidenceBindingResult,
+  EvidenceFailureAssertion,
   EvidenceUnboundTest,
 } from './bindings-types.js';
+
+function failureAssertionsFromRawTest(
+  test: PlaywrightReporterTestEntry,
+): EvidenceFailureAssertion[] {
+  if (test.status !== 'failed' && test.status !== 'timedOut') {
+    return [];
+  }
+  return (test.failures ?? []).map((failure) => ({
+    testId: typeof test.testId === 'string' ? test.testId : '',
+    file: typeof test.file === 'string' ? test.file : '',
+    title: test.title,
+    message: failure.message,
+    ...(failure.location !== undefined ? { location: failure.location } : {}),
+    ...(failure.expected !== undefined ? { expected: failure.expected } : {}),
+    ...(failure.actual !== undefined ? { actual: failure.actual } : {}),
+  }));
+}
 
 export type {
   BindEvidenceReportInput,
@@ -79,6 +97,7 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
     }
 
     const groups = new Map<string, CandidateEvaluation[]>();
+    let singletonIndex = 0;
     for (const test of doc.tests) {
       const evaluation = evaluateCandidate(test, {
         expectation,
@@ -89,48 +108,64 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
       if (evaluation === undefined) {
         continue;
       }
-      if (evaluation.boundTest === undefined) {
-        for (const code of evaluation.reasons) {
-          addReason(acReasons, code);
-        }
-        recordUnbound(test, ac.id, evaluation.reasons);
-        continue;
-      }
-      const groupKey = evaluation.identityKey ?? `singleton:${test.title}:${test.file ?? ''}`;
+      const groupKey =
+        evaluation.identityKey ??
+        `singleton:${singletonIndex++}:${test.title}:${test.file ?? ''}`;
       const group = groups.get(groupKey) ?? [];
       group.push(evaluation);
       groups.set(groupKey, group);
     }
 
     const boundTests: EvidenceBoundTest[] = [];
+    const latestInvalidAssertions: EvidenceFailureAssertion[] = [];
     let duplicateConflict = false;
+    let latestConflict = false;
     for (const group of groups.values()) {
-      if (group.length === 1) {
-        const chosen = group[0];
-        if (chosen?.boundTest !== undefined) {
-          boundTests.push(chosen.boundTest);
-        }
-        continue;
-      }
       const attempts = group.map((item) => item.attempt);
       const distinctAttempts = new Set(attempts);
-      if (
+      let latest: CandidateEvaluation | undefined;
+      if (group.length === 1) {
+        latest = group[0];
+      } else if (
         attempts.every((value) => value !== undefined) &&
         distinctAttempts.size === group.length
       ) {
-        const latest = [...group].sort((a, b) => (b.attempt ?? 0) - (a.attempt ?? 0))[0];
-        if (latest?.boundTest !== undefined) {
-          boundTests.push(latest.boundTest);
-        }
+        latest = [...group].sort((a, b) => (b.attempt ?? 0) - (a.attempt ?? 0))[0];
       } else {
         duplicateConflict = true;
         addReason(acReasons, 'DUPLICATE_CASE');
         for (const item of group) {
           recordUnbound(item.test, ac.id, ['DUPLICATE_CASE']);
         }
+        continue;
       }
+      if (latest === undefined) {
+        continue;
+      }
+      if (latest.boundTest !== undefined) {
+        boundTests.push(latest.boundTest);
+        continue;
+      }
+      for (const code of latest.reasons) {
+        addReason(acReasons, code);
+      }
+      const hadEarlierSuccess = group.some(
+        (item) => item !== latest && item.boundTest !== undefined,
+      );
+      const codes: EvidenceBindingReasonCode[] = [...latest.reasons];
+      if (hadEarlierSuccess) {
+        addReason(acReasons, 'LATEST_ATTEMPT_INVALID');
+        addReason(codes, 'LATEST_ATTEMPT_INVALID');
+        latestConflict = true;
+      }
+      recordUnbound(latest.test, ac.id, codes);
+      latestInvalidAssertions.push(...failureAssertionsFromRawTest(latest.test));
     }
 
+    const failureAssertions = [
+      ...buildFailureAssertions(boundTests),
+      ...latestInvalidAssertions,
+    ];
     if (duplicateConflict) {
       acs[ac.id] = {
         acId: ac.id,
@@ -151,7 +186,7 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
         status: 'unverified',
         reasonCodes: acReasons,
         tests: [],
-        failureAssertions: [],
+        failureAssertions,
         allPassed: false,
       };
       continue;
@@ -160,11 +195,11 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
     acs[ac.id] = {
       acId: ac.id,
       mode: ac.mode,
-      status: 'bound',
+      status: latestConflict ? 'unverified' : 'bound',
       reasonCodes: acReasons,
       tests: boundTests,
-      failureAssertions: buildFailureAssertions(boundTests),
-      allPassed: boundTests.every((test) => test.status === 'passed'),
+      failureAssertions,
+      allPassed: !latestConflict && boundTests.every((test) => test.status === 'passed'),
     };
   }
 
