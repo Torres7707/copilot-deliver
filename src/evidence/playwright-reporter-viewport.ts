@@ -30,16 +30,30 @@ export function buildProjectViewportMap(
   config: PlaywrightReporterConfigLike | undefined,
 ): Map<string, string> {
   const map = new Map<string, string>();
-  const projects: PlaywrightProjectLike[] = Array.isArray(config?.projects)
+  if (typeof config !== 'object' || config === null) {
+    return map;
+  }
+  const projects: readonly unknown[] = Array.isArray(config.projects)
     ? config.projects
     : [];
-  for (const project of projects) {
+  for (const rawProject of projects) {
+    const project: PlaywrightProjectLike | undefined =
+      typeof rawProject === 'object' && rawProject !== null
+        ? (rawProject as PlaywrightProjectLike)
+        : undefined;
+    if (project === undefined) {
+      continue;
+    }
     const name = typeof project.name === 'string' ? project.name.trim() : '';
     if (name.length === 0) {
       continue;
     }
+    const use =
+      typeof project.use === 'object' && project.use !== null
+        ? project.use
+        : undefined;
     const viewport =
-      resolveViewportString(project.use?.viewport) ?? resolveViewportString(project.viewport);
+      resolveViewportString(use?.viewport) ?? resolveViewportString(project.viewport);
     if (viewport !== undefined) {
       map.set(name, viewport);
     }

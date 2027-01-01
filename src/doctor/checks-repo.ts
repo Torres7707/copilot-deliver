@@ -25,7 +25,15 @@ async function checkFileExists(filePath: string): Promise<boolean> {
   }
 }
 
-export async function checkVsCodeHooks(cwd: string): Promise<DoctorCheckItem> {
+export interface VsCodeHooksCheckOptions {
+  /** UI preflight accepts stop or agentStop; the legacy Runner requires stop. */
+  acceptAgentStop?: boolean;
+}
+
+export async function checkVsCodeHooks(
+  cwd: string,
+  options: VsCodeHooksCheckOptions = {},
+): Promise<DoctorCheckItem> {
   const fullPath = path.join(cwd, VSCODE_HOOKS_PATH);
   let raw: string;
   try {
@@ -80,7 +88,8 @@ export async function checkVsCodeHooks(cwd: string): Promise<DoctorCheckItem> {
   const hasPreToolUse = Array.isArray(hooks?.preToolUse) && hooks.preToolUse.length > 0;
   const hasStop = Array.isArray(hooks?.stop) && hooks.stop.length > 0;
   const hasAgentStop = Array.isArray(hooks?.agentStop) && hooks.agentStop.length > 0;
-  const hasStopSignal = hasStop || hasAgentStop;
+  const acceptAgentStop = options.acceptAgentStop === true;
+  const hasStopSignal = acceptAgentStop ? hasStop || hasAgentStop : hasStop;
   const knownEvents = new Set(['preToolUse', 'stop', 'agentStop']);
   const otherEvents = hooks
     ? Object.keys(hooks).filter((key) => !knownEvents.has(key))
@@ -99,7 +108,7 @@ export async function checkVsCodeHooks(cwd: string): Promise<DoctorCheckItem> {
       id: 'vscode-hooks',
       name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
       status: 'pass',
-      summary: `${VSCODE_HOOKS_PATH} configures version 1 ${signalSummary} hooks`,
+      summary: `${VSCODE_HOOKS_PATH} configures version 1 ${acceptAgentStop ? signalSummary : 'preToolUse and stop'} hooks`,
       details: {
         path: VSCODE_HOOKS_PATH,
         version: 1,
@@ -121,19 +130,22 @@ export async function checkVsCodeHooks(cwd: string): Promise<DoctorCheckItem> {
     missing.push('hooks.preToolUse');
   }
   if (!hasStopSignal) {
-    missing.push('hooks.stop (legacy) or hooks.agentStop');
+    missing.push(acceptAgentStop ? 'hooks.stop (legacy) or hooks.agentStop' : 'hooks.stop');
   }
   return {
     id: 'vscode-hooks',
     name: 'VS Code Agent hooks (.github/hooks/hooks.json)',
     status: 'fail',
     summary: `${VSCODE_HOOKS_PATH} is missing required field(s): ${missing.join(', ')}`,
-    remediation: `Update ${VSCODE_HOOKS_PATH} to declare version 1 with non-empty hooks.preToolUse and hooks.stop (legacy) or hooks.agentStop arrays.`,
+    remediation: acceptAgentStop
+      ? `Update ${VSCODE_HOOKS_PATH} to declare version 1 with non-empty hooks.preToolUse and hooks.stop (legacy) or hooks.agentStop arrays.`
+      : `Update ${VSCODE_HOOKS_PATH} to declare version 1 with non-empty hooks.preToolUse and hooks.stop arrays.`,
     details: {
       path: VSCODE_HOOKS_PATH,
       missing,
       stop: hasStop,
       agentStop: hasAgentStop,
+      stopSignal,
       ...(otherEvents.length > 0 ? { otherEvents } : {}),
     },
   };

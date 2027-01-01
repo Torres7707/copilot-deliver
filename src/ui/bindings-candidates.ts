@@ -1,4 +1,5 @@
 import type { ParsedPlaywrightReport } from '../evidence/playwright-parser.js';
+import { extractAcIds } from '../core/spec-parser.js';
 import type {
   PlaywrightReporterTestEntry,
   PlaywrightTestStatus,
@@ -16,6 +17,7 @@ import {
   sameStringSet,
 } from './bindings-mapping.js';
 import type {
+  AttemptIdentityGroup,
   CandidateContext,
   CandidateEvaluation,
   EvidenceBindingExpectation,
@@ -113,15 +115,35 @@ export function checkReportOwnership(
     addReason(reasons, 'MODE_MISMATCH');
   }
   if (expectation.roundStartedAt !== undefined) {
-    if (meta.generatedAt === undefined) {
-      addReason(reasons, 'MISSING_REPORT_TIME');
+    const roundStarted = Date.parse(expectation.roundStartedAt);
+    if (!Number.isFinite(roundStarted)) {
+      addReason(reasons, 'INVALID_ROUND_STARTED_AT');
     } else {
-      const generated = Date.parse(meta.generatedAt);
-      const started = Date.parse(expectation.roundStartedAt);
-      if (!Number.isFinite(generated) || !Number.isFinite(started)) {
-        addReason(reasons, 'INVALID_REPORT_TIME');
-      } else if (generated < started) {
-        addReason(reasons, 'STALE_REPORT_TIME');
+      let reportStarted: number | undefined;
+      if (meta.startedAt === undefined) {
+        addReason(reasons, 'MISSING_REPORT_STARTED_AT');
+      } else {
+        reportStarted = Date.parse(meta.startedAt);
+        if (!Number.isFinite(reportStarted)) {
+          addReason(reasons, 'INVALID_REPORT_STARTED_AT');
+        } else if (reportStarted < roundStarted) {
+          addReason(reasons, 'STALE_REPORT_STARTED_AT');
+        }
+      }
+      if (meta.generatedAt === undefined) {
+        addReason(reasons, 'MISSING_REPORT_TIME');
+      } else {
+        const generated = Date.parse(meta.generatedAt);
+        if (!Number.isFinite(generated)) {
+          addReason(reasons, 'INVALID_REPORT_TIME');
+        } else {
+          if (generated < roundStarted) {
+            addReason(reasons, 'STALE_REPORT_TIME');
+          }
+          if (reportStarted !== undefined && generated < reportStarted) {
+            addReason(reasons, 'REPORT_TIME_ORDER_INVALID');
+          }
+        }
       }
     }
   }
@@ -138,19 +160,65 @@ function attemptOf(test: PlaywrightReporterTestEntry): number | undefined {
   return undefined;
 }
 
-export function evaluateCandidate(
+function explicitAcIdsDeclared(test: PlaywrightReporterTestEntry, acId: string): boolean {
+  const inlineAcIds = Array.isArray(test.explicitAcIds) ? normalizeAcIds(test.explicitAcIds) : [];
+  return inlineAcIds.includes(acId);
+}
+
+export function groupDeclaresAc(group: AttemptIdentityGroup, acId: string): boolean {
+  if (group.entries.some((entry) => explicitAcIdsDeclared(entry, acId))) {
+    return true;
+  }
+  return false;
+}
+
+export function groupDeclaresAcOrExplicitMissing(group: AttemptIdentityGroup, acId: string): boolean {
+  if (group.entries.some((entry) => explicitAcIdsDeclared(entry, acId))) {
+    return true;
+  }
+  return group.entries.some(
+    (entry) =>
+      !explicitAcIdsDeclared(entry, acId) &&
+      entry.explicitAcIds !== undefined &&
+      entry.explicitAcIds.length === 0 &&
+      entry.acIds.includes(acId),
+  );
+}
+
+export function groupHasMappingDeclaration(group: AttemptIdentityGroup, acId: string): boolean {
+  if (group.mapping !== undefined && normalizeAcIds(group.mapping.acIds).includes(acId)) {
+    return true;
+  }
+  return (group.mappingConflictAcIds ?? []).includes(acId);
+}
+
+export function groupDeclaresTitleOnly(group: AttemptIdentityGroup, acId: string): boolean {
+  return group.entries.some(
+    (entry) =>
+      entry.explicitAcIds !== undefined &&
+      entry.explicitAcIds.length === 0 &&
+      entry.acIds.includes(acId) &&
+      extractAcIds(entry.title).includes(acId),
+  );
+}
+
+export function evaluateCandidateForAc(
   test: PlaywrightReporterTestEntry,
   context: CandidateContext,
+  identityOverride?: string,
+  groupDeclaresAc = false,
 ): CandidateEvaluation | undefined {
   const { expectation, expectedSpecPath, mappingIndex, ac } = context;
   const file = normalizeRepoPath(test.file);
   const testId = typeof test.testId === 'string' ? test.testId.trim() : '';
   const projectName = typeof test.projectName === 'string' ? test.projectName.trim() : '';
-  const identityKey = keyOf(
-    file,
-    testId.length > 0 ? testId : undefined,
-    projectName.length > 0 ? projectName : undefined,
-  );
+  const identityKey =
+    identityOverride ??
+    keyOf(
+      file,
+      testId.length > 0 ? testId : undefined,
+      projectName.length > 0 ? projectName : undefined,
+    );
   const mapping = identityKey !== undefined ? mappingIndex.byKey.get(identityKey) : undefined;
   const mappingConflictAcIds =
     identityKey !== undefined ? mappingIndex.conflicts.get(identityKey) : undefined;
@@ -207,8 +275,28 @@ export function evaluateCandidate(
       test.specPath !== undefined ? normalizeRepoPath(test.specPath) : undefined;
   }
 
-  const declaredForAc = effectiveAcIds.includes(ac.id);
+  const declaredForAc = effectiveAcIds.includes(ac.id) || groupDeclaresAc;
+  if (!effectiveAcIds.includes(ac.id) && groupDeclaresAc) {
+    addReason(reasons, legacyHit && extractAcIds(test.title).includes(ac.id) ? 'TITLE_ONLY_AC' : 'NO_EXPLICIT_AC');
+    if (test.state === undefined || test.state.length === 0) {
+      addReason(reasons, 'MISSING_STATE');
+    }
+    return {
+      reasons,
+      test,
+      ...(identityKey !== undefined ? { identityKey } : {}),
+      ...(attempt !== undefined ? { attempt } : {}),
+    };
+  }
   if (!declaredForAc) {
+    if (reasons.includes('NO_EXPLICIT_AC')) {
+      return {
+        reasons,
+        test,
+        ...(identityKey !== undefined ? { identityKey } : {}),
+        ...(attempt !== undefined ? { attempt } : {}),
+      };
+    }
     if (legacyHit) {
       addReason(reasons, 'TITLE_ONLY_AC');
       return {

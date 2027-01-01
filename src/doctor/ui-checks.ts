@@ -226,7 +226,7 @@ export async function collectUiPreflightChecks(
       ? undefined
       : 'Open or initialize a git repository before delivery; branch and commit binding require git.',
   });
-  const hooksCheck = await checkVsCodeHooks(cwd);
+  const hooksCheck = await checkVsCodeHooks(cwd, { acceptAgentStop: true });
   const assetsCheck = await checkVsCodeUiAssets(cwd, hooksCheck);
   const assets = mapDoctorCheck(assetsCheck, 'static_assets', {
     id: 'ui-assets',

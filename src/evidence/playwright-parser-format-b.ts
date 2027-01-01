@@ -24,6 +24,7 @@ import { IMAGE_EXT_PATTERN } from './schema.js';
 export interface BuiltInParseContext {
   rootDir: string;
   projectViewports: ReadonlyMap<string, string>;
+  useProjectViewport: boolean;
   defaultMode?: EvidenceMode;
 }
 
@@ -165,11 +166,26 @@ export function collectBuiltInSuiteTests(
           const projectName = optionalString(testRec.projectName) ?? optionalString(testRec.projectId);
           const annotationViewport = extractAnnotationValue(testAnnotations, 'viewport');
           const projectViewport =
-            projectName !== undefined ? ctx.projectViewports.get(projectName) : undefined;
-          const resolvedViewport = projectViewport ?? annotationViewport;
+            ctx.useProjectViewport && projectName !== undefined
+              ? ctx.projectViewports.get(projectName)
+              : undefined;
+          const resolvedViewport = ctx.useProjectViewport
+            ? (projectViewport ?? annotationViewport)
+            : annotationViewport;
+          const viewportSource = ctx.useProjectViewport
+            ? projectViewport !== undefined
+              ? 'project_config'
+              : annotationViewport !== undefined
+                ? 'annotation'
+                : undefined
+            : annotationViewport !== undefined
+              ? 'annotation'
+              : undefined;
           if (resolvedViewport !== undefined) {
             entry.viewport = resolvedViewport;
-            entry.viewportSource = projectViewport !== undefined ? 'project_config' : 'annotation';
+            if (viewportSource !== undefined) {
+              entry.viewportSource = viewportSource;
+            }
           }
 
           const rawCaseId =

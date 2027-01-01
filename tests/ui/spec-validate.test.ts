@@ -200,3 +200,200 @@ describe('spec-validate', () => {
     expect(valid.title).toBe('Order Export');
   });
 });
+
+describe('ui-specific required section validation', () => {
+  const ordersApiIntro = `# Orders API
+
+This document introduces the orders API overview and general context.
+
+## Acceptance Criteria
+
+- **AC-1**: Users export the current filtered order list as CSV.
+
+## Out of Scope
+
+- Scheduled exports.
+`;
+
+  it('does not treat an H1 title with intro text as the frozen contract', () => {
+    expect(issueCodes(ordersApiIntro)).toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('requires an exact independent frozen contract heading in English or Chinese', () => {
+    for (const heading of [
+      '## API Overview',
+      '## Contract Notes',
+      '## Schema Changes',
+      '## Interface Design',
+      '## 接口说明',
+      '## 契约草稿',
+    ]) {
+      expect(issueCodes(VALID_SPEC.replace('## Frozen Contract', heading))).toContain(
+        'MISSING_FROZEN_CONTRACT',
+      );
+    }
+    for (const heading of [
+      '## Frozen Contract',
+      '## API Contract',
+      '## 冻结契约',
+      '## 接口契约',
+    ]) {
+      expect(issueCodes(VALID_SPEC.replace('## Frozen Contract', heading))).toEqual([]);
+    }
+  });
+
+  it('treats code blocks and visible bilingual text as content but rejects comment-only contracts', () => {
+    const codeContract = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '```yaml\n# Orders API\nGET /api/orders:\n  response: Order[]\n```',
+    );
+    expect(issueCodes(codeContract)).toEqual([]);
+
+    const chineseContract = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '- 导出接口返回订单列表与冻结字段。',
+    );
+    expect(issueCodes(chineseContract)).toEqual([]);
+
+    const commentOnly = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '<!-- TODO: add frozen contract -->',
+    );
+    expect(issueCodes(commentOnly)).toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('rejects adjacent empty sections and returns only the real section body', () => {
+    const emptyContract = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '',
+    );
+    expect(issueCodes(emptyContract)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const withRealContract = `${ordersApiIntro}\n## Frozen Contract\n\n- \`GET /api/orders\` returns \`{ items: Order[] }\`.\n`;
+    const result = validateSpecDraft(withRealContract);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.contractSection).toContain('GET /api/orders');
+      expect(result.spec.contractSection).not.toContain('introduces the orders API overview');
+      expect(result.spec.outOfScope).toEqual(['Scheduled exports.']);
+    }
+  });
+
+  it('requires an exact independent non-empty out-of-scope section', () => {
+    const outOfScopeBlock = '## Out of Scope\n\n- Scheduled exports.\n';
+    for (const replacement of [
+      '## Out of Scope Notes\n\n- Scheduled exports.\n',
+      '## 范围外说明\n\n- 定时导出。\n',
+      '- Out of Scope: Scheduled exports.\n',
+      '## Out of Scope\n\n<!-- TODO: list non-goals -->\n',
+      '## Out of Scope\n\n## Notes\n- Unrelated note.\n',
+    ]) {
+      expect(issueCodes(VALID_SPEC.replace(outOfScopeBlock, replacement))).toContain(
+        'MISSING_OUT_OF_SCOPE',
+      );
+    }
+    for (const heading of ['## Out of Scope', '## 范围外', '## 非目标']) {
+      expect(issueCodes(VALID_SPEC.replace('## Out of Scope', heading))).toEqual([]);
+    }
+  });
+
+  it('does not treat an H1 out-of-scope title as a required section', () => {
+    const titleOnly = `# Out of Scope
+
+This document introduces excluded work.
+
+## Acceptance Criteria
+
+- **AC-1**: Users export the current filtered order list as CSV.
+
+## Frozen Contract
+
+- \`GET /api/orders\` returns \`{ items: Order[] }\`.
+`;
+    expect(issueCodes(titleOnly)).toContain('MISSING_OUT_OF_SCOPE');
+  });
+});
+
+describe('HTML comment hiding in UI spec validation', () => {
+  it('rejects a complete hidden contract section even if the comment starts within another section', () => {
+    const hiddenContract = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '<!--\n## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n-->\n\n',
+    );
+    expect(issueCodes(hiddenContract)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const hiddenContractInline = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '<!-- ## Frozen Contract\n- `GET /api/orders` returns `{ items: Order[] }`.\n-->\n\n',
+    );
+    expect(issueCodes(hiddenContractInline)).toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('rejects hidden AC declarations, visible AC descriptions, out-of-scope items, and title headings', () => {
+    const hiddenAc = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.\n- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.\n',
+      '<!--\n- **AC-1**: Users export the current filtered order list as CSV.\n- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.\n-->\n',
+    );
+    const hiddenAcCodes = issueCodes(hiddenAc);
+    expect(hiddenAcCodes).toContain('MISSING_ACCEPTANCE_CRITERIA');
+
+    const hiddenAcDescription = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.',
+      '- **AC-1**:\n<!-- hidden description -->',
+    );
+    expect(issueCodes(hiddenAcDescription)).toContain('EMPTY_AC_DESCRIPTION');
+
+    const hiddenOutOfScope = VALID_SPEC.replace(
+      '## Out of Scope\n\n- Scheduled exports.\n',
+      '<!--\n## Out of Scope\n\n- Scheduled exports.\n-->\n',
+    );
+    expect(issueCodes(hiddenOutOfScope)).toContain('MISSING_OUT_OF_SCOPE');
+
+    const hiddenTitle = VALID_SPEC.replace(
+      '# Order Export',
+      '<!--\n# Order Export\n-->',
+    );
+    expect(issueCodes(hiddenTitle)).toContain('MISSING_TITLE');
+  });
+
+  it('preserves code fences and visible siblings while ignoring comments inside fenced code', () => {
+    const fenced = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '```yaml\n# Orders API\n# <!--\nGET /api/orders:\n  response: Order[]\n```',
+    );
+    expect(issueCodes(fenced)).toEqual([]);
+    const fencedResult = validateSpecDraft(fenced);
+    if (fencedResult.ok) {
+      expect(fencedResult.spec.contractSection).toContain('GET /api/orders');
+    }
+
+    const withVisibleContract = `${VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '## Frozen Contract\n\n<!--\n- hidden note\n-->\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+    )}`;
+    expect(issueCodes(withVisibleContract)).toEqual([]);
+
+    const withVisibleOutOfScope = `${VALID_SPEC.replace(
+      '## Out of Scope\n\n- Scheduled exports.\n',
+      '## Out of Scope\n\n- Scheduled exports.\n<!-- removed note -->\n',
+    )}`;
+    expect(issueCodes(withVisibleOutOfScope)).toEqual([]);
+  });
+
+  it('rejects hidden headings, content, and list items', () => {
+    const nearMissHeading = VALID_SPEC.replace('## Frozen Contract', '## Hidden Contract');
+    expect(issueCodes(nearMissHeading)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const hiddenTitle = VALID_SPEC.replace('# Order Export', '<!-- hidden --> # Order Export');
+    expect(issueCodes(hiddenTitle)).toContain('MISSING_TITLE');
+
+    const hiddenText = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '<!--\n- `GET /api/orders` returns `{ items: Order[] }`.\n-->',
+    );
+    expect(issueCodes(hiddenText)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const hiddenList = VALID_SPEC.replace('- Scheduled exports.', '<!-- - Scheduled exports. -->');
+    expect(issueCodes(hiddenList)).toContain('MISSING_OUT_OF_SCOPE');
+  });
+});

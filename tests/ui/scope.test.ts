@@ -23,6 +23,7 @@ import {
   uiEvidenceRoot,
   uiLockPath,
   uiOpFilePath,
+  uiOpQuarantineMarkerPath,
   uiPacketPath,
   uiPrefsPath,
   uiQuarantineDir,
@@ -310,6 +311,14 @@ describe('ui-v1 paths', () => {
     );
     expect(uiQuarantineDir(repoRoot, stateDir, scope)).toBe(
       path.join(stateRoot, 'quarantine', scope),
+    );
+    const markerOne = uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a', 'op-b--op-c');
+    const markerTwo = uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a--op-b', 'op-c');
+    expect(markerOne).not.toBe(markerTwo);
+    expect(
+      uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a.op-b', 'op-c'),
+    ).not.toBe(
+      uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a', 'op-b.op-c'),
     );
 
     const evidenceRoot = path.join(repoRoot, evidenceDir, 'ui-v1');
