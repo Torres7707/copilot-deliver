@@ -87,10 +87,10 @@ export async function resolveVerifiedBaseline(options: {
 
 export async function resolveLegacyBaseline(options: {
   gitClient: ApprovalGitClient;
-  root: string;
+  projectRoot: string;
   headSha: string;
 }): Promise<{ baseSha: string; config: DeliverConfig }> {
-  const { gitClient, root, headSha } = options;
+  const { gitClient, projectRoot, headSha } = options;
   const records: GovernanceConfigRecord[] = [];
   for (const ref of GOVERNANCE_REFS) {
     const exists = await gitClient.refExists(ref);
@@ -117,7 +117,7 @@ export async function resolveLegacyBaseline(options: {
   }
   let worktreeBytes: Buffer;
   try {
-    worktreeBytes = await readWorktreeRegularFile(root, GOVERNANCE_CONFIG_PATH);
+    worktreeBytes = await readWorktreeRegularFile(projectRoot, GOVERNANCE_CONFIG_PATH);
   } catch {
     refuse(`Worktree governance config is missing or unsafe: ${GOVERNANCE_CONFIG_PATH}`, 'POLICY_REFUSED');
   }
@@ -157,11 +157,11 @@ export async function resolveLegacyBaseline(options: {
 
 export async function buildTrustedCandidates(options: {
   gitClient: ApprovalGitClient;
-  root: string;
+  projectRoot: string;
   baseSha: string;
   specPath?: string;
 }): Promise<UiApprovalCandidate[]> {
-  const { gitClient, root, baseSha, specPath } = options;
+  const { gitClient, projectRoot, baseSha, specPath } = options;
   const registryBlob = await gitClient.readBlobAtCommit(baseSha, TRUSTED_REGISTRY_PATH);
   if (!registryBlob) {
     refuse(`Trusted spec registry missing at pinned B: ${TRUSTED_REGISTRY_PATH}`, 'REGISTRY_INVALID', {
@@ -181,7 +181,7 @@ export async function buildTrustedCandidates(options: {
     }
     let worktreeBytes: Buffer;
     try {
-      worktreeBytes = await readWorktreeRegularFile(root, entry.path);
+      worktreeBytes = await readWorktreeRegularFile(projectRoot, entry.path);
     } catch {
       refuse(`Registered spec missing or unsafe in worktree: ${entry.path}`, 'SHA_MISMATCH', {
         specPath: entry.path,
@@ -208,7 +208,7 @@ export async function buildTrustedCandidates(options: {
 }
 
 export async function buildLegacyCandidate(options: {
-  root: string;
+  projectRoot: string;
   specPath?: string;
 }): Promise<UiApprovalCandidate[]> {
   if (options.specPath === undefined) {
@@ -217,7 +217,7 @@ export async function buildLegacyCandidate(options: {
   const specPath = assertExplicitSpecPath(options.specPath);
   let bytes: Buffer;
   try {
-    bytes = await readWorktreeRegularFile(options.root, specPath);
+    bytes = await readWorktreeRegularFile(options.projectRoot, specPath);
   } catch {
     refuse(`Explicit legacy spec path is missing or unsafe: ${options.specPath}`, 'UNSAFE_PATH', {
       specPath: options.specPath,
