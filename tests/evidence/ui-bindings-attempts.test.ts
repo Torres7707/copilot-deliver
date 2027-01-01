@@ -19,6 +19,7 @@ const EXPORT_SPEC_PATH = 'docs/specs/order-export.md';
 const CONSOLE_SPEC_PATH = 'docs/specs/orders-console.md';
 const EXPORT_SPEC_FILE = path.join(FIXTURE_DIR, 'specs', 'order-export.md');
 const CONSOLE_SPEC_FILE = path.join(FIXTURE_DIR, 'specs', 'orders-console.md');
+const LEGACY_REPORT_FILE = path.join(FIXTURE_DIR, 'reports', 'legacy-orders-console.json');
 const RUN_ID = 'run-attempts-1';
 const ROUND = 2;
 const COMMIT_SHA = 'b'.repeat(40);
@@ -185,7 +186,6 @@ describe('attempt-first evidence grouping', () => {
         explicitAcIds: [],
         acIds: [],
         annotations: [],
-        state: undefined,
         status: 'failed',
         retry: 1,
         attempt: 2,
@@ -215,5 +215,74 @@ describe('attempt-first evidence grouping', () => {
     expect(result.acs['AC-1']).toMatchObject({ status: 'bound', allPassed: false });
     expect(result.acs['AC-1']?.tests[0]).toMatchObject({ status: 'failed', attempt: 2 });
     expect(result.acs['AC-1']?.failureAssertions[0]?.message).toBe('latest assertion failed');
+  });
+
+  it('diagnoses title-only legacy entries without binding them', async () => {
+    const legacy = JSON.parse(await readFile(LEGACY_REPORT_FILE, 'utf8')) as Record<string, unknown>;
+    const tests = legacy.tests as RawTestLike[];
+    const relabeled = {
+      ...legacy,
+      schemaVersion: 2,
+      runId: RUN_ID,
+      round: ROUND,
+      commitSha: COMMIT_SHA,
+      baseSha: BASE_SHA,
+      treeSha: TREE_SHA,
+      specPath: EXPORT_SPEC_PATH,
+      specSha256: exportSha,
+      startedAt: '2027-01-01T10:00:00.000Z',
+      generatedAt: '2027-01-01T10:05:00.000Z',
+      tests: tests.map((test) => ({
+        ...test,
+        file: 'tests/e2e/orders-console.spec.ts',
+        testId: `legacy-${String(test.title)}`,
+        projectName: 'desktop',
+        mode: 'ui',
+      })),
+    };
+    const parsed = parsePlaywrightReportDocument(relabeled, LEGACY_REPORT_FILE);
+    const result = bindEvidenceReport({ report: parsed, expectation: expectation() });
+    expect(result.owned).toBe(true);
+    expect(result.acs['AC-1']?.reasonCodes).toEqual(
+      expect.arrayContaining(['TITLE_ONLY_AC', 'NO_BOUND_TEST']),
+    );
+    expect(result.acs['AC-2']?.reasonCodes).toEqual(
+      expect.arrayContaining(['TITLE_ONLY_AC', 'NO_BOUND_TEST']),
+    );
+    expect(result.acs['AC-1']?.tests).toEqual([]);
+    expect(result.acs['AC-2']?.tests).toEqual([]);
+    expect(result.unboundTests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          testId: 'legacy-AC-2 legacy list filters by status',
+          reasonCodes: expect.arrayContaining(['TITLE_ONLY_AC']),
+        }),
+      ]),
+    );
+
+    const noAcIds = bind([
+      {
+        ...baseTest({
+          testId: 'no-ac-ids',
+          title: 'AC-1 summary bar',
+          acIds: [],
+          annotations: [],
+        }),
+        explicitAcIds: undefined,
+      },
+    ]);
+    expect(noAcIds.acs['AC-1']?.status).toBe('unverified');
+    expect(noAcIds.acs['AC-1']?.tests).toEqual([]);
+    expect(noAcIds.acs['AC-1']?.reasonCodes).toEqual(
+      expect.arrayContaining(['TITLE_ONLY_AC', 'NO_BOUND_TEST']),
+    );
+    expect(noAcIds.unboundTests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          testId: 'no-ac-ids',
+          reasonCodes: expect.arrayContaining(['TITLE_ONLY_AC']),
+        }),
+      ]),
+    );
   });
 });

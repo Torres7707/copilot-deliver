@@ -179,9 +179,8 @@ export function groupDeclaresAcOrExplicitMissing(group: AttemptIdentityGroup, ac
   return group.entries.some(
     (entry) =>
       !explicitAcIdsDeclared(entry, acId) &&
-      entry.explicitAcIds !== undefined &&
-      entry.explicitAcIds.length === 0 &&
-      entry.acIds.includes(acId),
+      entry.acIds.includes(acId) &&
+      !extractAcIds(entry.title).includes(acId),
   );
 }
 
@@ -193,13 +192,15 @@ export function groupHasMappingDeclaration(group: AttemptIdentityGroup, acId: st
 }
 
 export function groupDeclaresTitleOnly(group: AttemptIdentityGroup, acId: string): boolean {
-  return group.entries.some(
-    (entry) =>
-      entry.explicitAcIds !== undefined &&
-      entry.explicitAcIds.length === 0 &&
-      entry.acIds.includes(acId) &&
-      extractAcIds(entry.title).includes(acId),
-  );
+  return group.entries.some((entry) => {
+    const titleHit = extractAcIds(entry.title).includes(acId);
+    const legacyHit = entry.acIds.includes(acId);
+    const noExplicit = entry.explicitAcIds === undefined || entry.explicitAcIds.length === 0;
+    if (!titleHit || !noExplicit) {
+      return false;
+    }
+    return legacyHit || entry.explicitAcIds === undefined;
+  });
 }
 
 export function evaluateCandidateForAc(
