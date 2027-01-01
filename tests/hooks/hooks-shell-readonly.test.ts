@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { runHookPreTool } from '../../src/hooks/index.js';
+import { analyzeReadOnlyNodeInvocation } from '../../src/hooks/pre-tool/node-readonly.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanupTempDirs, makeTempDir } from './hooks-test-helpers.js';
 
@@ -425,6 +426,84 @@ describe('hooks', () => {
     expect(ancestorGuidedDeny.decision).toBe('deny');
     expect(ancestorGuidedDeny.reason).toContain('node -e');
     expect(ancestorGuidedDeny.reason).toContain('copilot-deliver logs --json');
+  });
+
+  it('allows read-only inline node loop statements and keeps unsafe loop bodies fail-closed', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { NodeCommandRunner } = await import('../../src/core/exec.js');
+    const { ExecGitClient } = await import('../../src/core/git.js');
+    const runner = new NodeCommandRunner();
+    const git = new ExecGitClient(runner);
+
+    const repo = await makeTempDir();
+    await runner.run('git', ['init', '-b', 'main'], { cwd: repo });
+    await runner.run('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    await runner.run('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    await runner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+
+    await mkdir(path.join(repo, 'docs', 'specs'), { recursive: true });
+    await mkdir(path.join(repo, 'tests', 'e2e'), { recursive: true });
+    await mkdir(path.join(repo, 'scripts'), { recursive: true });
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'docs', 'specs', 'order-export.md'), '# Order Export\n', 'utf8');
+    await writeFile(path.join(repo, 'tests', 'e2e', 'orders-console.spec.ts'), 'export {};\n', 'utf8');
+    await writeFile(path.join(repo, '.copilot-deliver.json'), '{"version":1}\n', 'utf8');
+    await writeFile(path.join(repo, 'scripts', 'verify.sh'), '#!/bin/sh\n', 'utf8');
+    await git.addAllAndCommit(repo, 'base');
+
+    const manifestCode =
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) { console.log(e.id, e.status, 'axe:'+e.axeViolations, 'tests:'+e.tests.length, 'shots:'+e.screenshots.length); for (const t of e.tests) console.log('   -', t); }";
+
+    const allowedCodes = [
+      manifestCode,
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) { for (const t of e.tests) console.log(t); }",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); const arr=d.manifest.entries; for (let i = 0; i < arr.length; i++) console.log(arr[i].id);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const k in d) console.log(k);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); console.log({tests: d.tests, scripts: d.scripts});",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); d.manifest.entries.forEach(e => console.log(e.id, e.tests.length));",
+    ];
+
+    for (const code of allowedCodes) {
+      const analysis = analyzeReadOnlyNodeInvocation(['node', '-e', code]);
+      expect(analysis, 'expected analyzer allow for: ' + code).not.toBeNull();
+      expect(analysis?.fsPaths).toEqual(['/tmp/order-sort-evidence.json']);
+    }
+
+    for (const code of allowedCodes) {
+      const command = `node -e "${code}"`;
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected allow for: ' + command + ' (reason: ' + res.reason + ')').toBe('allow');
+      expect(res.exitCode, 'expected exit 0 for: ' + command).toBe(0);
+      expect(res.stderr, 'expected empty stderr for: ' + command).toBe('');
+    }
+
+    const deniedCodes = [
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) { require('fs').writeFileSync('/tmp/evil.txt', e.id); }",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) console.log(e.constructor);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) { process.exit(1); }",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) eval(e.id);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const process of d.manifest.entries) console.log(process);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) { e = 1; }",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) unknownFn(e);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) console.log(require(e));",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) console.log(d[k]);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const a, b of d.manifest.entries) console.log(a);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (const e of d.manifest.entries) { console.log(e.id); e++; }",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (let i = 0; i < d.entries.length; j++) console.log(d);",
+      "const d=JSON.parse(require('fs').readFileSync('/tmp/order-sort-evidence.json','utf8')); for (let i = 0; i < d.entries.length; i += 1) console.log(d);",
+    ];
+
+    for (const code of deniedCodes) {
+      expect(analyzeReadOnlyNodeInvocation(['node', '-e', code]), 'expected analyzer deny for: ' + code).toBeNull();
+    }
+
+    for (const code of deniedCodes) {
+      const command = `./node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json > /tmp/evidence-out.json; node -e "${code}"`;
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, 'expected deny for: ' + command + ' (reason: ' + res.reason + ')').toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+      expect(res.stderr.length, 'expected non-empty stderr for: ' + command).toBeGreaterThan(0);
+    }
   });
 
   it('runHookPreTool validates jq invocations fail-closed on protected paths and allows read-only jq queries', async () => {
