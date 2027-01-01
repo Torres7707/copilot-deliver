@@ -1,0 +1,124 @@
+import { createHash } from 'node:crypto';
+import { UiProtocolError } from './protocol.js';
+
+export const UI_NAMESPACE = 'ui-v1';
+export const UI_WORKTREE_KEY_PATTERN = /^w-[0-9a-f]{16}$/;
+export const UI_SCOPE_PATTERN = /^s-[0-9a-f]{16}$/;
+const UI_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const BRANCH_REF_PATTERN = /^refs\/heads\/[^\s]+$/;
+
+export interface WorktreeIdentity {
+  gitCommonDir: string;
+  gitDir: string;
+  worktreeRoot: string;
+  projectRoot: string;
+}
+
+function sha256Short(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16);
+}
+
+function normalizeIdentityPath(value: string): string {
+  return value.replaceAll('\\', '/');
+}
+
+export function assertWorktreeKey(worktreeKey: string): string {
+  if (!UI_WORKTREE_KEY_PATTERN.test(worktreeKey)) {
+    throw new UiProtocolError(`Invalid worktreeKey: "${worktreeKey}"`, {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { worktreeKey },
+    });
+  }
+  return worktreeKey;
+}
+
+export function assertScopeId(scope: string): string {
+  if (!UI_SCOPE_PATTERN.test(scope)) {
+    throw new UiProtocolError(`Invalid scope: "${scope}"`, {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { scope },
+    });
+  }
+  return scope;
+}
+
+export function assertSafeUiToken(value: string, label: string): string {
+  if (
+    value.length === 0 ||
+    value === '.' ||
+    value === '..' ||
+    value.includes('..') ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.includes('\0') ||
+    !UI_TOKEN_PATTERN.test(value)
+  ) {
+    throw new UiProtocolError(`Unsafe ${label}: "${value}"`, {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { label, value },
+    });
+  }
+  return value;
+}
+
+export function assertBranchRef(branchRef: string): string {
+  if (
+    branchRef.length === 0 ||
+    branchRef.includes('..') ||
+    !BRANCH_REF_PATTERN.test(branchRef)
+  ) {
+    throw new UiProtocolError(`Expected full branch ref (refs/heads/...): "${branchRef}"`, {
+      reasonCode: 'INVALID_BRANCH_REF',
+      exitCode: 2,
+      details: { branchRef },
+    });
+  }
+  return branchRef;
+}
+
+export function assertGeneration(generation: number): number {
+  if (!Number.isSafeInteger(generation) || generation < 1) {
+    throw new UiProtocolError(`Invalid generation: ${String(generation)}`, {
+      reasonCode: 'INVALID_GENERATION',
+      exitCode: 2,
+      details: { generation },
+    });
+  }
+  return generation;
+}
+
+export function computeWorktreeKey(identity: WorktreeIdentity): string {
+  const fields: Array<keyof WorktreeIdentity> = [
+    'gitCommonDir',
+    'gitDir',
+    'worktreeRoot',
+    'projectRoot',
+  ];
+  const canonical: Record<string, string> = {};
+  for (const field of fields) {
+    const value = identity[field];
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new UiProtocolError(`Invalid worktree identity field: ${field}`, {
+        reasonCode: 'UNSAFE_PATH',
+        exitCode: 2,
+        details: { field },
+      });
+    }
+    canonical[field] = normalizeIdentityPath(value);
+  }
+  return `w-${sha256Short(JSON.stringify(canonical))}`;
+}
+
+export function computeScopeKey(
+  worktreeKey: string,
+  branchRef: string,
+  generation: number,
+): string {
+  assertWorktreeKey(worktreeKey);
+  assertBranchRef(branchRef);
+  assertGeneration(generation);
+  return `s-${sha256Short(JSON.stringify({ worktreeKey, branchRef, generation }))}`;
+}

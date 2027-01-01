@@ -1,0 +1,410 @@
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  UiProtocolError,
+  buildUiEnvelope,
+  makeUiResult,
+  type UiEnvelope,
+} from '../../src/ui/protocol.js';
+import { uiOpFilePath, uiQuarantineDir } from '../../src/ui/scope.js';
+import {
+  UiOpRecordSchema,
+  beginUiOp,
+  commitUiOpState,
+  completeUiOp,
+  computeUiOpInputHash,
+  createUiRunState,
+  listUiOps,
+  loadUiOpRecord,
+  loadUiRunState,
+  reconcileUiOp,
+  type CreateUiRunStateInput,
+  type UiRunState,
+} from '../../src/ui/store.js';
+
+const SCOPE = 's-0123456789abcdef';
+const STATE_DIR = '.copilot-deliver/state';
+const SPEC_SHA = 'a'.repeat(64);
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+async function makeTempDir(): Promise<string> {
+  const raw = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-ui-store-op-'));
+  const dir = await realpath(raw);
+  tempDirs.push(dir);
+  return dir;
+}
+
+function seed(overrides?: Partial<CreateUiRunStateInput>): CreateUiRunStateInput {
+  return {
+    runId: 'run-01J',
+    slug: 'order-export',
+    input: 'docs/specs/order-export.md',
+    origin: 'ui_trusted',
+    specDigest: { path: 'docs/specs/order-export.md', sha256: SPEC_SHA },
+    now: '2027-01-01T00:00:00.000Z',
+    ...(overrides ?? {}),
+  };
+}
+
+function stepEnvelope(
+  rev: number,
+  overrides?: Partial<Parameters<typeof buildUiEnvelope>[0]>,
+): UiEnvelope {
+  return buildUiEnvelope({
+    runId: 'run-01J',
+    rev,
+    scope: SCOPE,
+    phase: 'stage1',
+    nextAction: 'prepare_tests',
+    opId: 'op-1',
+    reasonCode: 'OK',
+    choices: [],
+    facts: { status: 'clear', stage: 1 },
+    artifacts: {},
+    trust: {
+      approvalSource: 'trusted_registry',
+      provenance: 'verified_registry',
+      writeMode: 'none',
+      independentPassEnabled: false,
+    },
+    result: makeUiResult('in_progress'),
+    userMessage: 'Stage 0 clear. Preparing failing AC tests.',
+    ...(overrides ?? {}),
+  });
+}
+
+async function expectUiError(
+  promise: Promise<unknown>,
+  reasonCode: string,
+  exitCode: number,
+): Promise<void> {
+  try {
+    await promise;
+    throw new Error('expected UiProtocolError');
+  } catch (err) {
+    expect(err).toBeInstanceOf(UiProtocolError);
+    const uiErr = err as UiProtocolError;
+    expect(uiErr.reasonCode).toBe(reasonCode);
+    expect(uiErr.exitCode).toBe(exitCode);
+  }
+}
+
+describe('op journal and idempotent recovery', () => {
+  const inputHash = computeUiOpInputHash({
+    action: 'stage0_verdict',
+    payload: { status: 'clear', summary: 'ok' },
+  });
+
+  it('hashes op input canonically', () => {
+    expect(inputHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(
+      computeUiOpInputHash({
+        payload: { summary: 'ok', status: 'clear' },
+        action: 'stage0_verdict',
+      }),
+    ).toBe(inputHash);
+    expect(
+      computeUiOpInputHash({
+        action: 'stage0_verdict',
+        payload: { status: 'needs_clarification' },
+      }),
+    ).not.toBe(inputHash);
+  });
+
+  it('replays same opId with same input and refuses different input', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed(),
+    });
+    const ctx = {
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: 'run-01J',
+    };
+    const begun = await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+      now: '2027-01-01T00:00:10.000Z',
+    });
+    expect(begun.kind).toBe('started');
+    expect(begun.record.status).toBe('pending');
+    expect(begun.record.revBefore).toBe(1);
+    expect(await loadUiOpRecord({ ...ctx, opId: 'op-1' })).toEqual(begun.record);
+    expect(
+      await readFile(uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1'), 'utf8'),
+    ).toContain('"status": "pending"');
+
+    const pendingAgain = await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    expect(pendingAgain.kind).toBe('pending');
+
+    const result = stepEnvelope(2, { opId: 'op-1' });
+    const completed = await completeUiOp({
+      ...ctx,
+      opId: 'op-1',
+      inputHash,
+      result,
+      revAfter: 2,
+      now: '2027-01-01T00:00:20.000Z',
+    });
+    expect(completed.status).toBe('completed');
+    expect(completed.result).toEqual(result);
+    expect(completed.revAfter).toBe(2);
+    expect(UiOpRecordSchema.parse(completed)).toEqual(completed);
+
+    const replay = await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 2,
+    });
+    expect(replay.kind).toBe('replay');
+    expect(replay.record.result).toEqual(result);
+
+    await expectUiError(
+      beginUiOp({
+        ...ctx,
+        opId: 'op-1',
+        action: 'stage0_verdict',
+        inputHash: computeUiOpInputHash({
+          action: 'stage0_verdict',
+          payload: { status: 'contract_conflict' },
+        }),
+        expectedRev: 2,
+      }),
+      'OP_INPUT_MISMATCH',
+      2,
+    );
+    expect(await loadUiOpRecord({ ...ctx, opId: 'op-1' })).toEqual(completed);
+    await expectUiError(
+      completeUiOp({
+        ...ctx,
+        opId: 'missing-op',
+        inputHash,
+        result,
+      }),
+      'UNKNOWN_OP',
+      1,
+    );
+  });
+
+  it('rejects stale rev for a new op and commits state plus op result', async () => {
+    const repo = await makeTempDir();
+    const created = await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed(),
+    });
+    const ctx = {
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: 'run-01J',
+    };
+    await expectUiError(
+      beginUiOp({
+        ...ctx,
+        opId: 'op-stale',
+        action: 'stage0_verdict',
+        inputHash,
+        expectedRev: 99,
+      }),
+      'STALE_REV',
+      2,
+    );
+
+    await beginUiOp({
+      ...ctx,
+      opId: 'op-2',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    const nextState: UiRunState = {
+      ...created,
+      phase: 'stage1',
+      updatedAt: '2027-01-01T00:01:00.000Z',
+    };
+    const result = stepEnvelope(2, { opId: 'op-2' });
+    const committed = await commitUiOpState({
+      ...ctx,
+      opId: 'op-2',
+      inputHash,
+      expectedRev: 1,
+      nextState,
+      result,
+      now: '2027-01-01T00:01:00.000Z',
+    });
+    expect(committed.state.rev).toBe(2);
+    expect(committed.state.phase).toBe('stage1');
+    expect(committed.record.status).toBe('completed');
+    expect(committed.record.result).toEqual(result);
+    expect(committed.record.revAfter).toBe(2);
+    expect(
+      (
+        await loadUiRunState({ ...ctx, runId: 'run-01J' })
+      )?.rev,
+    ).toBe(2);
+
+    const replay = await beginUiOp({
+      ...ctx,
+      opId: 'op-2',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 2,
+    });
+    expect(replay.kind).toBe('replay');
+    expect(replay.record.result).toEqual(result);
+  });
+
+  it('reconciles pending ops and never replays unknown irreversible work', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed(),
+    });
+    const ctx = {
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: 'run-01J',
+    };
+    await beginUiOp({
+      ...ctx,
+      opId: 'op-3',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    await expectUiError(
+      reconcileUiOp({
+        ...ctx,
+        opId: 'op-3',
+        inputHash,
+        reconcile: async () => ({ outcome: 'unknown', detail: 'unknown commit state' }),
+      }),
+      'OP_RECONCILIATION_REQUIRED',
+      1,
+    );
+    expect((await loadUiOpRecord({ ...ctx, opId: 'op-3' }))?.status).toBe('pending');
+
+    const notApplied = await reconcileUiOp({
+      ...ctx,
+      opId: 'op-3',
+      inputHash,
+      reconcile: async () => ({ outcome: 'not_applied' }),
+    });
+    expect(notApplied.kind).toBe('not_applied');
+    expect(await loadUiOpRecord({ ...ctx, opId: 'op-3' })).toBeNull();
+    const retried = await beginUiOp({
+      ...ctx,
+      opId: 'op-3',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    expect(retried.kind).toBe('started');
+
+    await beginUiOp({
+      ...ctx,
+      opId: 'op-4',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    const result = stepEnvelope(2, { opId: 'op-4' });
+    const recovered = await reconcileUiOp({
+      ...ctx,
+      opId: 'op-4',
+      inputHash,
+      reconcile: async () => ({ outcome: 'applied', result, revAfter: 2 }),
+    });
+    expect(recovered.kind).toBe('recovered');
+    if (recovered.kind === 'recovered') {
+      expect(recovered.record.status).toBe('completed');
+      expect(recovered.record.result).toEqual(result);
+    }
+  });
+
+  it('quarantines corrupt op records and lists ops while ignoring temp files', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed(),
+    });
+    const ctx = {
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: 'run-01J',
+    };
+    await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    await writeFile(
+      path.join(path.dirname(uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1')), '.tmp-op.json'),
+      '{partial',
+      'utf8',
+    );
+    expect((await listUiOps(ctx)).map((item) => item.opId)).toEqual(['op-1']);
+
+    await writeFile(uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1'), '{corrupt', 'utf8');
+    await expectUiError(
+      loadUiOpRecord({ ...ctx, opId: 'op-1' }),
+      'CORRUPT_RECORD',
+      1,
+    );
+    await expectUiError(
+      loadUiOpRecord({ ...ctx, opId: 'op-1' }),
+      'QUARANTINED_RECORD',
+      1,
+    );
+    await expectUiError(
+      beginUiOp({
+        ...ctx,
+        opId: 'op-1',
+        action: 'stage0_verdict',
+        inputHash,
+        expectedRev: 1,
+      }),
+      'QUARANTINED_RECORD',
+      1,
+    );
+    const quarantine = await readdir(uiQuarantineDir(repo, STATE_DIR, SCOPE));
+    expect(quarantine.some((name) => name.includes('op-1'))).toBe(true);
+  });
+});
