@@ -1,0 +1,349 @@
+import { randomUUID } from 'node:crypto';
+import { constants, type Stats } from 'node:fs';
+import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { UiProtocolError, type UiReasonCode } from './protocol.js';
+
+export function isEnoent(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
+}
+
+export interface SafeDirReasons {
+  outside?: UiReasonCode;
+  symlink?: UiReasonCode;
+  unsafe?: UiReasonCode;
+}
+
+export interface ResolveSafeDirOptions {
+  create?: boolean;
+  label?: string;
+  reasons?: SafeDirReasons;
+}
+
+export interface ResolvedSafeDir {
+  path: string;
+  exists: boolean;
+}
+
+function unsafePathError(
+  message: string,
+  filePath: string,
+  details?: Record<string, unknown>,
+): UiProtocolError {
+  return new UiProtocolError(message, {
+    reasonCode: 'UNSAFE_PATH',
+    exitCode: 2,
+    details: { path: filePath, ...(details ?? {}) },
+  });
+}
+
+function relativeInside(base: string, candidate: string): string | null {
+  const relative = path.relative(base, candidate);
+  if (relative.length === 0) {
+    return '';
+  }
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return null;
+  }
+  return relative;
+}
+
+export async function resolveSafeDirPath(
+  rootDir: string,
+  dirPath: string,
+  options?: ResolveSafeDirOptions,
+): Promise<ResolvedSafeDir> {
+  const originalRoot = path.resolve(rootDir);
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(originalRoot);
+  } catch (err) {
+    throw new UiProtocolError(`Unable to canonicalize root directory: ${originalRoot}`, {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { rootDir },
+      cause: err,
+    });
+  }
+  const resolvedDir = path.resolve(dirPath);
+  const relOriginal = relativeInside(originalRoot, resolvedDir);
+  const outsideReason = options?.reasons?.outside ?? 'STATE_DIR_OUTSIDE_WORKTREE';
+  if (relOriginal === '') {
+    return { path: canonicalRoot, exists: true };
+  }
+  const relative =
+    relOriginal !== null ? relOriginal : relativeInside(canonicalRoot, resolvedDir);
+  if (relative === null) {
+    throw new UiProtocolError('UI directory must resolve strictly inside the worktree', {
+      reasonCode: outsideReason,
+      exitCode: 2,
+      details: { rootDir: originalRoot, dirPath },
+    });
+  }
+  if (relative.length === 0) {
+    return { path: canonicalRoot, exists: true };
+  }
+  const symlinkReason = options?.reasons?.symlink ?? 'STATE_DIR_SYMLINK';
+  const unsafeReason = options?.reasons?.unsafe ?? 'UNSAFE_PATH';
+  const label = options?.label ?? 'ui directory';
+  const segments = relative.split(path.sep).filter((segment) => segment.length > 0);
+  let current = canonicalRoot;
+  for (const segment of segments) {
+    const next = path.join(current, segment);
+    let stats: Stats;
+    try {
+      stats = await lstat(next);
+    } catch (err) {
+      if (!isEnoent(err)) {
+        throw err;
+      }
+      if (options?.create !== true) {
+        return { path: path.join(canonicalRoot, relative), exists: false };
+      }
+      try {
+        await mkdir(next, { mode: 0o700 });
+      } catch (mkdirErr) {
+        if ((mkdirErr as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw mkdirErr;
+        }
+      }
+      stats = await lstat(next);
+    }
+    if (stats.isSymbolicLink()) {
+      throw new UiProtocolError(`${label} must not contain symlinks or junctions`, {
+        reasonCode: symlinkReason,
+        exitCode: 2,
+        details: { label, path: next },
+      });
+    }
+    if (!stats.isDirectory()) {
+      throw new UiProtocolError(`${label} path component is not a directory`, {
+        reasonCode: unsafeReason,
+        exitCode: 2,
+        details: { label, path: next },
+      });
+    }
+    current = next;
+  }
+  return { path: current, exists: true };
+}
+
+export async function assertSafeRegularFile(
+  filePath: string,
+  options?: { label?: string },
+): Promise<{ exists: boolean; stats?: Stats }> {
+  const label = options?.label ?? 'ui record';
+  let stats: Stats;
+  try {
+    stats = await lstat(filePath);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { exists: false };
+    }
+    throw err;
+  }
+  if (stats.isSymbolicLink()) {
+    throw unsafePathError(`${label} must not be a symlink`, filePath);
+  }
+  if (!stats.isFile()) {
+    throw unsafePathError(`${label} must be a regular file`, filePath);
+  }
+  if (stats.nlink > 1) {
+    throw unsafePathError(`${label} must not be a multi-hardlink file`, filePath, {
+      nlink: stats.nlink,
+    });
+  }
+  return { exists: true, stats };
+}
+
+interface ResolvedSafeFile {
+  filePath: string;
+  dirPath: string;
+  dirExists: boolean;
+}
+
+async function resolveSafeFilePath(
+  filePath: string,
+  options?: { rootDir?: string; createParents?: boolean; label?: string },
+): Promise<ResolvedSafeFile> {
+  const resolved = path.resolve(filePath);
+  if (!options?.rootDir) {
+    return { filePath: resolved, dirPath: path.dirname(resolved), dirExists: true };
+  }
+  const dirResult = await resolveSafeDirPath(options.rootDir, path.dirname(resolved), {
+    create: options.createParents === true,
+    label: options.label,
+  });
+  return {
+    filePath: path.join(dirResult.path, path.basename(resolved)),
+    dirPath: dirResult.path,
+    dirExists: dirResult.exists,
+  };
+}
+
+export interface FileAccessOptions {
+  rootDir?: string;
+  label?: string;
+}
+
+export async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch (err) {
+    if (isEnoent(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export async function readFileIfExists(
+  filePath: string,
+  options?: FileAccessOptions,
+): Promise<string | null> {
+  const resolved = await resolveSafeFilePath(filePath, {
+    rootDir: options?.rootDir,
+    createParents: false,
+    label: options?.label,
+  });
+  if (options?.rootDir && !resolved.dirExists) {
+    return null;
+  }
+  if (!options?.rootDir) {
+    let parentStats: Stats;
+    try {
+      parentStats = await lstat(resolved.dirPath);
+    } catch (err) {
+      if (isEnoent(err)) {
+        return null;
+      }
+      throw err;
+    }
+    if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
+      throw unsafePathError('Parent directory must not be a symlink', resolved.dirPath);
+    }
+  }
+  const label = options?.label ?? 'ui record';
+  const noFollow = constants.O_NOFOLLOW ?? 0;
+  let handle;
+  try {
+    handle = await open(resolved.filePath, constants.O_RDONLY | noFollow);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return null;
+    }
+    if (code === 'ELOOP' || code === 'EMLINK' || code === 'EISDIR') {
+      throw unsafePathError(`${label} must not be a symlink or directory`, resolved.filePath);
+    }
+    throw err;
+  }
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw unsafePathError(`${label} must be a regular file`, resolved.filePath);
+    }
+    if (stats.nlink > 1) {
+      throw unsafePathError(`${label} must not be a multi-hardlink file`, resolved.filePath, {
+        nlink: stats.nlink,
+      });
+    }
+    return await handle.readFile({ encoding: 'utf8' });
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function removeFileIfExists(
+  filePath: string,
+  options?: FileAccessOptions,
+): Promise<boolean> {
+  const resolved = await resolveSafeFilePath(filePath, {
+    rootDir: options?.rootDir,
+    createParents: false,
+    label: options?.label,
+  });
+  if (options?.rootDir && !resolved.dirExists) {
+    return false;
+  }
+  const check = await assertSafeRegularFile(resolved.filePath, {
+    label: options?.label ?? 'ui record',
+  });
+  if (!check.exists) {
+    return false;
+  }
+  try {
+    await rm(resolved.filePath, { force: false });
+    return true;
+  } catch (err) {
+    if (isEnoent(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export async function atomicWriteFile(
+  filePath: string,
+  content: string,
+  options?: FileAccessOptions,
+): Promise<void> {
+  const label = options?.label ?? 'ui record';
+  const resolved = await resolveSafeFilePath(filePath, {
+    rootDir: options?.rootDir,
+    createParents: true,
+    label,
+  });
+  if (!options?.rootDir) {
+    try {
+      const parentStats = await lstat(resolved.dirPath);
+      if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
+        throw unsafePathError('Parent directory must not be a symlink', resolved.dirPath);
+      }
+    } catch (err) {
+      if (!isEnoent(err)) {
+        throw err;
+      }
+      await mkdir(resolved.dirPath, { recursive: true });
+    }
+  }
+  await assertSafeRegularFile(resolved.filePath, { label });
+  const tmpPath = path.join(
+    resolved.dirPath,
+    `.tmp-${path.basename(resolved.filePath)}-${process.pid}-${randomUUID()}`,
+  );
+  let handle;
+  try {
+    handle = await open(tmpPath, 'wx', 0o600);
+    await handle.writeFile(content, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await rename(tmpPath, resolved.filePath);
+  } catch (err) {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  try {
+    const dirHandle = await open(resolved.dirPath, 'r');
+    try {
+      await dirHandle.sync();
+    } finally {
+      await dirHandle.close();
+    }
+  } catch {
+    // Directory fsync is not available on every platform; the rename is still atomic.
+  }
+}
+
+export async function atomicWriteJson(
+  filePath: string,
+  value: unknown,
+  options?: FileAccessOptions,
+): Promise<void> {
+  await atomicWriteFile(filePath, `${JSON.stringify(value, null, 2)}\n`, options);
+}
