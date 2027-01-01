@@ -374,6 +374,115 @@ describe('hooks', () => {
     expect(res.stderr.length).toBeGreaterThan(0);
   });
 
+  it('runHookPreTool allows shell redirects that create or append to new tests/e2e/ tests and keeps base-ref tests denied', async () => {
+    const repo = await createDeliveryRepoWithOriginMain();
+    const newSpecRel = 'tests/e2e/order-sort.spec.ts';
+    const heredocCommand = `cat > ${newSpecRel} << 'EOF'\nimport { test, expect } from '@playwright/test';\n\ntest('sorts orders', async ({ page }) => {\n  await page.goto('/orders');\n  await expect(page.getByRole('heading')).toHaveText(/orders/i);\n});\nEOF`;
+
+    // 1. Heredoc whole-file write of a spec that does not exist on origin/main creates it.
+    let res = await runHookPreTool({ cwd: repo, tool: 'bash', command: heredocCommand });
+    expect(res.decision, 'expected allow for heredoc new spec (reason: ' + res.reason + ')').toBe('allow');
+    expect(res.exitCode).toBe(0);
+    res = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command: `cat > tests/e2e/incomplete.spec.ts << 'EOF'\ntest('incomplete', () => {});`,
+    });
+    expect(res.decision, 'expected deny for unterminated heredoc (reason: ' + res.reason + ')').toBe('deny');
+
+    // 1b. Unterminated heredocs fail closed when the input ends before the delimiter line, including
+    // when the command ends right at the heredoc declaration with no newline at all.
+    for (const command of [
+      `cat > tests/e2e/new.spec.ts << EOF`,
+      `cat > tests/e2e/new.spec.ts << 'EOF'`,
+      `cat > tests/e2e/new.spec.ts <<- EOF`,
+      `cat > tests/e2e/new.spec.ts << EOF\ntest('x', () => {});`,
+      `cat > tests/e2e/new.spec.ts <<- EOF\n\ttest('x', () => {});`,
+    ]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(
+        res.decision,
+        'expected deny for unterminated heredoc: ' + JSON.stringify(command) + ' (reason: ' + res.reason + ')',
+      ).toBe('deny');
+      expect(res.exitCode, 'expected exit 2 for unterminated heredoc: ' + JSON.stringify(command)).toBe(2);
+    }
+
+    // 1c. Control: a delimiter line closes the heredoc, both with and without a trailing newline.
+    for (const command of [
+      `cat > tests/e2e/heredoc-new.spec.ts << EOF\ntest('x', () => {});\nEOF`,
+      `cat > tests/e2e/heredoc-new.spec.ts << EOF\ntest('x', () => {});\nEOF\n`,
+    ]) {
+      res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(
+        res.decision,
+        'expected allow for terminated heredoc: ' + JSON.stringify(command) + ' (reason: ' + res.reason + ')',
+      ).toBe('allow');
+      expect(res.exitCode).toBe(0);
+    }
+
+    // 2. Plain `>` creates the same new spec.
+    res = await runHookPreTool({ cwd: repo, tool: 'bash', command: `echo 'x' > ${newSpecRel}` });
+    expect(res.decision, 'expected allow for > new spec (reason: ' + res.reason + ')').toBe('allow');
+
+    // 3. `>>` appends to the new spec once it is on disk (new to this delivery, absent at base).
+    await writeFile(path.join(repo, newSpecRel), "test('sorts orders', () => {});\n", 'utf8');
+    res = await runHookPreTool({ cwd: repo, tool: 'bash', command: `echo "// more" >> ${newSpecRel}` });
+    expect(res.decision, 'expected allow for >> new spec (reason: ' + res.reason + ')').toBe('allow');
+
+    // 4. `>>` on a not-yet-created new spec is equivalent to creation and is allowed.
+    res = await runHookPreTool({ cwd: repo, tool: 'bash', command: `echo 'x' >> tests/e2e/another-new.spec.ts` });
+    expect(res.decision, 'expected allow for >> not-yet-created spec (reason: ' + res.reason + ')').toBe('allow');
+
+    // 5. A test that already exists on the base ref stays fully protected from redirect writes.
+    for (const command of [
+      'cat > tests/e2e/orders-console.spec.ts',
+      'cat > tests/e2e/orders-console.spec.ts << \'EOF\'\nexport {};\nEOF',
+      `echo 'x' >> tests/e2e/orders-console.spec.ts`,
+      `echo 'x' >| tests/e2e/orders-console.spec.ts`,
+    ]) {
+      const r = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(r.decision, 'expected deny for: ' + command.split('\n')[0] + ' (reason: ' + r.reason + ')').toBe('deny');
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr).toContain('Use a create/edit tool to write the new test, or confirm the file is newly created by this delivery');
+    }
+
+    // 6. Every other protected path keeps its unconditional redirect deny (no guidance suffix).
+    for (const command of [
+      'echo x > .github/hooks/x',
+      'echo x > docs/specs/x.md',
+      'echo x > .env',
+      'echo x > schemas/x.yaml',
+      'echo x > scripts/verify.sh',
+      'echo x > .copilot-deliver.json',
+    ]) {
+      const r = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(r.decision, 'expected deny for: ' + command + ' (reason: ' + r.reason + ')').toBe('deny');
+      expect(r.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+      expect(r.stderr, 'expected no e2e guidance for: ' + command).not.toContain('newly created by this delivery');
+    }
+
+    // 7. Substitution, glob and quote-confusion targets never reach the allowance.
+    for (const command of [
+      `echo 'x' > tests/e2e/$(echo order-sort).spec.ts`,
+      `echo 'x' > tests/e2e/\`echo order-sort\`.spec.ts`,
+      `echo 'x' > tests/e2e/*.spec.ts`,
+      `echo 'x' > "tests/e2e/order-sort.spec.ts; rm -rf /"`,
+      `echo 'x' > 'tests/e2e/order-sort.spec.ts'`,
+      `echo 'x' > tests/e2e/order-sort.spec.ts.extra`,
+    ]) {
+      const r = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(r.decision, 'expected deny for: ' + command + ' (reason: ' + r.reason + ')').toBe('deny');
+      expect(r.exitCode, 'expected exit 2 for: ' + command).toBe(2);
+    }
+
+    // 8. A heredoc body stays opaque but subsequent shell segments are still fully guarded.
+    const chainedHeredoc = `cat > ${newSpecRel} << 'EOF' && echo x > docs/specs/x.md\nimport { test } from '@playwright/test';\ntest('x', () => {});\nEOF`;
+    res = await runHookPreTool({ cwd: repo, tool: 'bash', command: chainedHeredoc });
+    expect(res.decision, 'expected deny for protected redirect after heredoc (reason: ' + res.reason + ')').toBe('deny');
+    expect(res.exitCode).toBe(2);
+    expect(res.stderr).toContain('docs/specs/x.md');
+  });
+
   it('runHookPreTool allows creating a new branch from HEAD with git checkout -b and git switch -c', async () => {
     const repo = await createDeliveryRepoWithOriginMain();
 

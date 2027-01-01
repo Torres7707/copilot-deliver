@@ -301,9 +301,21 @@ async function evaluateSegmentRedirects(
           ctx.protectedAncestors,
         ));
       if (matched) {
+        // A file-mutating redirect into a protected `tests/e2e/` test shares the base-ref allowance
+        // used by `git add` (checkAllowedNewE2eGitAddPath): only a test file that is new to this
+        // delivery may be created or appended to through shell `>` and `>>` redirects.
+        // Tests that already exist on the base ref, every other protected path, glob/magic
+        // targets and targets carrying shell substitutions stay denied.
+        if (await isAllowedNewE2eRedirectTarget(ctx, segmentCwd, redirect)) {
+          continue;
+        }
+        const isE2eTarget = await isProtectedE2eTestTarget(ctx, segmentCwd, target);
+        const guidance = isE2eTarget
+          ? ' Use a create/edit tool to write the new test, or confirm the file is newly created by this delivery (it must not already exist on the base ref).'
+          : '';
         return toResult(
           'deny',
-          `Blocked shell redirect modifying protected path "${target}" (matched "${matched}").`,
+          `Blocked shell redirect modifying protected path "${target}" (matched "${matched}").${guidance}`,
         );
       }
       if (
@@ -315,6 +327,51 @@ async function evaluateSegmentRedirects(
     }
   }
   return null;
+}
+
+async function isProtectedE2eTestTarget(
+  ctx: ShellEvalContext,
+  segmentCwd: string,
+  target: string,
+): Promise<boolean> {
+  return (
+    (await matchesProtectedOrAncestor(
+      segmentCwd,
+      ctx.realRepoRoot,
+      target,
+      ['tests/e2e/'],
+      new Set<string>(),
+    )) !== null
+  );
+}
+
+async function isAllowedNewE2eRedirectTarget(
+  ctx: ShellEvalContext,
+  segmentCwd: string,
+  redirect: ParsedShellSegment['redirects'][number],
+): Promise<boolean> {
+  // Fail closed on anything the shell would still expand or that cannot name a single file.
+  if (
+    (redirect.operator !== '>' && redirect.operator !== '>>') ||
+    redirect.rawTargetQuoted ||
+    !redirect.rawTarget ||
+    GLOB_OR_MAGIC_PATH_REGEX.test(redirect.rawTarget) ||
+    SHELL_META_OR_SPACE_REGEX.test(redirect.rawTarget)
+  ) {
+    return false;
+  }
+  const target = stripShellPathPrefixes(redirect.rawTarget, segmentCwd);
+  if (!(await isProtectedE2eTestTarget(ctx, segmentCwd, target))) {
+    return false;
+  }
+  const check = await checkAllowedNewE2eGitAddPath({
+    gitCwd: segmentCwd,
+    realRepoRoot: ctx.realRepoRoot,
+    target,
+    protectedPaths: ctx.protectedPaths,
+    dryRun: true,
+  });
+  return check.allowed;
 }
 
 async function evaluateEnvSplitStrings(
