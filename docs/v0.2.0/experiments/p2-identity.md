@@ -35,7 +35,7 @@
 ## 缺口与保守降级
 
 - 缺口：隔离实例未登录且无可用模型（按约束不登录、不等待、不用日用凭据），无法在目标机 1.151.1 产生真实审查会话；实际模型身份、轮次/请求/输出绑定、只读前后快照、独立回执及 ignored 交接包读取均无运行证据。
-- 降级：P2 记为 `BLOCKED`。`ui report` 仅持久化 `pending_verifier` 与 `modelIdentity: "unknown"`、`context: "unknown"`、`readOnly: "unknown"`、`reviewOpinion: "missing"`、`receipt: "missing"`、`overall: "pending"`；聊天意见仅供参考与发起修复，不得伪造已审，`reviewed_unverified` 仅预留将来确收有限回执，`overall` 绝不为 `independent_pass`；默认 `independentPassEnabled: false`。静态检查、合成样本或模拟不得冒充真机 P2 通过。
+- 降级：P2 记为 `BLOCKED`。持久化状态仅由 `finalize` 或持锁 `next`/`step` 写入并保持在 `pending_verifier` 与 `modelIdentity: "unknown"`、`context: "unknown"`、`readOnly: "unknown"`、`reviewOpinion: "missing"`、`receipt: "missing"`、`overall: "pending"`；`ui report` 纯只读、不写文件或状态；聊天意见仅供参考与发起修复，不得伪造已审，`reviewed_unverified` 仅预留将来确收有限回执，`overall` 绝不为 `independent_pass`；默认 `independentPassEnabled: false`。静态检查、合成样本或模拟不得冒充真机 P2 通过。
 - 复测前提（本次未执行）：在允许登录且具 Copilot 授权的隔离配置中，以指定非同一真实模型运行顶层审查会话，采集不含聊天内容的 host 事件/回执、只读前后快照及 ignored 交接包读取证据；在此之前维持上述降级。
 
 ## 参考

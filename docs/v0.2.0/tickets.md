@@ -39,8 +39,9 @@ Dependency rules:
   parallel in its own temporary copy. Each gate records `PASS`/`FAIL`/`BLOCKED` in its document:
   `docs/v0.2.0/experiments/p0-approval.md` (`FAIL`), `p1-handoff.md` (`BLOCKED`),
   `p2-identity.md` (`BLOCKED`), `p3-evidence.md` (`FAIL`); none is `PASS`. P0 `FAIL` keeps create
-  closed (draft never approval) and allows only read-only auto-consume adopt with a verified root-owned
-  external policy, else `legacy_unverified` explicit; P1 `BLOCKED` closes native card and defaults to
+  closed (draft never approval) and follows §5.2 three states: State A read-only auto-consume adopt,
+  State B refuses all downgrade (exit `2`), only State C allows `legacy_unverified` explicit; P1
+  `BLOCKED` closes native card and defaults to
   manual fresh chat; P2 `BLOCKED` keeps persisted state (written only by `finalize` or locked
   `next`/`step`) at `pending_verifier` with `unknown`/`missing` review fields (chat opinions are repair
   input, `reviewed_unverified` reserved; `ui report` writes nothing); P3 `FAIL` blocks that evidence chain.
@@ -81,7 +82,7 @@ Dependency rules:
 | T14 | `src/ui/handoff.ts`, `src/ui/review-report.ts`, `src/init/agents/handoff-templates.ts` | `tests/ui/handoff.test.ts`, `tests/ui/review-report.test.ts`, `tests/ui/handoff-templates.test.ts` |
 | T15 | `src/cli/ui.ts`, `src/ui/transition.ts`, `src/cli/index.ts` (split first) | `tests/cli/ui.test.ts`, `tests/cli/compat.test.ts` |
 | T16 | `src/init/templates.ts` (split first), `src/init/index.ts`, `src/init/upgrade.ts`, `src/init/flow-copy.ts`, `src/plugin/package.ts` | `tests/init/init.test.ts`, `tests/init/upgrade.test.ts`, `tests/init/plugin-package.test.ts` |
-| T17 | none | `tests/e2e-ui-flow/**`, `experiments/t17-machine-record/**` |
+| T17 | none | `tests/e2e-ui-flow/**`, `docs/v0.2.0/experiments/t17-machine-record/**` |
 | T18 | `README.md`, `README.zh-CN.md`, `docs/trust-boundaries.md`, `CHANGELOG.md` | `tests/docs/v0.2.0-docs.test.ts` |
 
 Unlisted files are integration/parent-owned: do not edit them without the coordinator assigning ownership.
@@ -101,12 +102,12 @@ their owning ticket with equivalence tests before new logic. Do not append to `d
 | T02 | P0 | Red: invalid draft rejected; valid `create` freezes full text + SHA + target + challenge without touching `docs/specs/`; draft-to-approval attempt refused. Green: template validation, unique ACs, logic sources/coverage, read-only adopt exact bytes (no write), draft expiry/edit invalidation. | Duplicate AC, missing title/contract, logic without sources, Unicode, reflow/LF for new file, existing bytes preserved, body passed via argv rejected, draft converted to approval. |
 | T03 | P1 | Red: fixture with no `code`/`copilot` still yields UI-ready preflight; old modes unchanged. Green: UI-only checks separate static asset, live signal, policy allowance, report adapter, tests, branch; no network install. | Missing external CLI, legacy `stop`, policy disabled, missing report config, unknown runtime signal not treated as allowed. |
 | T04 | P3 | Red: two specs reuse `AC-1`; same title in different file/viewport; stale report. Green: reporter/parser emits file, case id, viewport, state, mode; bindings filter exact spec+AC and degrade old format clearly. | Same ID different file, different viewport, title impersonation, old report schema, duplicate test titles. |
-| T05 | T01, T02, P0 | Red: unregistered spec cannot auto-consume; registry mismatch SHA rejected; draft cannot be approved by CLI or converted to approval; missing/writable-by-group-or-other/symlinked/non-root/ACL-untrusted `/etc/copilot-deliver/trust.json`, root/elevatable/unsupported execution environment, or `reviewedCommit` not an ancestor of HEAD / not equal to resolved `baseRef` never grants `verified_registry`; missing target in `B` or worktree, non-regular, or byte mismatch blocks read-only adopt. Green: POSIX per-component `lstat` (all ancestors+file root-owned uid 0, group/other write rejected via `mode & 0o022 == 0` with root owner write allowed so 0755/0644 pass, no symlink/non-regular target, `nlink == 1`, macOS `/private/etc` canonical only), effective non-root Agent without elevation/write/replace ability, verified ACL/mount/execution-environment precondition (not mode bits alone), policy reader injected internally in tests with no user-facing override, read-only adopt verifies regular file at `B` and worktree both match registered SHA with zero writes, create stays draft-only (P0 `FAIL`). | Path escape/symlink/hardlink/group-or-other-writable policy, root/elevation/ACL-untrusted/unsupported environment, macOS `/etc` alias abuse, SHA mismatch, missing file in `B` or worktree, draft-to-approval attempt, automatic write/copy attempt, fake event, replay, expiry, duplicate submit, crash mid-write, registry edited in worktree only, reviewedCommit moved/mismatch/non-ancestor, CLI asked to write policy or accept override flag. |
-| T06 | T01, T03, T05 types | Red: no-arg resolution with zero/single/multiple candidates, active run, completed run, legacy explicit without verified policy; verified policy pins only `B` (no legacy fallback); no policy resolves `origin/main` then `main`; any available governance config with `ui.requireTrustedApproval: true` forbids downgrade, conflicting configs take strictest, malformed/divergent/unverifiable config refuses, missing usable ancestor refuses. Green: selection order; only when all configs allow does legacy explicit freeze the first usable ancestor baseline + config in priority order and run old `enforce` gates as `legacy_unverified`/`approvalSource: "none"`, one-time branch binding on base after S0 clear, resume, explicit redeliver generation. | Branch collision, foreign dirty tree, repeated `next`, recreated branch, bad index, orphan op, active run plus pending approval, two worktrees, missing baseline, strict/conflicting/malformed/divergent config, verified policy fallback attempt, legacy trying to gain approval/auto-select/skip gates. |
+| T05 | T01, T02, P0 | Red: unregistered spec cannot auto-consume; registry mismatch SHA rejected; draft cannot be approved by CLI or converted to approval; State B (policy present but missing entry/malformed/symlink/unreadable/permission/ACL/execution-boundary unverifiable/baseline advanced/parse error) refuses all downgrade (exit `2`); in State A, missing target in `B` or worktree, non-regular, or byte mismatch blocks read-only adopt. Green: implement the canonical §5.2 three-state resolution and POSIX per-component `lstat` (all ancestors+file root-owned uid 0, `(mode & 0o022) === 0` with root owner write allowed so 0755/0644 pass, no symlink/non-regular, `nlink === 1`, macOS `/private/etc` canonical only), effective non-root Agent without elevation/write/replace ability, verified ACL/mount/execution-environment precondition (not mode bits alone), policy reader injected internally in tests with no user-facing override, State A read-only adopt verifies regular file at `B` and worktree both match registered SHA with zero writes, create stays draft-only (P0 `FAIL`). | Path escape/symlink/hardlink/group-or-other-writable policy, root/elevation/ACL-untrusted/unsupported environment, macOS `/etc` alias abuse, State B missing/malformed/advanced policy still falling back, SHA mismatch, missing file in `B` or worktree, draft-to-approval attempt, automatic write/copy attempt, fake event, replay, expiry, duplicate submit, crash mid-write, registry edited in worktree only, reviewedCommit moved/mismatch/non-ancestor, CLI asked to write policy or accept override flag. |
+| T06 | T01, T03, T05 types | Red: no-arg resolution with zero/single/multiple candidates, active run, completed run; follows canonical §5.2 states—State A pins only `B`, State B refuses all (exit `2`), State C (confirmed absent) alone allows explicit legacy. Green: selection order; in State C inspect `.copilot-deliver.json` at `refs/remotes/origin/main`, `refs/heads/main` (skip missing ref), and `HEAD` with worktree config equal to `HEAD`, reject missing/malformed/unverifiable/conflicting ref config or any `ui.requireTrustedApproval: true`, then freeze first usable ancestor (`origin/main`, then `main`) + `enforce` config as `legacy_unverified`/`approvalSource: "none"`; one-time branch binding on base after S0 clear, resume, explicit redeliver generation. | Branch collision, foreign dirty tree, repeated `next`, recreated branch, bad index, orphan op, active run plus pending approval, two worktrees, missing baseline, worktree/HEAD config mismatch, strict/conflicting/malformed ref config, State A/B fallback attempt, legacy trying to gain approval/auto-select/skip gates. |
 | T07 | T01 | Red: shared kernel preserves old checkpoint behavior; `stage0_verdict` payload uses field `status` (clear/needs/conflict); repair streak and total budget. Green: extracted kernel used by old hook and UI; clarification answers persisted; `contract_conflict` writes `BLOCKED.md` exit 3; same fingerprint streak and alternating failures capped. | Clear/needs/conflict, `verdict` field rejected, same error three times, alternating errors, repeated op, `BLOCKED.md`, exit 3, old checkpoint/signals unchanged. |
 | T08 | T04 | Red: missing screenshot/axe, wrong SHA, empty report, old report relabeled, mixed mode. Green: strict manifest verification with exact spec SHA, full AC set, mode, attachments, dual viewport, axe, logic sources/coverage; archive old outputs; old manifest degraded. | Missing image/axe, tampered hash, empty report, stale report backfill, mixed UI/logic, legacy manifest without spec digest. |
 | T09 | T05–T07 | Red: test before Stage 0 clear rejected; fake red/sabotaged baseline rejected; production edited before red rejected. Green: Stage 1 binds AC/test file/case/assertion/mode/snapshot/hash, records real business failure, slice handoff to Stage 2, test change replays red on original snapshot. | Real failure, no test case, environment error, fake red, production-first edit, test modification replay, skipped/weakened test. |
-| T10 | T03, T05, T07 | Red: existing cheat fixtures fail; config/script/spec drift blocked; external policy `reviewedCommit`/`baseRef` mismatch, permission/ACL/environment failure, or any governance `ui.requireTrustedApproval: true`/conflicting/malformed/divergent config blocks `verified_registry` and legacy downgrade. Green: verified policy freezes only pinned `B`; legacy explicit only when all available configs allow freezes first usable `origin/main`/`main` ancestor + config and enforces; verify+audit on worktree and `B..H`, all non-permitted spec changes block, read-only adopt checks file at `B` and worktree, no self-waiver/override. | Four cheat fixture classes, ignored failure, self-waiver, config/script edit, untracked file, contract drift, moved/group-writable/ACL-untrusted policy, root/elevation environment, mismatched/conflicting/malformed governance config. |
+| T10 | T03, T05, T07 | Red: existing cheat fixtures fail; config/script/spec drift blocked; §5.2 State B (policy present but invalid/unverifiable/baseline advanced/parse error) blocks everything, while `ui.requireTrustedApproval: true` blocks legacy but not compliant State A `verified_registry`. Green: freeze `B` exactly per §5.2 (State A pinned, State C first usable ancestor; State B refuses), verify+audit on worktree and `B..H`, all non-permitted spec changes block, read-only adopt checks regular file at `B` and worktree, no self-waiver/override. | Four cheat fixture classes, ignored failure, self-waiver, config/script edit, untracked file, contract drift, State B policy misuse, moved/group-writable/ACL-untrusted policy, root/elevation environment, strong-approval config wrongly blocking compliant `verified_registry`. |
 | T11 | P0–P2, T01, T05 | Red: UI policy route rejects self-approval and dangerous wrappers; old hook payloads still work. Green: narrow UI route, explicit no-decision empty object, legacy/camel/Pascal event compat without double fire, Stop not handed to Runner, watch skips UI-locked worktree. | Two payload casings, deny/timeout/concurrent tool calls, F15–F23 cases, legacy Runner signals, watch handoff. |
 | T12 | T01, P1, P2 | Red: P2 `BLOCKED` truth table keeps persisted state (written only by `finalize` or locked `next`/`step`) at `pending_verifier` with `modelIdentity/context/readOnly: "unknown"` and `reviewOpinion/receipt: "missing"`; `ui report` writes no files/state and cannot remember drift restored after observation; `ui step` rejects any verifier verdict; chat opinion cannot produce `reviewed_unverified`/`succeeded`/`independent_pass`; untested P1 stays manual fresh chat. Green: per-dimension review policy, reserved bounded-receipt validation bound run/round/H/packet SHA/session/turn, read-only before/after snapshot incl. ignored/protected assets with IPC exclusions; chat opinions may only feed `request_repair`. | Same model, same chat, Auto/alias, wrong round, expired/replayed receipt, hidden file change, missing event, no Stop body, public step verdict payload, fake `reviewed_unverified` without receipt, report write attempt, restored drift after report. |
 | T13 | T08–T10, T12 | Red: foreign staged file/auto-add/hook bypass refused; post-commit drift observed by finalize/locked next/step stale; missing attachment unverified; digest embedded in `packet.json` rejected; `ui report` writes nothing and cannot persist/remember restored drift. Green: whitelist commit once, clean-`H` fresh rerun, re-audit/integrity, immutable round artifacts, sealed `packet.json` with final-byte SHA-256 written outside packet (report facts/run metadata), deterministic per-AC report; finalize permanently records pending_verifier or stale; emit packet even with no second model; no push/PR. | Git signing refusal, commit hook mutates tree, crash after commit, old SHA, lost attachment, unexpected commit/tree, self-referential packet digest, handoff params persisted in packet, report writing state or restored drift. |
@@ -128,16 +129,15 @@ their owning ticket with equivalence tests before new logic. Do not append to `d
   `git rev-parse --absolute-git-dir` (not keyed by worktreeKey/project/branch/stateDir; covers all
   projects in one Git worktree), paths, op journal, atomic save/load. T05–T14 use these functions;
   they do not write `ui-v1` files directly.
-- **Approval**: T05 owns root-owned `/etc/copilot-deliver/trust.json` verification (macOS canonical
-  `/private/etc/...`, POSIX per-component `lstat`: all ancestors+file root-owned, group/other write
-  rejected via `mode & 0o022 === 0` with root owner write allowed, no symlink/non-regular, `nlink===1`;
-  effective non-root Agent without elevation/write/replace ability; ACL/mount/execution environment
-  trusted, not mode bits alone; internal DI in tests, no user override) and approval-ref read-only
-  validation (`trusted:path@sha256`). Read-only adopt requires a regular file at `B` and in the
-  worktree both matching the registered SHA; missing/mismatch blocks, no automatic write, draft never
-  becomes approval. `reviewedCommit` + `baseRef` are bound by `worktreeKey` in policy, never prefs.
-  Missing/failed policy never grants `verified_registry`; AC-04 legacy explicit may apply. No public
-  approve command.
+- **Approval**: T05 implements the canonical §5.2 three-state resolution: root-owned
+  `/etc/copilot-deliver/trust.json` (macOS canonical `/private/etc/...`), POSIX per-component `lstat`
+  with `(mode & 0o022) === 0` (root owner write allowed), no symlink/non-regular, `nlink===1`,
+  effective non-root Agent without elevation/write/replace ability, trusted ACL/mount/environment,
+  internal DI in tests, no user override; approval-ref read-only validation
+  (`trusted:path@sha256`). State A pins only `B` and read-only adopts a regular file existing at
+  `B` and in worktree with matching SHA (no automatic write, draft never approval); State B refuses
+  all downgrade (exit `2`); `reviewedCommit` + `baseRef` bind `worktreeKey` in policy, never prefs.
+  No public approve command.
 - **Evidence binding**: T04 exports binding fields and exact AC matcher; T08/T13/T14 consume it. Old
   evidence formats remain readable but degrade to unverified when spec digest/binding is missing.
 - **Review/receipt**: With P2 `BLOCKED`, T12 exports the no-receipt policy: persisted state written
@@ -154,12 +154,11 @@ their owning ticket with equivalence tests before new logic. Do not append to `d
   `templates.ts`/`init/index.ts`/`upgrade.ts`. T11 owns hook routing; T16 only wires generated hooks.
 - **Legacy preservation**: every ticket keeps old CLI/run/watch/mock/`--resume`/`--answer`/checkpoint/
   manifest/Local prompt behavior. UI does not import `runner/pipeline.ts`; old Runner does not import
-  `src/ui/*`; `run --resume` never crosses UI/old namespaces. Verified policy pins only `B`; without
-  it, legacy explicit is allowed only when all available governance configs allow (any
-  `ui.requireTrustedApproval: true` forbids downgrade, conflicts take strictest, malformed/divergent/
-  unverifiable refuses) and then freezes the first usable `origin/main`/`main` ancestor baseline +
-  config and runs old `enforce` gates as `legacy_unverified`. P0 `FAIL` adopt is read-only (regular
-  file at `B` and worktree matching SHA; no write); it never gains approval or `independent_pass`.
+  `src/ui/*`; `run --resume` never crosses UI/old namespaces. Policy source is canonical §5.2
+  three-state resolution (State A pins `B`; State B refuses all; only State C permits verified-absent
+  explicit legacy with the §5.2 ref/config checks and old `enforce` gates as `legacy_unverified`).
+  P0 `FAIL` adopt is read-only (regular file at `B` and worktree matching SHA; no write); it never
+  gains approval or `independent_pass`.
 
 ## 5. AC coverage map
 
@@ -188,13 +187,13 @@ their owning ticket with equivalence tests before new logic. Do not append to `d
 ## 6. T17 acceptance ownership (13 scenarios)
 
 Spec §8 is the normative 13-row matrix. T17 maps each row to an isolated automated fixture and a
-separate target-machine record; simulated inputs never prove host capability. Only P0–P3 feasibility
-experiment documents are the four files in `docs/v0.2.0/experiments/`; T17 target-machine acceptance
-records stay under `experiments/t17-machine-record/`.
+separate target-machine record; simulated inputs never prove host capability. P0–P3 feasibility
+decisions are the four files in `docs/v0.2.0/experiments/`; all T17 target-machine acceptance
+records use the canonical path `docs/v0.2.0/experiments/t17-machine-record/`.
 
 | Scenario row | Automated fixture owner / ticket | Manual record |
 | --- | --- | --- |
-| 1 Fresh init | T16 + T17 | `experiments/t17-machine-record/01-fresh-init.md` |
+| 1 Fresh init | T16 + T17 | `docs/v0.2.0/experiments/t17-machine-record/01-fresh-init.md` |
 | 2 0.1.2 upgrade | T16 + T17 | `.../02-upgrade.md` |
 | 3 Demo order export | P3 fixture + T04/T08/T09/T13/T17 | `.../03-demo-order-export.md` |
 | 4 Cheats/false green | T04/T08/T10/T12/T17 | `.../04-cheats.md` |
@@ -217,7 +216,7 @@ records stay under `experiments/t17-machine-record/`.
   for a gate, and every ticket includes at least one must-fail sample from §3.
 - One commit per ticket/batch slice, conventional commit message, only owned files. Do not touch
   other checkouts/worktrees, do not push, do not open PRs, do not modify demo/tutorial repos.
-- No ticket claims an experiment result before its document in `docs/v0.2.0/experiments/{p0-approval,p1-handoff,p2-identity,p3-evidence}.md` exists; `FAIL` and `BLOCKED` are recorded honestly and the spec downgrade applies. No experiment results are prewritten.
+- No ticket claims an experiment or T17 acceptance result before its document in `docs/v0.2.0/experiments/{p0-approval,p1-handoff,p2-identity,p3-evidence}.md` or `docs/v0.2.0/experiments/t17-machine-record/` exists; `FAIL` and `BLOCKED` are recorded honestly and the spec downgrade applies. No experiment results are prewritten.
 - Before release: `pnpm install --frozen-lockfile && pnpm typecheck && pnpm lint && pnpm test && pnpm build`,
   packaged CLI smoke test, all 13 automated scenarios, target-machine record, and independent high-risk
   review. Old Runner/CLI compatibility tests must stay green throughout.
