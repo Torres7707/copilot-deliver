@@ -4,11 +4,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ensureUiDeliveryBranch } from '../../src/ui/branch.js';
 import { UiProtocolError } from '../../src/ui/protocol.js';
 import { resolveWorktreeScope } from '../../src/ui/scope.js';
-import { assertFreshUiRun } from '../../src/ui/resolve.js';
 import { sha256Hex } from '../../src/ui/resolve.js';
 import {
   acquireWorktreeLock,
   listUiOps,
+  loadUiOpRecord,
   loadUiRunState,
   releaseWorktreeLock,
 } from '../../src/ui/store.js';
@@ -75,7 +75,9 @@ describe('T06 one-time delivery branch binding', () => {
     expect(result.state.branchBinding?.opId).toBe('op-branch-1');
     expect(result.state.branchBinding?.consumed).toBe(true);
     expect(result.state.branchBinding?.approvalRef).toBe(run.approvalRef);
-    expect(await listUiOps({ repoRoot: repo.root, stateDir: STATE_DIR, scope: repo.scope.scope, runId: run.runId })).toHaveLength(1);
+    const branchScope = await resolveWorktreeScope({ cwd: repo.root });
+    expect(branchScope.scope).not.toBe(repo.scope.scope);
+    expect(await listUiOps({ repoRoot: repo.root, stateDir: STATE_DIR, scope: branchScope.scope, runId: run.runId })).toHaveLength(1);
 
     const replay = await ensureUiDeliveryBranch({
       cwd: repo.root,
@@ -418,33 +420,26 @@ describe('T06 one-time delivery branch binding', () => {
       resolveApproval: approval.resolveApproval,
     });
     await git(repo.root, ['checkout', '-q', 'main']);
-    const current = await loadUiRunState({
+    const sealedOld = await loadUiRunState({
       repoRoot: repo.root,
       stateDir: STATE_DIR,
       scope: repo.scope.scope,
+      runId: run.runId,
+    });
+    expect(sealedOld?.phase).toBe('stale');
+    const branchScope = { scope: bound.scope };
+    const current = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: branchScope.scope,
       runId: run.runId,
     });
     expect(current).not.toBeNull();
     if (!current) {
       throw new Error('expected current run');
     }
-    await expectUiError(
-      assertFreshUiRun({
-        cwd: repo.root,
-        stateDir: STATE_DIR,
-        run: current,
-        resolveApproval: approval.resolveApproval,
-      }),
-      'POLICY_REFUSED',
-      2,
-    );
-    const stale = await loadUiRunState({
-      repoRoot: repo.root,
-      stateDir: STATE_DIR,
-      scope: repo.scope.scope,
-      runId: run.runId,
-    });
-    expect(stale?.phase).toBe('stale');
+    expect(current.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
+    expect(current.phase).toBe('stage1');
     expect(bound.state.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
   });
 });
@@ -524,7 +519,7 @@ describe('T06 branch binding edge cases', () => {
         inputHash: opInput('prepare_tests', run.runId, first.state.rev),
         resolveApproval: approval.resolveApproval,
       }),
-      'POLICY_REFUSED',
+      'INVALID_TRANSITION',
       2,
     );
   });
@@ -576,3 +571,189 @@ describe('T06 branch binding edge cases', () => {
     expect(await git(repo.root, ['symbolic-ref', '-q', 'HEAD'])).toBe('refs/heads/main');
   });
 });
+
+describe('T06 scope migration and branch recovery', () => {
+  it('seals the old scope, records rev-before+1 in the new branch scope, and resumes from the child branch', async () => {
+    const repo = await makeUiRepo();
+    const sha = await writeSpec(repo.root);
+    await commitSpec(repo.root, 'docs/specs/order-export.md');
+    const head = await git(repo.root, ['rev-parse', 'HEAD']);
+    const oldScope = repo.scope.scope;
+    const run = await seedRun(repo.root, oldScope, {
+      specDigest: { path: 'docs/specs/order-export.md', sha256: sha },
+      approvalRef: `trusted:docs/specs/order-export.md@${sha}`,
+      baseSha: head,
+      expectedHead: head,
+      phase: 'stage1',
+      stage: 'stage-1-contract-tests',
+    });
+    const approval = makeApprovalResolver({
+      baseSha: head,
+      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
+    });
+    const first = await ensureUiDeliveryBranch({
+      cwd: repo.root,
+      stateDir: STATE_DIR,
+      runId: run.runId,
+      expectedRev: run.rev,
+      opId: 'op-scope-migrate',
+      inputHash: opInput('prepare_tests', run.runId, run.rev),
+      resolveApproval: approval.resolveApproval,
+    });
+    expect(first.created).toBe(true);
+    expect(first.state.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
+    expect(first.state.branchBinding?.consumed).toBe(true);
+    expect(first.state.branchBinding?.approvalRef).toBe(run.approvalRef);
+    expect(first.state.rev).toBe(run.rev + 1);
+    const oldAfter = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: oldScope,
+      runId: run.runId,
+    });
+    expect(oldAfter?.phase).toBe('stale');
+    expect(oldAfter?.branchBinding).toBeUndefined();
+    expect(oldAfter?.rev).toBe(run.rev + 1);
+    const newScope = await resolveWorktreeScope({ cwd: repo.root });
+    expect(newScope.scope).not.toBe(oldScope);
+    const migrated = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: newScope.scope,
+      runId: run.runId,
+    });
+    expect(migrated?.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
+    const newOp = await uiOpRecord({ root: repo.root, scope: newScope.scope, runId: run.runId, opId: 'op-scope-migrate' });
+    expect(newOp?.status).toBe('completed');
+    expect(newOp?.revBefore).toBe(run.rev);
+    expect(newOp?.revAfter).toBe(run.rev + 1);
+    expect(newOp?.result?.rev).toBe(run.rev + 1);
+    expect(newOp?.result?.scope).toBe(newScope.scope);
+    const oldOp = await uiOpRecord({ root: repo.root, scope: oldScope, runId: run.runId, opId: 'op-scope-migrate' });
+    expect(oldOp).toBeNull();
+  });
+
+  it('replays a migrated branch op from the child scope without creating another branch', async () => {
+    const repo = await makeUiRepo();
+    const sha = await writeSpec(repo.root);
+    await commitSpec(repo.root, 'docs/specs/order-export.md');
+    const head = await git(repo.root, ['rev-parse', 'HEAD']);
+    const run = await seedRun(repo.root, repo.scope.scope, {
+      specDigest: { path: 'docs/specs/order-export.md', sha256: sha },
+      approvalRef: `trusted:docs/specs/order-export.md@${sha}`,
+      baseSha: head,
+      expectedHead: head,
+      phase: 'stage1',
+      stage: 'stage-1-contract-tests',
+    });
+    const approval = makeApprovalResolver({
+      baseSha: head,
+      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
+    });
+    const first = await ensureUiDeliveryBranch({
+      cwd: repo.root,
+      stateDir: STATE_DIR,
+      runId: run.runId,
+      expectedRev: run.rev,
+      opId: 'op-scope-replay',
+      inputHash: opInput('prepare_tests', run.runId, run.rev),
+      resolveApproval: approval.resolveApproval,
+    });
+    const replay = await ensureUiDeliveryBranch({
+      cwd: repo.root,
+      stateDir: STATE_DIR,
+      runId: run.runId,
+      expectedRev: first.state.rev,
+      opId: 'op-scope-replay',
+      inputHash: opInput('prepare_tests', run.runId, run.rev),
+      resolveApproval: approval.resolveApproval,
+    });
+    expect(replay.replayed).toBe(true);
+    expect(replay.branchRef).toBe('refs/heads/deliver/order-export');
+    expect(replay.state.rev).toBe(first.state.rev);
+    expect((await listUiOps({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: first.state.branchBinding?.branchRef === 'refs/heads/deliver/order-export'
+        ? (await resolveWorktreeScope({ cwd: repo.root })).scope
+        : repo.scope.scope,
+      runId: run.runId,
+    })).length).toBe(1);
+  });
+
+  it('reconciles a pending op in the original scope after a branch-scope migration', async () => {
+    const repo = await makeUiRepo();
+    const sha = await writeSpec(repo.root);
+    await commitSpec(repo.root, 'docs/specs/order-export.md');
+    const head = await git(repo.root, ['rev-parse', 'HEAD']);
+    const oldScope = repo.scope.scope;
+    const run = await seedRun(repo.root, oldScope, {
+      specDigest: { path: 'docs/specs/order-export.md', sha256: sha },
+      approvalRef: `trusted:docs/specs/order-export.md@${sha}`,
+      baseSha: head,
+      expectedHead: head,
+      phase: 'stage1',
+      stage: 'stage-1-contract-tests',
+    });
+    const approval = makeApprovalResolver({
+      baseSha: head,
+      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
+    });
+    const lock = await acquireWorktreeLock({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      worktreeKey: repo.scope.worktreeKey,
+      scope: oldScope,
+    });
+    const { beginUiOp } = await import('../../src/ui/store.js');
+    await beginUiOp({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: oldScope,
+      runId: run.runId,
+      opId: 'op-scope-crash',
+      action: 'prepare_tests',
+      inputHash: opInput('prepare_tests', run.runId, run.rev),
+      expectedRev: run.rev,
+    });
+    await git(repo.root, ['checkout', '-q', '-b', 'deliver/order-export', head]);
+    await releaseWorktreeLock({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      worktreeKey: repo.scope.worktreeKey,
+      instance: lock.record.instance,
+    });
+    const recovered = await ensureUiDeliveryBranch({
+      cwd: repo.root,
+      stateDir: STATE_DIR,
+      runId: run.runId,
+      expectedRev: run.rev,
+      opId: 'op-scope-crash',
+      inputHash: opInput('prepare_tests', run.runId, run.rev),
+      resolveApproval: approval.resolveApproval,
+    });
+    expect(recovered.branchRef).toBe('refs/heads/deliver/order-export');
+    expect(recovered.state.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
+    const op = await uiOpRecord({ root: repo.root, scope: oldScope, runId: run.runId, opId: 'op-scope-crash' });
+    expect(op?.status).toBe('completed');
+    expect(op?.result?.rev).toBe(run.rev + 1);
+    expect(op?.result?.scope).toBe(oldScope);
+  });
+});
+
+
+
+async function uiOpRecord(input: {
+  root: string;
+  scope: string;
+  runId: string;
+  opId: string;
+}) {
+  return loadUiOpRecord({
+    repoRoot: input.root,
+    stateDir: STATE_DIR,
+    scope: input.scope,
+    runId: input.runId,
+    opId: input.opId,
+  }).catch(() => null);
+}

@@ -1,7 +1,9 @@
+import path from 'node:path';
 import { NodeCommandRunner } from '../core/exec.js';
+import { atomicWriteJson, readFileIfExists, removeFileIfExists, resolveSafeDirPath } from './store-atomic.js';
 import { UiProtocolError } from './protocol.js';
 import { assertFreshUiRun } from './resolve.js';
-import { resolveCurrentBranchRef, resolveWorktreeScope } from './scope.js';
+import { resolveCurrentBranchRef, resolveWorktreeScope, uiOpFilePath, uiScopeDir, type WorktreeScope } from './scope.js';
 import {
   acquireWorktreeLock,
   beginUiOp,
@@ -10,6 +12,7 @@ import {
   loadUiOpRecord,
   loadUiRunState,
   releaseWorktreeLock,
+  saveUiRunState,
 } from './store.js';
 import {
   assertBindablePhase,
@@ -33,7 +36,7 @@ export type {
 } from './branch-ops.js';
 
 async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchResult> {
-  const { root, stateDir, scope, run, options, runner } = input;
+  const { root, stateDir, scope, opScopeId, run, options, runner } = input;
   const currentRef = await resolveCurrentBranchRef(root, runner);
   const existingBinding = run.branchBinding;
   if (existingBinding) {
@@ -44,11 +47,19 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
         details: { recorded: existingBinding.branchRef, current: currentRef },
       });
     }
-    return {
-      state: run,
+    const target = {
       branchRef: existingBinding.branchRef,
       sourceRef: existingBinding.sourceRef ?? existingBinding.branchRef,
       startHead: existingBinding.startHead ?? '',
+      created: false,
+    };
+    return {
+      state: run,
+      scope: scope.scope,
+      envelope: bindingEnvelope(run, scope, run.rev, target, existingBinding.opId ?? options.opId),
+      branchRef: target.branchRef,
+      sourceRef: target.sourceRef,
+      startHead: target.startHead,
       created: false,
       replayed: false,
     };
@@ -74,7 +85,7 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
   const op = await beginUiOp({
     repoRoot: root,
     stateDir,
-    scope: scope.scope,
+    scope: opScopeId,
     runId: run.runId,
     opId: options.opId,
     action: 'prepare_tests',
@@ -82,9 +93,12 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
     expectedRev: options.expectedRev,
   });
   if (op.kind !== 'started') {
-    return op.kind === 'replay' ? replayResult(input, 'replay') : reconcilePending(input);
+    return op.kind === 'replay'
+      ? replayResult(input, 'replay', options.opId, op.record.revBefore + 1)
+      : reconcilePending(input);
   }
 
+  let effectiveOpScope = opScopeId;
   if (target.created) {
     const name = target.branchRef.replace(/^refs\/heads\//, '');
     const switched = await git(runner, root, ['checkout', '-q', '-b', name, target.startHead]);
@@ -94,26 +108,99 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
         stderr: switched.stderr.trim(),
       });
     }
+    const newScope = await resolveWorktreeScope({ cwd: root, commandRunner: runner });
+    effectiveOpScope = newScope.scope;
+    if (newScope.scope !== opScopeId) {
+      await migrateRunToScope(input, newScope.scope, newScope, target);
+    }
   }
+  const commitScope = effectiveOpScope === opScopeId ? opScopeId : effectiveOpScope;
   const committed = await commitUiOpState({
     repoRoot: root,
     stateDir,
-    scope: scope.scope,
+    scope: commitScope,
     runId: run.runId,
     opId: options.opId,
     inputHash: options.inputHash,
     expectedRev: options.expectedRev,
-    result: bindingEnvelope(run, scope, target, options.opId),
+    result: bindingEnvelope(
+      run,
+      { ...scope, scope: commitScope },
+      options.expectedRev + 1,
+      target,
+      options.opId,
+    ),
     nextState: boundState(run, target, options.opId),
   });
   return {
     state: committed.state,
+    scope: commitScope,
+    envelope: bindingEnvelope(committed.state, scope, committed.state.rev, target, options.opId),
     branchRef: target.branchRef,
     sourceRef: target.sourceRef,
     startHead: target.startHead,
     created: target.created,
     replayed: false,
   };
+}
+
+async function migrateRunToScope(
+  input: BindingInput,
+  newScopeId: string,
+  newScope: { scope: string; worktreeKey: string; branchRef: string; generation: number; identity: WorktreeScope['identity'] },
+  target: { branchRef: string; sourceRef: string; startHead: string; created: boolean },
+): Promise<void> {
+  const { root, stateDir, scope, run } = input;
+  const newScopeDir = uiScopeDir(root, stateDir, newScopeId);
+  await resolveSafeDirPath(root, newScopeDir, { create: true, label: 'ui scope directory' });
+  const newRunPath = path.join(newScopeDir, `${run.runId}.json`);
+  const now = new Date().toISOString();
+  const migratedState = {
+    ...boundState(run, target, input.options.opId),
+    protocolVersion: 'ui-v1',
+    rev: run.rev,
+    updatedAt: now,
+  };
+  await atomicWriteJson(newRunPath, migratedState, { rootDir: root, label: 'ui run record' });
+  // seal the old scope run
+  const oldState = await loadUiRunState({
+    repoRoot: root,
+    stateDir,
+    scope: scope.scope,
+    runId: run.runId,
+  });
+  if (oldState && oldState.phase !== 'stale') {
+    await saveUiRunState({
+      repoRoot: root,
+      stateDir,
+      scope: scope.scope,
+      runId: run.runId,
+      expectedRev: oldState.rev,
+      now,
+      state: {
+        ...oldState,
+        phase: 'stale',
+        status: 'failed',
+        invalidation: [
+          ...oldState.invalidation,
+          `branch migration sealed old scope ${scope.scope} for ${target.branchRef}`,
+        ],
+        receiptRefs: [],
+        autoSelectable: false,
+        updatedAt: now,
+      },
+    });
+  }
+  // Rewrite the op journal identity into the child scope before moving it. The pending op was
+  // begun in the old scope; the migrated result must be in the branch scope with matching rev.
+  const oldOpPath = uiOpFilePath(root, stateDir, scope.scope, run.runId, input.options.opId);
+  const newOpPath = uiOpFilePath(root, stateDir, newScopeId, run.runId, input.options.opId);
+  const opRaw = await readFileIfExists(oldOpPath, { rootDir: root, label: 'ui op record' });
+  if (opRaw !== null) {
+    const updatedOp = { ...JSON.parse(opRaw), scope: newScopeId };
+    await atomicWriteJson(newOpPath, updatedOp, { rootDir: root, label: 'ui op record' });
+    await removeFileIfExists(oldOpPath, { rootDir: root, label: 'ui op record' });
+  }
 }
 
 /** One-time delivery branch creation/binding under the worktree lock, with op replay/reconciliation. */
@@ -162,25 +249,43 @@ export async function ensureUiDeliveryBranch(
             opId: options.opId,
           }).catch(() => null)
         : null;
+    const replayInput: BindingInput = {
+      runner,
+      root,
+      stateDir,
+      scope,
+      opScopeId: found.scopeId,
+      run: existing,
+      options,
+      branchPrefix: 'deliver/',
+    };
+    if (existingOp && existingOp.inputHash !== options.inputHash) {
+      throw new UiProtocolError(`Op ${options.opId} was already used with different input`, {
+        reasonCode: 'OP_INPUT_MISMATCH',
+        exitCode: 2,
+        details: { opId: options.opId, existingInputHash: existingOp.inputHash },
+      });
+    }
     if (existingOp) {
-      if (existingOp.inputHash !== options.inputHash) {
-        throw new UiProtocolError(`Op ${options.opId} was already used with different input`, {
-          reasonCode: 'OP_INPUT_MISMATCH',
-          exitCode: 2,
-          details: { opId: options.opId, existingInputHash: existingOp.inputHash },
-        });
+      if (
+        existingOp.status === 'completed' &&
+        existingOp.revBefore !== options.expectedRev - 1
+      ) {
+        throw new UiProtocolError(
+          `Op ${options.opId} revBefore ${existingOp.revBefore} does not match expectedRev ${options.expectedRev}`,
+          {
+            reasonCode: 'STALE_REV',
+            exitCode: 2,
+            details: {
+              opId: options.opId,
+              revBefore: existingOp.revBefore,
+              expectedRev: options.expectedRev,
+            },
+          },
+        );
       }
-      const replayInput: BindingInput = {
-        runner,
-        root,
-        stateDir,
-        scope,
-        run: existing,
-        options,
-        branchPrefix: 'deliver/',
-      };
       return existingOp.status === 'completed'
-        ? replayResult(replayInput, 'replay')
+        ? replayResult(replayInput, 'replay', options.opId, existingOp.revBefore + 1)
         : reconcilePending(replayInput);
     }
     const run = existing;
@@ -206,6 +311,7 @@ export async function ensureUiDeliveryBranch(
       root,
       stateDir,
       scope,
+      opScopeId: found.scopeId,
       run,
       options,
       branchPrefix: approval.config.runner.branchPrefix,

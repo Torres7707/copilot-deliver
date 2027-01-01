@@ -10,11 +10,11 @@ import { runSpecPath, uiTrustForOrigin } from './resolve.js';
 import {
   assertBranchRef,
   resolveCurrentBranchRef,
-  resolveWorktreeScope,
   type WorktreeScope,
 } from './scope.js';
 import {
   commitUiOpState,
+  loadUiOpRecord,
   loadUiRunState,
   reconcileUiOp,
 } from './store.js';
@@ -29,6 +29,7 @@ export interface BindingInput {
   root: string;
   stateDir: string;
   scope: WorktreeScope;
+  opScopeId: string;
   run: UiRunState;
   options: EnsureUiDeliveryBranchOptions;
   branchPrefix: string;
@@ -51,7 +52,11 @@ export async function git(runner: CommandRunner, cwd: string, args: string[]): P
   return runner.run('git', args, { cwd });
 }
 
-export async function revParse(runner: CommandRunner, cwd: string, ref: string): Promise<string | null> {
+export async function revParse(
+  runner: CommandRunner,
+  cwd: string,
+  ref: string,
+): Promise<string | null> {
   const result = await git(runner, cwd, ['rev-parse', '--verify', '--quiet', ref]);
   if (result.exitCode !== 0) {
     return null;
@@ -90,6 +95,8 @@ export interface EnsureUiDeliveryBranchOptions extends UiResolutionCommonOptions
 
 export interface EnsureUiDeliveryBranchResult {
   state: UiRunState;
+  scope: string;
+  envelope: UiEnvelope;
   branchRef: string;
   sourceRef: string;
   startHead: string;
@@ -127,7 +134,10 @@ export async function resolveTargetBranch(
 ): Promise<TargetBranch> {
   const head = await revParse(runner, root, 'HEAD');
   if (!head) {
-    throw new UiProtocolError('Unable to resolve HEAD', { reasonCode: 'DETACHED_HEAD', exitCode: 2 });
+    throw new UiProtocolError('Unable to resolve HEAD', {
+      reasonCode: 'DETACHED_HEAD',
+      exitCode: 2,
+    });
   }
   const currentRef = await resolveCurrentBranchRef(root, runner);
   const currentName = currentRef.replace(/^refs\/heads\//, '');
@@ -170,10 +180,16 @@ export function boundState(run: UiRunState, target: TargetBranch, opId: string):
   };
 }
 
-export function bindingEnvelope(run: UiRunState, scope: WorktreeScope, target: TargetBranch, opId: string): UiEnvelope {
+export function bindingEnvelope(
+  run: UiRunState,
+  scope: WorktreeScope,
+  rev: number,
+  target: TargetBranch,
+  opId: string,
+): UiEnvelope {
   return buildUiEnvelope({
     runId: run.runId,
-    rev: run.rev,
+    rev,
     scope: scope.scope,
     phase: run.phase,
     nextAction: null,
@@ -235,29 +251,60 @@ export async function findBoundRun(
   return found?.run ?? null;
 }
 
+async function loadOpRecord(
+  input: BindingInput,
+  opId: string,
+) {
+  return loadUiOpRecord({
+    repoRoot: input.root,
+    stateDir: input.stateDir,
+    scope: input.opScopeId,
+    runId: input.run.runId,
+    opId,
+  }).catch(() => null);
+}
+
 export async function replayResult(
   input: BindingInput,
   kind: 'replay' | 'recovered',
+  opId: string,
+  rev: number,
 ): Promise<EnsureUiDeliveryBranchResult> {
-  const state =
+  const observedState =
+    (await loadUiRunState({
+      repoRoot: input.root,
+      stateDir: input.stateDir,
+      scope: input.opScopeId,
+      runId: input.run.runId,
+    }).catch(() => null)) ??
     (await loadUiRunState({
       repoRoot: input.root,
       stateDir: input.stateDir,
       scope: input.scope.scope,
       runId: input.run.runId,
-    }).catch(() => null)) ?? (await findBoundRun(input.root, input.stateDir, input.run.runId));
-  const binding = state?.branchBinding;
-  if (!state || !binding) {
+    }).catch(() => null)) ??
+    (await findBoundRun(input.root, input.stateDir, input.run.runId));
+  const binding = observedState?.branchBinding;
+  if (!observedState || !binding) {
     throw new UiProtocolError('Replayed branch op has no recorded binding', {
       reasonCode: 'INVALID_STATE',
       exitCode: 1,
     });
   }
-  return {
-    state,
+  const target: TargetBranch = {
     branchRef: binding.branchRef,
     sourceRef: binding.sourceRef ?? binding.branchRef,
     startHead: binding.startHead ?? '',
+    created: kind === 'recovered',
+  };
+  const envelope = bindingEnvelope(observedState, input.scope, rev, target, opId);
+  return {
+    state: observedState,
+    scope: input.opScopeId,
+    envelope,
+    branchRef: binding.branchRef,
+    sourceRef: target.sourceRef,
+    startHead: target.startHead,
     created: kind === 'recovered',
     replayed: true,
   };
@@ -267,33 +314,38 @@ export async function reconcilePending(input: BindingInput): Promise<EnsureUiDel
   const { root, stateDir, options } = input;
   const currentRef = await resolveCurrentBranchRef(root, input.runner);
   const currentHead = await revParse(input.runner, root, 'HEAD');
-  const currentScope = await resolveWorktreeScope({ cwd: root, commandRunner: input.runner });
   const existing =
+    (await loadUiRunState({
+      repoRoot: root,
+      stateDir,
+      scope: input.opScopeId,
+      runId: input.run.runId,
+    }).catch(() => null)) ??
     (await loadUiRunState({
       repoRoot: root,
       stateDir,
       scope: input.scope.scope,
       runId: input.run.runId,
-    })) ?? (await findBoundRun(root, stateDir, input.run.runId));
+    }).catch(() => null)) ??
+    (await findBoundRun(root, stateDir, input.run.runId));
   if (!existing) {
     throw new UiProtocolError(`Unknown ui run: ${input.run.runId}`, {
       reasonCode: 'UNKNOWN_RUN',
       exitCode: 1,
     });
   }
-  const opScope =
-    (await loadUiRunState({
-      repoRoot: root,
-      stateDir,
-      scope: input.scope.scope,
-      runId: input.run.runId,
-    }).catch(() => null)) !== null
-      ? input.scope.scope
-      : (await findRunAcrossScopes(root, stateDir, input.run.runId))?.scopeId ?? input.scope.scope;
+  const opRecord = await loadOpRecord(input, options.opId);
+  if (!opRecord) {
+    throw new UiProtocolError(`Unknown ui op: ${options.opId}`, {
+      reasonCode: 'UNKNOWN_OP',
+      exitCode: 1,
+    });
+  }
+  const expectedRev = opRecord.revBefore + 1;
   const result = await reconcileUiOp({
     repoRoot: root,
     stateDir,
-    scope: opScope,
+    scope: input.opScopeId,
     runId: input.run.runId,
     opId: options.opId,
     inputHash: options.inputHash,
@@ -323,25 +375,41 @@ export async function reconcilePending(input: BindingInput): Promise<EnsureUiDel
         startHead: existing.branchBinding?.startHead ?? currentHead ?? '',
         created: !BASELINE_BRANCHES.has(effectiveName),
       };
+      const appliedScope = { ...input.scope, scope: input.opScopeId };
       const committed = await commitUiOpState({
         repoRoot: root,
         stateDir,
-        scope: opScope,
+        scope: input.opScopeId,
         runId: existing.runId,
         opId: options.opId,
         inputHash: options.inputHash,
-        expectedRev: existing.rev,
-        result: bindingEnvelope(existing, currentScope, target, options.opId),
+        expectedRev: opRecord.revBefore,
+        result: bindingEnvelope(existing, appliedScope, expectedRev, target, options.opId),
         nextState: boundState(existing, target, options.opId),
       });
       return {
         outcome: 'applied',
-        result: bindingEnvelope(committed.state, currentScope, target, options.opId),
+        result: bindingEnvelope(
+          committed.state,
+          { ...input.scope, scope: input.opScopeId },
+          expectedRev,
+          target,
+          options.opId,
+        ),
         revAfter: committed.state.rev,
       };
     },
   });
-  return replayResult(input, result.kind === 'recovered' ? 'recovered' : 'replay');
+  const terminalRev =
+    result.kind === 'recovered' && result.record.result?.rev !== undefined
+      ? result.record.result.rev
+      : expectedRev;
+  return replayResult(
+    input,
+    result.kind === 'recovered' ? 'recovered' : 'replay',
+    options.opId,
+    terminalRev,
+  );
 }
 
 export function isForeignChange(line: string, run: UiRunState, target: TargetBranch): boolean {
@@ -368,4 +436,3 @@ export function isForeignChange(line: string, run: UiRunState, target: TargetBra
     );
   });
 }
-
