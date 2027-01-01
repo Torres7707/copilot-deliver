@@ -11,6 +11,8 @@
 
 ## 2. 运行命令
 
+> 说明：本节的探针脚本、临时样本仓库、VS Code profile、hook 捕获和官方文档留存在当时均放在忽略目录 `.copilot-deliver/p0-approval/` 与 `.copilot-deliver/u|x/`，**未随文档分发**，因此下列命令不能直接从仓库运行。它们只是当时本机实验的命令记录；复验前需自行在忽略区重建等价的样本、hook 与探针，并**同时隔离 `HOME` 和 `COPILOT_HOME`（或使用干净 OS 账户）**。下面 VS Code 命令仅使用 `--user-data-dir`/`--extensions-dir` 属于**不完整隔离**，当时仍发现默认 Copilot home 会话元数据与共享存储，不能当作推荐步骤；真机复验必须按 §3.2/§7 完成隔离。
+
 ```sh
 git rev-parse HEAD origin/main
 pnpm install --offline --frozen-lockfile && pnpm build
@@ -24,7 +26,12 @@ node .copilot-deliver/p0-approval/approval-probe.mjs "$PWD/.copilot-deliver/p0-a
 "/Applications/Visual Studio Code.app/Contents/MacOS/Code" --user-data-dir "$PWD/.copilot-deliver/u" --extensions-dir "$PWD/.copilot-deliver/x" --new-window --skip-welcome --skip-release-notes --disable-telemetry --disable-crash-reporter --disable-updates --disable-workspace-trust "$PWD/.copilot-deliver/p0-approval/sample-vscode"
 ```
 
-官方文档于 2027-01-01 获取并留存文本（忽略区）：VS Code Agent Hooks、Custom Agents、Approvals and Permissions，GitHub Copilot hooks reference。
+官方文档于 2027-01-01 获取并留存文本（忽略区）：
+
+- VS Code Agent Hooks：<https://code.visualstudio.com/docs/agent-customization/hooks>
+- VS Code Custom Agents：<https://code.visualstudio.com/docs/agent-customization/custom-agents>
+- VS Code Approvals and Permissions：<https://code.visualstudio.com/docs/agents/run/approvals>
+- GitHub Copilot hooks reference：<https://docs.github.com/en/copilot/reference/hooks-reference>
 
 ## 3. 观察
 

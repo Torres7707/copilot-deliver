@@ -54,14 +54,35 @@ pnpm exec playwright test tests/e2e/p3-export-probe.spec.ts --project=desktop
 ./node_modules/.bin/copilot-deliver evidence --spec docs/specs/order-export.md --json
 ```
 
-独立最小 fixture 验证（无 demo 依赖，内容见 `docs/v0.2.0/experiments/p3-fixtures/`）：
+独立最小 fixture 复验（无 demo 依赖；两个 fixture 文件随文档分发在 `docs/v0.2.0/experiments/p3-fixtures/`，实验时的 `.copilot-deliver/p3-lab/` 本身不随仓库分发）：
+
+前提：
+
+- 本仓库已构建 CLI：在仓库根执行 `pnpm install --offline --frozen-lockfile && pnpm build`，或已有 `dist/bin/copilot-deliver.js`。
+- 在忽略区新建临时 Git 仓库并至少提交一次：`evidence` 需从 Git 解析 HEAD，`evidence --check` 会核对 manifest 中的 commit。
+- 该报告故意只有旧字段、无任何截图/axe，用来复现 0.1.2 的假绿；`ok:true` 不代表 fixture 规格真正被验收。
 
 ```sh
-# 在忽略区建立临时 Git 仓库，复制 fixture-export.md 到 docs/specs/、playwright-raw-old.json 到仓库根
-# 并写入一个 evidence.requireAxe=true、viewports=[1440x900,390x844] 的最小配置后：
-node <本仓库>/dist/bin/copilot-deliver.js evidence --spec docs/specs/fixture-export.md --playwright-report playwright-raw-old.json --json
-node <本仓库>/dist/bin/copilot-deliver.js evidence --check --spec docs/specs/fixture-export.md --json
+REPO="$(pwd)"
+LAB="$REPO/.copilot-deliver/p3-fixture-check"
+mkdir -p "$LAB/docs/specs"
+cp docs/v0.2.0/experiments/p3-fixtures/fixture-export.md "$LAB/docs/specs/fixture-export.md"
+cp docs/v0.2.0/experiments/p3-fixtures/playwright-raw-old.json "$LAB/playwright-raw-old.json"
+cat > "$LAB/.copilot-deliver.json" <<'JSON'
+{
+  "version": 1,
+  "evidence": {
+    "requireAxe": true,
+    "viewports": ["1440x900", "390x844"]
+  }
+}
+JSON
+( cd "$LAB" && git init -q && git add -A && git commit -qm 'p3 fixture baseline' )
+( cd "$LAB" && node "$REPO/dist/bin/copilot-deliver.js" evidence --spec docs/specs/fixture-export.md --playwright-report playwright-raw-old.json --json )
+( cd "$LAB" && node "$REPO/dist/bin/copilot-deliver.js" evidence --check --spec docs/specs/fixture-export.md --json )
 ```
+
+预期复验结果：第一条退出 0，`ok:true`、`summary {total:2, verified:2, failed:0, unverified:0}`（AC-1/AC-2 均被旧报告中的标题/AC 号命中）；第二条退出 0，`ok:true`、`commitMatches:true`。尽管配置要求 `requireAxe:true` 与双视口，报告没有任何截图和 axe，仍被判通过；这正是 P3 要复现的缺口。
 
 本仓库自身测试：`pnpm test` 首次 341/342 通过，`tests/hooks/hooks-shell-readonly.test.ts` 的 jq 测试在 5s 超时（与 evidence 无关）；该用例加 `--testTimeout=20000` 单独重跑通过。`pnpm vitest run tests/evidence tests/cli` 70/70 通过。
 
