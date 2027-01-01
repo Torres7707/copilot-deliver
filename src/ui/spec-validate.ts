@@ -318,6 +318,97 @@ function collectCriteriaIssues(
   }
 }
 
+interface UiSection {
+  level: number;
+  heading: string;
+  body: string[];
+}
+
+const FROZEN_CONTRACT_HEADINGS: ReadonlySet<string> = new Set([
+  'frozen contract', 'contract', 'api contract', 'schema contract', 'interface contract',
+  'frozen api contract', 'frozen schema contract', 'frozen interface contract',
+  '冻结契约', '冻结的契约', '接口契约', '冻结接口契约', '冻结的接口契约', '契约',
+]);
+const OUT_OF_SCOPE_HEADINGS: ReadonlySet<string> = new Set([
+  'out of scope', 'out-of-scope', 'non-goal', 'non-goals', 'non goals',
+  '范围外', '范围外（明确不做什么）', '范围之外', '不在范围内', '非目标',
+]);
+const FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
+const LIST_ITEM_PATTERN = /^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$/;
+const VISIBLE_TEXT_PATTERN = /[A-Za-z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
+function normalizeUiHeading(heading: string): string {
+  return heading
+    .replace(/[*`_]/g, '')
+    .replace(/[:：]\s*$/, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function extractUiSections(lines: string[]): UiSection[] {
+  const sections: UiSection[] = [];
+  let current: UiSection | null = null;
+  let fence = '';
+  for (const line of lines) {
+    const fenceMatch = FENCE_PATTERN.exec(line);
+    if (fence.length > 0) {
+      if (fenceMatch && fenceMatch[1]?.[0] === fence[0] && (fenceMatch[1]?.length ?? 0) >= fence.length) {
+        fence = '';
+      }
+      current?.body.push(line);
+      continue;
+    }
+    if (fenceMatch) {
+      fence = fenceMatch[1] ?? '';
+      current?.body.push(line);
+      continue;
+    }
+    const headingMatch = HEADING_PATTERN.exec(line);
+    if (headingMatch) {
+      if (current) sections.push(current);
+      current = {
+        level: (headingMatch[1] ?? '').length,
+        heading: normalizeUiHeading(headingMatch[2] ?? ''),
+        body: [],
+      };
+    } else {
+      current?.body.push(line);
+    }
+  }
+  if (current) sections.push(current);
+  return sections;
+}
+
+function visibleBodyLines(body: string[]): string[] {
+  return body
+    .join('\n')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0 || /^[-*_=]{3,}$/.test(trimmed) || FENCE_PATTERN.test(trimmed)) {
+        return '';
+      }
+      return trimmed.replace(/^\s*(?:[-*+]|\d+\.)\s+/, '').replace(/^>\s*/, '').trim();
+    })
+    .filter((line) => line.length > 0 && VISIBLE_TEXT_PATTERN.test(line));
+}
+
+function findStrictSection(sections: UiSection[], headings: ReadonlySet<string>): UiSection | null {
+  return sections.find((section) => section.level >= 2 && headings.has(section.heading)) ?? null;
+}
+
+function extractUiOutOfScopeItems(section: UiSection | null): string[] {
+  if (section === null) {
+    return [];
+  }
+  return section.body
+    .filter((line) => LIST_ITEM_PATTERN.test(line))
+    .flatMap((line) => visibleBodyLines([line]))
+    .filter((line) => VISIBLE_TEXT_PATTERN.test(line));
+}
+
 export function validateSpecDraft(
   input: string | Uint8Array,
   options: SpecValidationOptions = {},
@@ -356,16 +447,22 @@ export function validateSpecDraft(
   collectModeIssues(lines, issues);
   collectCriteriaIssues(parsed.acceptanceCriteria, issues, declaredEmptyIds);
 
-  if (parsed.contractSection.trim().length === 0) {
+  const uiSections = extractUiSections(lines);
+  const contractSection = findStrictSection(uiSections, FROZEN_CONTRACT_HEADINGS);
+  const contractText = contractSection?.body.join('\n').trim() ?? '';
+  if (contractSection === null || visibleBodyLines(contractSection.body).length === 0) {
     issues.push({
       code: 'MISSING_FROZEN_CONTRACT',
-      message: 'Spec must include a non-empty frozen contract section.',
+      message: 'Spec must include a non-empty independent frozen contract section.',
     });
   }
-  if (parsed.outOfScope.length === 0) {
+  const uiOutOfScope = extractUiOutOfScopeItems(
+    findStrictSection(uiSections, OUT_OF_SCOPE_HEADINGS),
+  );
+  if (uiOutOfScope.length === 0) {
     issues.push({
       code: 'MISSING_OUT_OF_SCOPE',
-      message: 'Spec must include at least one out-of-scope item.',
+      message: 'Spec must include an independent out-of-scope section with at least one item.',
     });
   }
 
@@ -381,8 +478,8 @@ export function validateSpecDraft(
       title: parsed.title,
       slug: parsed.slug,
       acceptanceCriteria: parsed.acceptanceCriteria,
-      outOfScope: parsed.outOfScope,
-      contractSection: parsed.contractSection,
+      outOfScope: uiOutOfScope,
+      contractSection: contractText,
       counts: { total: parsed.acceptanceCriteria.length, ui: uiCount, logic: logicCount },
     },
   };
