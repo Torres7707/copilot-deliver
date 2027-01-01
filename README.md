@@ -24,12 +24,14 @@ spec / issue
 Requires Node.js `>= 22` and Git.
 
 ```sh
-# Zero-install: initialize a target app
-npx copilot-deliver init --cwd /path/to/your-app
+# In your project directory: initialize it in place (recommended)
+cd /path/to/your-app
+npx copilot-deliver init
 
-# Or install globally
+# Or install globally and initialize
 npm install -g copilot-deliver
-copilot-deliver init --cwd /path/to/your-app --yes
+cd /path/to/your-app
+copilot-deliver init --yes
 
 # Or share a pinned project devDependency
 npm install -D copilot-deliver
@@ -42,7 +44,7 @@ For the latest unreleased `main`:
 pnpm add -D github:Torres7707/copilot-deliver
 ```
 
-`init` scaffolds the config, governance hooks, and VS Code agent assets. It does not install app dependencies or overwrite a custom `.vscode/settings.json`. Use `--dry-run` to preview. Run `copilot-deliver doctor` to see readiness for each mode; missing optional CLIs are reported without blocking UI mode.
+`--cwd` defaults to the current directory; pass it explicitly only when running from elsewhere. `init` scaffolds the config, governance hooks, and VS Code agent assets. It does not install app dependencies or overwrite a custom `.vscode/settings.json`. Use `--dry-run` to preview. Run `copilot-deliver doctor` to see readiness for each mode; missing optional CLIs are reported without blocking UI mode.
 
 ### Run Mode 1: VS Code Agent UI
 
