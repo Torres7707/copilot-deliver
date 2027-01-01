@@ -191,6 +191,7 @@ const MULTI_CHAR_PUNCT: readonly string[] = [
   '||',
   '??',
   '?.',
+  '++',
 ];
 
 const SINGLE_CHAR_PUNCT: ReadonlySet<string> = new Set([
@@ -491,6 +492,10 @@ class ReadOnlyNodeParser {
       if (!tok) {
         return false;
       }
+      if (tok.kind === 'ident' && tok.value === 'for') {
+        this.consume();
+        return this.parseForStatement(scope, allowReturn);
+      }
       if (tok.kind === 'ident' && (tok.value === 'const' || tok.value === 'let' || tok.value === 'var')) {
         this.consume();
         const nameTok = this.consume();
@@ -525,6 +530,118 @@ class ReadOnlyNodeParser {
       }
       const kind = this.parseExpression(scope);
       return kind === 'value' || kind === 'fs-promise-value';
+    } finally {
+      this.exit();
+    }
+  }
+
+  private parseForStatement(scope: Map<string, BindingKind>, allowReturn: boolean): boolean {
+    if (!this.matchPunct('(')) {
+      return false;
+    }
+    const keyword = this.peek();
+    if (!keyword || keyword.kind !== 'ident' || (keyword.value !== 'const' && keyword.value !== 'let')) {
+      return false;
+    }
+    const isConst = keyword.value === 'const';
+    this.consume();
+    const nameTok = this.consume();
+    if (!nameTok || nameTok.kind !== 'ident') {
+      return false;
+    }
+    if (RESERVED_BINDING_NAMES.has(nameTok.value) || scope.has(nameTok.value)) {
+      return false;
+    }
+    const name = nameTok.value;
+    const loopScope = new Map<string, BindingKind>(scope);
+
+    const separator = this.peek();
+    if (
+      separator &&
+      separator.kind === 'ident' &&
+      (separator.value === 'of' || separator.value === 'in')
+    ) {
+      this.consume();
+      const iterable = this.parseExpression(scope);
+      if (iterable !== 'value' || !this.matchPunct(')')) {
+        return false;
+      }
+      loopScope.set(name, 'value');
+      return this.parseLoopBody(loopScope, allowReturn);
+    }
+
+    if (isConst) {
+      return false;
+    }
+    if (!this.matchPunct('=')) {
+      return false;
+    }
+    if (this.parseExpression(scope) !== 'value') {
+      return false;
+    }
+    if (!this.matchPunct(';')) {
+      return false;
+    }
+    loopScope.set(name, 'value');
+    if (this.parseExpression(loopScope) !== 'value') {
+      return false;
+    }
+    if (!this.matchPunct(';')) {
+      return false;
+    }
+    const updateName = this.consume();
+    if (!updateName || updateName.kind !== 'ident' || updateName.value !== name) {
+      return false;
+    }
+    const updateOp = this.consume();
+    if (!updateOp || updateOp.kind !== 'punct' || updateOp.value !== '++') {
+      return false;
+    }
+    if (!this.matchPunct(')')) {
+      return false;
+    }
+    return this.parseLoopBody(loopScope, allowReturn);
+  }
+
+  private parseLoopBody(scope: Map<string, BindingKind>, allowReturn: boolean): boolean {
+    const next = this.peek();
+    if (next && next.kind === 'punct' && next.value === '{') {
+      return this.parseBlockStatement(scope, allowReturn);
+    }
+    return this.parseStatement(scope, allowReturn);
+  }
+
+  private parseBlockStatement(scope: Map<string, BindingKind>, allowReturn: boolean): boolean {
+    if (!this.enter()) {
+      return false;
+    }
+    try {
+      if (!this.matchPunct('{')) {
+        return false;
+      }
+      while (true) {
+        while (this.matchPunct(';')) {
+          // Ignore empty semicolons.
+        }
+        if (this.matchPunct('}')) {
+          return true;
+        }
+        const next = this.peek();
+        if (!next) {
+          return false;
+        }
+        if (next.kind === 'punct' && next.value === '{') {
+          if (!this.parseBlockStatement(scope, allowReturn)) {
+            return false;
+          }
+        } else if (!this.parseStatement(scope, allowReturn)) {
+          return false;
+        }
+        if (this.matchPunct(';')) {
+          continue;
+        }
+        return this.matchPunct('}');
+      }
     } finally {
       this.exit();
     }
@@ -721,7 +838,15 @@ class ReadOnlyNodeParser {
         }
         this.consume();
         const idx = this.consume();
-        if (!idx || idx.kind !== 'number' || !idx.isNonNegativeInt) {
+        if (!idx) {
+          return null;
+        }
+        const isLiteralIndex = idx.kind === 'number' && idx.isNonNegativeInt;
+        const isBoundIndex =
+          idx.kind === 'ident' &&
+          !RESERVED_BINDING_NAMES.has(idx.value) &&
+          scope.get(idx.value) === 'value';
+        if (!isLiteralIndex && !isBoundIndex) {
           return null;
         }
         if (!this.matchPunct(']')) {

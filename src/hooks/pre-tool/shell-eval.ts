@@ -1533,7 +1533,7 @@ async function evaluateMutatorAncestorGuard(
     if (!allowScriptWrapper) {
       const hint =
         dangerBase === 'node'
-          ? ' Only provably read-only inline "node -e/-p/--print" commands reading non-protected paths are allowed; put JSON parsing into a single read-only "node -e" call or use "copilot-deliver logs --json".'
+          ? ' Could not confirm this inline "node" command is read-only; only statically verifiable read-only "node -e/-p/--print" commands reading non-protected paths are allowed, or use "copilot-deliver logs --json".'
           : '';
       return toResult(
         'deny',
