@@ -573,11 +573,16 @@ export function extractSegmentPathCandidates(
   };
 
   for (const token of segment.tokens) {
-    addText(token.value);
+    // Heredoc bodies embedded in command substitutions are data: scan the masked candidate
+    // value so body text never becomes a protected-path candidate or pathspec.
+    addText(token.pathValue);
   }
   for (const redirect of segment.redirects) {
-    if (!redirect.isBenign && redirect.rawTarget) {
-      addText(redirect.rawTarget);
+    if (!redirect.isBenign) {
+      const target = redirect.pathCandidateTarget ?? redirect.rawTarget;
+      if (target) {
+        addText(target);
+      }
     }
   }
   return [...expanded];

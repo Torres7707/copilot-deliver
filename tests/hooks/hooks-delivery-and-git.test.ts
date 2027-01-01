@@ -619,6 +619,64 @@ describe('hooks', () => {
     }
   }, 20000);
 
+  it('runHookPreTool keeps commit heredoc message text out of protected-path matching while dangerous substitutions stay denied', async () => {
+    const repo = await createDeliveryRepoWithOriginMain();
+    await mkdir(path.join(repo, 'src'), { recursive: true });
+    await writeFile(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+
+    const allowedCommands = [
+      // GUI regression: standard multiline commit message built with a quoted heredoc.
+      `git add src/a.ts && git commit -m "$(cat <<'EOF'\nfeat(orders): add client-side sorting with persistent selection\n\nImplements docs/specs/order-sort.md: four-option sort control\nEOF\n)"`,
+      'git commit -m "single line message"',
+      `git commit -F - <<'EOF'\nmsg mentioning docs/specs/order-sort.md\nEOF`,
+      `git commit -m "$(cat <<'EOF'\nRefs docs/specs/order-sort.md, tests/e2e/, .github/hooks/ and schemas/order.yaml\nEOF\n)"`,
+      `git commit -m "$(cat <<'EOF'\nLiteral $(rm -rf /) text inside a quoted heredoc must not execute\nEOF\n)"`,
+      `git commit -m "$(cat <<'EOF'\nBody with unbalanced ) and it's apostrophe\nEOF\n)"`,
+    ];
+    for (const command of allowedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected allow for: ${command} (reason: ${res.reason})`).toBe('allow');
+      expect(res.exitCode, `expected exit 0 for: ${command}`).toBe(0);
+      expect(res.stderr, `expected empty stderr for: ${command}`).toBe('');
+    }
+
+    const deniedCommands = [
+      // Unquoted delimiter expands body substitutions at runtime: real command execution syntax.
+      `git commit -m "$(cat <<EOF\n$(rm -rf /)\nEOF\n)"`,
+      `git commit -m "docs/specs update $(node -e 'console.log(1)')"`,
+      `git commit -m "docs/specs update $(echo x > docs/specs/y.md)"`,
+      'git add docs/specs/order-export.md && git commit -m "ok"',
+      'git commit -m "ok" -- docs/specs/order-export.md',
+      'git commit --no-verify -m "ok"',
+      'git commit --all -m "ok"',
+      'git commit --pathspec-from-file=/tmp/list -m "ok"',
+      'cat .env',
+      'git push origin main',
+      'echo x > docs/specs/order-export.md',
+    ];
+    for (const command of deniedCommands) {
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected deny for: ${command} (reason: ${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected exit 2 for: ${command}`).toBe(2);
+      expect(res.stderr.length, `expected non-empty stderr for: ${command}`).toBeGreaterThan(0);
+    }
+  }, 20000);
+
+  it('parseGitCommitFlags keeps commit message text out of pathspecs', async () => {
+    const { parseGitCommitFlags } = await import('../../src/hooks/pre-tool/git-policy.js');
+    expect(parseGitCommitFlags(['-m', 'feat: docs/specs/order-sort.md']).pathspecs).toEqual([]);
+    expect(parseGitCommitFlags(['--message', 'docs/specs/order-sort.md']).pathspecs).toEqual([]);
+    expect(parseGitCommitFlags(['--message=docs/specs/order-sort.md']).pathspecs).toEqual([]);
+    expect(parseGitCommitFlags(['-F', '-']).pathspecs).toEqual([]);
+    expect(parseGitCommitFlags(['-m', 'msg', '--', 'docs/specs/order-export.md']).pathspecs).toEqual([
+      'docs/specs/order-export.md',
+    ]);
+    expect(parseGitCommitFlags(['--no-verify', '-m', 'msg']).hasNoVerify).toBe(true);
+    expect(parseGitCommitFlags(['--all', '-m', 'msg']).hasAll).toBe(true);
+    expect(parseGitCommitFlags(['--pathspec-from-file', '/tmp/list', '-m', 'msg']).hasPathspecFromFile).toBe(true);
+    expect(parseGitCommitFlags(['--pathspec-from-file=/tmp/list']).hasPathspecFromFile).toBe(true);
+  });
+
   it('runHookPreTool denies dry-run git add for non-e2e protected paths and keeps the .env redline intact', async () => {
     const repo = await createDeliveryRepoWithOriginMain();
 
