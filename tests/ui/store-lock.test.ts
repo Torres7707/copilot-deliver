@@ -15,8 +15,9 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { NodeCommandRunner } from '../../src/core/exec.js';
 import { UiProtocolError } from '../../src/ui/protocol.js';
-import { uiLockPath } from '../../src/ui/scope.js';
+import { resolveCanonicalGitDir, uiLockPath } from '../../src/ui/scope.js';
 import {
   WorktreeLockSchema,
   acquireWorktreeLock,
@@ -31,6 +32,15 @@ const OTHER_SCOPE = 's-ffffffffffffffff';
 const WORKTREE_KEY = 'w-0123456789abcdef';
 
 const tempDirs: string[] = [];
+const commandRunner = new NodeCommandRunner();
+
+async function runGit(cwd: string, args: string[]): Promise<string> {
+  const result = await commandRunner.run('git', args, { cwd });
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${result.stderr || result.stdout}`);
+  }
+  return result.stdout.trim();
+}
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
@@ -45,7 +55,12 @@ async function makeTempDir(): Promise<string> {
   const raw = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-ui-store-lock-'));
   const dir = await realpath(raw);
   tempDirs.push(dir);
+  await runGit(dir, ['init', '-q', '-b', 'main']);
   return dir;
+}
+
+async function lockPathForRepo(repoRoot: string): Promise<string> {
+  return uiLockPath(await resolveCanonicalGitDir(repoRoot));
 }
 
 async function makeOutsideDir(): Promise<string> {
@@ -94,7 +109,7 @@ async function expectUiError(
 }
 
 describe('whole-worktree lock and lease', () => {
-  it('acquires an exclusive lock keyed by worktreeKey across scopes', async () => {
+  it('acquires an exclusive lock at the fixed gitDir path across scopes', async () => {
     const repo = await makeTempDir();
     const acquired = await acquireWorktreeLock({
       repoRoot: repo,
@@ -104,7 +119,7 @@ describe('whole-worktree lock and lease', () => {
       ttlMs: 5000,
       now: 1_000_000,
     });
-    expect(acquired.path).toBe(uiLockPath(repo, STATE_DIR, WORKTREE_KEY));
+    expect(acquired.path).toBe(await lockPathForRepo(repo));
     const raw = JSON.parse(await readFile(acquired.path, 'utf8')) as unknown;
     expect(WorktreeLockSchema.safeParse(raw).success).toBe(true);
     expect(acquired.record.host).toBe(os.hostname());
@@ -269,7 +284,7 @@ describe('whole-worktree lock and lease', () => {
       now: 1_003_000,
     });
     expect(second.record.instance).not.toBe(first.record.instance);
-    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockPath = await lockPathForRepo(repo);
     const afterTakeover = await readFile(lockPath, 'utf8');
 
     await expectUiError(
@@ -366,7 +381,7 @@ describe('whole-worktree lock and lease', () => {
       ttlMs: 1000,
       now: 1_000_000,
     });
-    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockPath = await lockPathForRepo(repo);
     const guardPath = `${lockPath}.takeover`;
     await writeFile(guardPath, '{corrupt', 'utf8');
     const oldTime = new Date(Date.now() - 120_000);
@@ -392,7 +407,7 @@ describe('whole-worktree lock and lease', () => {
       ttlMs: 1000,
       now: 1_000_000,
     });
-    const lockPath2 = uiLockPath(repo2, STATE_DIR, WORKTREE_KEY);
+    const lockPath2 = await lockPathForRepo(repo2);
     const guardPath2 = `${lockPath2}.takeover`;
     await writeFile(
       guardPath2,
@@ -448,7 +463,7 @@ describe('whole-worktree lock and lease', () => {
     if (!winner) {
       throw new Error('missing fresh lock winner');
     }
-    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockPath = await lockPathForRepo(repo);
     const lockDir = path.dirname(lockPath);
     expect((await readdir(lockDir)).filter((name) => name.includes('.takeover'))).toEqual([]);
     expect(
@@ -501,7 +516,7 @@ describe('whole-worktree lock and lease', () => {
 
   it('fails closed on corrupt lock files', async () => {
     const repo = await makeTempDir();
-    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockPath = await lockPathForRepo(repo);
     await mkdir(path.dirname(lockPath), { recursive: true });
     await writeFile(lockPath, '{corrupt', 'utf8');
     await expectUiError(
@@ -527,7 +542,7 @@ describe('whole-worktree lock and lease', () => {
   it('rejects symlinked lock directories and lock files without writing outside', async () => {
     const repo = await makeTempDir();
     const outside = await makeOutsideDir();
-    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockPath = await lockPathForRepo(repo);
     const lockDir = path.dirname(lockPath);
     await mkdir(path.dirname(lockDir), { recursive: true });
     await symlink(outside, lockDir);
@@ -545,7 +560,7 @@ describe('whole-worktree lock and lease', () => {
 
     const repo2 = await makeTempDir();
     const outside2 = await makeOutsideDir();
-    const lockPath2 = uiLockPath(repo2, STATE_DIR, WORKTREE_KEY);
+    const lockPath2 = await lockPathForRepo(repo2);
     await mkdir(path.dirname(lockPath2), { recursive: true });
     await symlink(path.join(outside2, 'lock-target.json'), lockPath2);
     await expectUiError(
@@ -559,12 +574,28 @@ describe('whole-worktree lock and lease', () => {
       2,
     );
     expect(await readdir(outside2)).toEqual([]);
+
+    const repo3 = await makeTempDir();
+    const outside3 = await makeOutsideDir();
+    const gitDir3 = await resolveCanonicalGitDir(repo3);
+    await symlink(outside3, path.join(gitDir3, 'copilot-deliver'));
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo3,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        now: 1_000_000,
+      }),
+      'STATE_DIR_SYMLINK',
+      2,
+    );
+    expect(await readdir(outside3)).toEqual([]);
   });
 
   it('rejects hardlinked lock files and creates owner-only lock files', async () => {
     const repo = await makeTempDir();
     const outside = await makeOutsideDir();
-    const lockPath = uiLockPath(repo, STATE_DIR, WORKTREE_KEY);
+    const lockPath = await lockPathForRepo(repo);
     await mkdir(path.dirname(lockPath), { recursive: true });
     const outsideLock = path.join(outside, 'lock.json');
     await writeFile(

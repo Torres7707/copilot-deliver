@@ -183,8 +183,11 @@ describe('worktreeKey and scope identity', () => {
     expect(worktreeScope.identity.gitDir).not.toBe(rootScope.identity.gitDir);
     expect(worktreeScope.identity.worktreeRoot).not.toBe(rootScope.identity.worktreeRoot);
     expect(worktreeScope.worktreeKey).not.toBe(rootScope.worktreeKey);
-    expect(uiLockPath(repo, '.copilot-deliver/state', worktreeScope.worktreeKey)).not.toBe(
-      uiLockPath(repo, '.copilot-deliver/state', rootScope.worktreeKey),
+    expect(uiLockPath(worktreeScope.identity.gitDir)).toBe(
+      path.join(worktreeScope.identity.gitDir, 'copilot-deliver', 'ui-v1', 'worktree.lock'),
+    );
+    expect(uiLockPath(worktreeScope.identity.gitDir)).not.toBe(
+      uiLockPath(rootScope.identity.gitDir),
     );
   });
 
@@ -270,7 +273,7 @@ describe('ui-v1 paths', () => {
   const stateDir = '.copilot-deliver/state';
   const evidenceDir = '.copilot-deliver/evidence';
   const scope = 's-0123456789abcdef';
-  const worktreeKey = 'w-0123456789abcdef';
+  const gitDir = path.resolve('/repo/.git');
   const runId = 'run-01J';
   const opId = 'op-123';
 
@@ -287,8 +290,11 @@ describe('ui-v1 paths', () => {
     expect(uiOpFilePath(repoRoot, stateDir, scope, runId, opId)).toBe(
       path.join(stateRoot, scope, runId, 'ops', `${opId}.json`),
     );
-    expect(uiLockPath(repoRoot, stateDir, worktreeKey)).toBe(
-      path.join(stateRoot, 'locks', `${worktreeKey}.json`),
+    expect(uiLockPath(gitDir)).toBe(
+      path.join(gitDir, 'copilot-deliver', 'ui-v1', 'worktree.lock'),
+    );
+    expect(uiLockPath(repoRoot)).toBe(
+      path.join(repoRoot, 'copilot-deliver', 'ui-v1', 'worktree.lock'),
     );
     expect(uiDraftDir(repoRoot, stateDir, 'draft-1')).toBe(
       path.join(stateRoot, 'drafts', 'draft-1'),
@@ -338,7 +344,6 @@ describe('ui-v1 paths', () => {
     expect(() => uiOpFilePath(repoRoot, stateDir, scope, runId, 'a/b')).toThrow(UiProtocolError);
     expect(() => uiDraftDir(repoRoot, stateDir, 'draft/../x')).toThrow(UiProtocolError);
     expect(() => uiApprovalPath(repoRoot, stateDir, '..\\x')).toThrow(UiProtocolError);
-    expect(() => uiLockPath(repoRoot, stateDir, 'not-a-key')).toThrow(UiProtocolError);
     expect(() => uiRoundDir(repoRoot, evidenceDir, scope, runId, 0)).toThrow(UiProtocolError);
     expect(() => uiRoundDir(repoRoot, evidenceDir, scope, runId, 1.5)).toThrow(UiProtocolError);
   });

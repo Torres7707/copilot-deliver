@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, open, rm } from 'node:fs/promises';
+import { lstat, open, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -8,6 +8,7 @@ import {
   UI_SCOPE_PATTERN,
   UI_WORKTREE_KEY_PATTERN,
   assertWorktreeKey,
+  resolveCanonicalGitDir,
   uiLockPath,
 } from './scope.js';
 import {
@@ -122,12 +123,18 @@ function lockConflict(message: string, details: Record<string, unknown>): UiProt
   });
 }
 
+async function resolveLockContext(
+  options: WorktreeLockContext,
+): Promise<{ gitDir: string; lockPath: string }> {
+  const gitDir = await resolveCanonicalGitDir(options.repoRoot);
+  return { gitDir, lockPath: uiLockPath(gitDir) };
+}
+
 async function readLockFile(
   lockPath: string,
-  worktreeKey: string,
-  repoRoot: string,
+  gitDir: string,
 ): Promise<WorktreeLockRecord | null> {
-  const raw = await readFileIfExists(lockPath, { rootDir: repoRoot, label: 'worktree lock' });
+  const raw = await readFileIfExists(lockPath, { rootDir: gitDir, label: 'worktree lock' });
   if (raw === null) {
     return null;
   }
@@ -146,13 +153,6 @@ async function readLockFile(
       path: lockPath,
       corrupt: true,
       issues: result.error.issues,
-    });
-  }
-  if (result.data.worktreeKey !== worktreeKey) {
-    throw lockConflict(`Lock worktreeKey mismatch at ${lockPath}`, {
-      path: lockPath,
-      expected: worktreeKey,
-      actual: result.data.worktreeKey,
     });
   }
   return result.data;
@@ -196,7 +196,7 @@ async function isGuardStale(guardPath: string, raw: string): Promise<boolean> {
 }
 
 async function acquireOwnershipGuard(
-  repoRoot: string,
+  gitDir: string,
   lockPath: string,
 ): Promise<OwnershipGuard> {
   const guardPath = `${lockPath}.takeover`;
@@ -213,7 +213,7 @@ async function acquireOwnershipGuard(
         throw err;
       }
       const raw = await readFileIfExists(guardPath, {
-        rootDir: repoRoot,
+        rootDir: gitDir,
         label: 'ownership guard',
       });
       if (raw === null) {
@@ -225,7 +225,16 @@ async function acquireOwnershipGuard(
           takeover: true,
         });
       }
-      await rm(guardPath, { force: true }).catch(() => undefined);
+      const staleGuardPath = `${guardPath}.stale-${randomUUID()}`;
+      try {
+        await rename(guardPath, staleGuardPath);
+      } catch (renameErr) {
+        if (!isEnoent(renameErr)) {
+          throw renameErr;
+        }
+        continue;
+      }
+      await rm(staleGuardPath, { force: true }).catch(() => undefined);
       continue;
     }
     const instance = randomUUID();
@@ -288,8 +297,8 @@ export async function acquireWorktreeLock(
   options: AcquireWorktreeLockOptions,
 ): Promise<{ path: string; record: WorktreeLockRecord }> {
   const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const lockPath = uiLockPath(options.repoRoot, options.stateDir, worktreeKey);
-  await resolveSafeDirPath(options.repoRoot, path.dirname(lockPath), {
+  const { gitDir, lockPath } = await resolveLockContext(options);
+  await resolveSafeDirPath(gitDir, path.dirname(lockPath), {
     create: true,
     label: 'worktree lock directory',
   });
@@ -321,7 +330,7 @@ export async function acquireWorktreeLock(
     if (await tryCreateLockFile(lockPath, record)) {
       return { path: lockPath, record };
     }
-    const existing = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+    const existing = await readLockFile(lockPath, gitDir);
     if (!existing) {
       continue;
     }
@@ -340,9 +349,9 @@ export async function acquireWorktreeLock(
         { path: lockPath, holder: existing, liveness },
       );
     }
-    const guard = await acquireOwnershipGuard(options.repoRoot, lockPath);
+    const guard = await acquireOwnershipGuard(gitDir, lockPath);
     try {
-      const recheck = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+      const recheck = await readLockFile(lockPath, gitDir);
       if (!recheck) {
         if (await tryCreateLockFile(lockPath, record)) {
           return { path: lockPath, record };
@@ -356,7 +365,7 @@ export async function acquireWorktreeLock(
         });
       }
       await atomicWriteJson(lockPath, record, {
-        rootDir: options.repoRoot,
+        rootDir: gitDir,
         label: 'worktree lock',
       });
       return { path: lockPath, record };
@@ -370,17 +379,17 @@ export async function acquireWorktreeLock(
 export async function readWorktreeLock(
   options: WorktreeLockContext,
 ): Promise<WorktreeLockRecord | null> {
-  const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const lockPath = uiLockPath(options.repoRoot, options.stateDir, worktreeKey);
-  return readLockFile(lockPath, worktreeKey, options.repoRoot);
+  assertWorktreeKey(options.worktreeKey);
+  const { gitDir, lockPath } = await resolveLockContext(options);
+  return readLockFile(lockPath, gitDir);
 }
 
 export async function renewWorktreeLock(
   options: RenewWorktreeLockOptions,
 ): Promise<WorktreeLockRecord> {
-  const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const lockPath = uiLockPath(options.repoRoot, options.stateDir, worktreeKey);
-  const existing = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+  assertWorktreeKey(options.worktreeKey);
+  const { gitDir, lockPath } = await resolveLockContext(options);
+  const existing = await readLockFile(lockPath, gitDir);
   if (!existing) {
     throw lockConflict('Worktree lock is missing', { path: lockPath, lost: true });
   }
@@ -398,9 +407,9 @@ export async function renewWorktreeLock(
       exitCode: 1,
     });
   }
-  const guard = await acquireOwnershipGuard(options.repoRoot, lockPath);
+  const guard = await acquireOwnershipGuard(gitDir, lockPath);
   try {
-    const current = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+    const current = await readLockFile(lockPath, gitDir);
     if (!current) {
       throw lockConflict('Worktree lock is missing', { path: lockPath, lost: true });
     }
@@ -420,7 +429,7 @@ export async function renewWorktreeLock(
       },
     };
     await atomicWriteJson(lockPath, renewed, {
-      rootDir: options.repoRoot,
+      rootDir: gitDir,
       label: 'worktree lock',
     });
     return renewed;
@@ -432,9 +441,9 @@ export async function renewWorktreeLock(
 export async function releaseWorktreeLock(
   options: ReleaseWorktreeLockOptions,
 ): Promise<boolean> {
-  const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const lockPath = uiLockPath(options.repoRoot, options.stateDir, worktreeKey);
-  const existing = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+  assertWorktreeKey(options.worktreeKey);
+  const { gitDir, lockPath } = await resolveLockContext(options);
+  const existing = await readLockFile(lockPath, gitDir);
   if (!existing) {
     return false;
   }
@@ -444,9 +453,9 @@ export async function releaseWorktreeLock(
       holder: existing,
     });
   }
-  const guard = await acquireOwnershipGuard(options.repoRoot, lockPath);
+  const guard = await acquireOwnershipGuard(gitDir, lockPath);
   try {
-    const current = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+    const current = await readLockFile(lockPath, gitDir);
     if (!current) {
       return false;
     }
@@ -466,11 +475,11 @@ export async function releaseWorktreeLock(
 export async function isWorktreeLockActive(
   options: WorktreeLockActiveOptions,
 ): Promise<boolean> {
-  const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const lockPath = uiLockPath(options.repoRoot, options.stateDir, worktreeKey);
+  assertWorktreeKey(options.worktreeKey);
+  const { gitDir, lockPath } = await resolveLockContext(options);
   let record: WorktreeLockRecord | null;
   try {
-    record = await readLockFile(lockPath, worktreeKey, options.repoRoot);
+    record = await readLockFile(lockPath, gitDir);
   } catch {
     // Fail closed: a corrupt or unsafe lock must keep the worktree locked.
     return true;

@@ -5,7 +5,6 @@ import {
   UI_NAMESPACE,
   assertSafeUiToken,
   assertScopeId,
-  assertWorktreeKey,
 } from './scope-ids.js';
 
 export function uiStateRoot(repoRoot: string, stateDir: string): string {
@@ -54,15 +53,12 @@ export function uiOpFilePath(
   );
 }
 
-export function uiLockPath(
-  repoRoot: string,
-  stateDir: string,
-  worktreeKey: string,
-): string {
+export function uiLockPath(gitDir: string): string {
   return path.join(
-    uiStateRoot(repoRoot, stateDir),
-    'locks',
-    `${assertWorktreeKey(worktreeKey)}.json`,
+    path.resolve(gitDir),
+    'copilot-deliver',
+    UI_NAMESPACE,
+    'worktree.lock',
   );
 }
 

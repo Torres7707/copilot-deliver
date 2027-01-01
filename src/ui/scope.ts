@@ -70,6 +70,20 @@ async function runGit(
   return result.stdout.trim();
 }
 
+export async function resolveCanonicalGitDir(
+  cwd: string,
+  commandRunner?: CommandRunner,
+): Promise<string> {
+  const runner = commandRunner ?? new NodeCommandRunner();
+  const rawGitDir = await runGit(
+    runner,
+    path.resolve(cwd),
+    ['rev-parse', '--absolute-git-dir'],
+    'NOT_A_GIT_REPOSITORY',
+  );
+  return canonicalRealPath(rawGitDir, 'gitDir');
+}
+
 export async function resolveWorktreeIdentity(options: {
   cwd: string;
   projectRoot?: string;
