@@ -5,6 +5,7 @@ import { DraftError, type DraftContext } from './draft-types.js';
 
 const CREATE_TARGET_PATTERN = /^docs\/specs\/[a-z0-9][a-z0-9_-]*\.md$/;
 const BLOCKED_ADOPT_ROOTS = new Set(['.git', '.copilot-deliver', 'node_modules']);
+const SCOPE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function hasControlCharacter(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -38,6 +39,14 @@ export function containedRelative(parent: string, child: string): string | null 
   return rel;
 }
 
+export function relativePosixPath(root: string, target: string): string {
+  const rel = containedRelative(root, target);
+  if (rel === null || rel === '') {
+    throw new DraftError('POLICY_UNSAFE_PATH', 'Path resolves outside the worktree.', 2);
+  }
+  return rel.split(path.sep).join('/');
+}
+
 export async function resolveCanonicalRoot(worktreeRoot: string): Promise<string> {
   if (
     typeof worktreeRoot !== 'string' ||
@@ -68,6 +77,16 @@ export function validateCreateTarget(target: unknown): string {
     );
   }
   return target;
+}
+
+export function validateDraftScope(scope: unknown): asserts scope is string {
+  if (typeof scope !== 'string' || !SCOPE_PATTERN.test(scope)) {
+    throw new DraftError(
+      'POLICY_INVALID_SCOPE',
+      'scope must be a safe identifier supplied by the verified scope layer.',
+      2,
+    );
+  }
 }
 
 export function validateAdoptTarget(target: unknown): string {
@@ -170,9 +189,59 @@ export async function resolveDraftsDir(
   root: string,
   options: { create: boolean },
 ): Promise<string | null> {
+  const paths = await resolveDraftStorePaths(ctx, root);
+  return walkSafeDirs(
+    root,
+    [...paths.stateDirRel.split('/'), 'ui-v1', 'drafts'],
+    options.create,
+  );
+}
+
+export interface DraftStorePaths {
+  stateDir: string;
+  draftsDir: string;
+  stateDirRel: string;
+  draftsDirRel: string;
+}
+
+export async function resolveDraftStorePaths(
+  ctx: DraftContext,
+  root: string,
+): Promise<DraftStorePaths> {
   const rawRoot = path.resolve(ctx.worktreeRoot);
   const segments = resolveStateSegments(ctx.stateDir, root, rawRoot);
-  return walkSafeDirs(root, [...segments, 'ui-v1', 'drafts'], options.create);
+  const stateDir = path.join(root, ...segments);
+  const draftsDir = path.join(stateDir, 'ui-v1', 'drafts');
+  return {
+    stateDir,
+    draftsDir,
+    stateDirRel: relativePosixPath(root, stateDir),
+    draftsDirRel: relativePosixPath(root, draftsDir),
+  };
+}
+
+export async function ensureSafeDirectories(
+  root: string,
+  segments: string[],
+): Promise<string> {
+  if (
+    segments.length === 0 ||
+    segments.some(
+      (segment) =>
+        segment.length === 0 ||
+        segment === '.' ||
+        segment === '..' ||
+        segment.includes('/') ||
+        segment.includes('\\'),
+    )
+  ) {
+    throw new DraftError('POLICY_UNSAFE_PATH', 'Directory segments are not safe.', 2);
+  }
+  const result = await walkSafeDirs(root, segments, true);
+  if (result === null) {
+    throw new DraftError('POLICY_UNSAFE_PATH', 'Directory could not be prepared safely.', 2);
+  }
+  return result;
 }
 
 export async function assertCreateTargetAvailable(root: string, target: string): Promise<void> {

@@ -49,9 +49,11 @@ function hasControlCharacter(value: string): boolean {
   return false;
 }
 const SEPARATOR_ROW_PATTERN = /^\s*\|?[\s:-]+\|[\s|:-]+\s*$/;
-const AC_TABLE_ROW_PATTERN = /^\s*\|\s*(?:\*\*)?(AC-\d+)(?:\*\*)?\s*\|\s*([^|]+?)\s*(?:\|.*)?$/i;
-const AC_LINE_PATTERN =
-  /^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)?(?:\*\*)?(AC-\d+)(?:\*\*)?\s*(?:[:：\-–—]\s*|\s+[:：\-–—]\s*)(.+?)\s*$/i;
+const AC_TABLE_DECLARATION_PATTERN = /^\s*\|\s*(?:\*\*)?(AC-\d+)(?:\*\*)?\s*\|(.*)$/i;
+const AC_LINE_DECLARATION_PATTERN =
+  /^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)?(?:\*\*)?(AC-\d+)(?:\*\*)?\s*(?:[:：\-–—]\s*|\s+[:：\-–—]\s*)(.*)$/i;
+const AC_BARE_DECLARATION_PATTERN =
+  /^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)?(?:\*\*)?(AC-\d+)(?:\*\*)?\s*$/i;
 const SOURCE_TAG_PATTERN = /\[\s*(?:sources?|sourceFiles|源文件)\s*[:：]\s*([^\]]*)\]/gi;
 const KNOWN_MODE_TAG_PATTERN =
   /\[\s*(?:(?:evidence|证据)(?:\s*mode|模式)?\s*[:：]\s*)?(ui|logic|界面|逻辑)\s*\]/gi;
@@ -187,32 +189,75 @@ function collectModeIssues(lines: string[], issues: SpecValidationIssue[]): void
   }
 }
 
-function collectDuplicateAcIssues(lines: string[], issues: SpecValidationIssue[]): void {
-  const seen = new Map<string, number>();
-  lines.forEach((rawLine, index) => {
-    if (SEPARATOR_ROW_PATTERN.test(rawLine)) {
-      return;
-    }
-    const cleaned = stripInlineTags(rawLine);
-    const match = AC_TABLE_ROW_PATTERN.exec(cleaned) ?? AC_LINE_PATTERN.exec(cleaned);
-    if (!match) {
-      return;
-    }
-    const id = normalizeAcId(match[1] ?? '');
+interface AcDeclaration {
+  id: string;
+  description: string;
+}
+
+function parseAcDeclaration(rawLine: string): AcDeclaration | null {
+  if (SEPARATOR_ROW_PATTERN.test(rawLine)) {
+    return null;
+  }
+  const cleaned = stripInlineTags(rawLine);
+  const tableMatch = AC_TABLE_DECLARATION_PATTERN.exec(cleaned);
+  if (tableMatch) {
+    const id = normalizeAcId(tableMatch[1] ?? '');
     if (id === null) {
+      return null;
+    }
+    const description = (tableMatch[2] ?? '').split('|')[0]?.trim() ?? '';
+    return { id, description };
+  }
+  const lineMatch = AC_LINE_DECLARATION_PATTERN.exec(cleaned);
+  if (lineMatch) {
+    const id = normalizeAcId(lineMatch[1] ?? '');
+    if (id === null) {
+      return null;
+    }
+    return { id, description: (lineMatch[2] ?? '').trim() };
+  }
+  const bareMatch = AC_BARE_DECLARATION_PATTERN.exec(cleaned);
+  if (bareMatch) {
+    const id = normalizeAcId(bareMatch[1] ?? '');
+    if (id === null) {
+      return null;
+    }
+    return { id, description: '' };
+  }
+  return null;
+}
+
+function collectAcDeclarationIssues(
+  lines: string[],
+  issues: SpecValidationIssue[],
+): Set<string> {
+  const seen = new Map<string, number>();
+  const emptyIds = new Set<string>();
+  lines.forEach((rawLine, index) => {
+    const declaration = parseAcDeclaration(rawLine);
+    if (declaration === null) {
       return;
     }
-    const firstLine = seen.get(id);
+    const firstLine = seen.get(declaration.id);
     if (firstLine !== undefined) {
       issues.push({
         code: 'DUPLICATE_AC',
-        message: `Criterion ${id} is defined more than once (first on line ${firstLine}).`,
+        message: `Criterion ${declaration.id} is defined more than once (first on line ${firstLine}).`,
         line: index + 1,
       });
     } else {
-      seen.set(id, index + 1);
+      seen.set(declaration.id, index + 1);
+    }
+    if (declaration.description.length === 0) {
+      emptyIds.add(declaration.id);
+      issues.push({
+        code: 'EMPTY_AC_DESCRIPTION',
+        message: `Criterion ${declaration.id} must have a non-empty description.`,
+        line: index + 1,
+      });
     }
   });
+  return emptyIds;
 }
 
 function isSafeSourcePattern(source: string): boolean {
@@ -235,6 +280,7 @@ function isSafeSourcePattern(source: string): boolean {
 function collectCriteriaIssues(
   criteria: AcceptanceCriterion[],
   issues: SpecValidationIssue[],
+  declaredEmptyIds: ReadonlySet<string>,
 ): void {
   if (criteria.length === 0) {
     issues.push({
@@ -245,7 +291,7 @@ function collectCriteriaIssues(
   }
 
   for (const criterion of criteria) {
-    if (criterion.description.trim().length === 0) {
+    if (criterion.description.trim().length === 0 && !declaredEmptyIds.has(criterion.id)) {
       issues.push({
         code: 'EMPTY_AC_DESCRIPTION',
         message: `Criterion ${criterion.id} must have a non-empty description.`,
@@ -306,9 +352,9 @@ export function validateSpecDraft(
     issues.push({ code: 'MISSING_TITLE', message: 'Spec must start with a non-empty H1 title.' });
   }
 
-  collectDuplicateAcIssues(lines, issues);
+  const declaredEmptyIds = collectAcDeclarationIssues(lines, issues);
   collectModeIssues(lines, issues);
-  collectCriteriaIssues(parsed.acceptanceCriteria, issues);
+  collectCriteriaIssues(parsed.acceptanceCriteria, issues, declaredEmptyIds);
 
   if (parsed.contractSection.trim().length === 0) {
     issues.push({

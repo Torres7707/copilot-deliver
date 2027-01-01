@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import {
   access,
   lstat,
@@ -14,10 +15,13 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DraftError,
+  cleanupDraftInput,
   loadDraft,
+  prepareDraftInput,
   runDraft,
   type DraftContext,
   type DraftEnvelope,
@@ -52,11 +56,28 @@ Export the currently filtered order list as CSV.
 `;
 
 const tempDirs: string[] = [];
+const execFileAsync = promisify(execFile);
 
-async function createWorkspace(): Promise<string> {
+async function git(root: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+  const result = await execFileAsync('git', ['-C', root, ...args], { encoding: 'utf8' });
+  return { stdout: result.stdout, stderr: result.stderr };
+}
+
+async function createWorkspace(
+  options: { git?: boolean; ignore?: string | null } = {},
+): Promise<string> {
   const raw = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-draft-'));
   const dir = await realpath(raw);
   tempDirs.push(dir);
+  if (options.git !== false) {
+    await git(dir, ['init', '-q']);
+    await git(dir, ['config', 'user.email', 'test@example.com']);
+    await git(dir, ['config', 'user.name', 'Test User']);
+    await git(dir, ['config', 'commit.gpgsign', 'false']);
+    if (options.ignore !== null) {
+      await writeFile(path.join(dir, '.gitignore'), options.ignore ?? '.copilot-deliver/\n', 'utf8');
+    }
+  }
   return dir;
 }
 
@@ -319,6 +340,82 @@ describe('ui draft create', () => {
       2,
     );
   });
+
+  it('requires actual Git ignore for the state dir and rejects unignored or negated paths', async () => {
+    const unignored = await createWorkspace({ ignore: null });
+    await expectDraftError(
+      runDraft(makeContext(unignored), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+    expect(await exists(path.join(unignored, '.copilot-deliver'))).toBe(false);
+
+    const missingEntry = await createWorkspace({ ignore: 'node_modules/\n' });
+    await expectDraftError(
+      runDraft(makeContext(missingEntry), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+    expect(await exists(path.join(missingEntry, '.copilot-deliver'))).toBe(false);
+
+    const negated = await createWorkspace({
+      ignore: '.copilot-deliver/*\n!.copilot-deliver/state/\n',
+    });
+    await expectDraftError(
+      runDraft(makeContext(negated), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+    expect(await exists(path.join(negated, '.copilot-deliver'))).toBe(false);
+
+    const negatedSubrule = await createWorkspace({
+      ignore: '.copilot-deliver/\n!.copilot-deliver/state/\n',
+    });
+    await expectDraftError(
+      runDraft(makeContext(negatedSubrule), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+    expect(await exists(path.join(negatedSubrule, '.copilot-deliver'))).toBe(false);
+
+    const negatedGlob = await createWorkspace({
+      ignore: '.copilot-deliver/\n!.copilot-deliver/state/**\n',
+    });
+    await expectDraftError(
+      runDraft(makeContext(negatedGlob), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+  });
+
+  it('rejects tracked state files and non-Git roots', async () => {
+    const tracked = await createWorkspace();
+    const trackedPath = path.join(tracked, '.copilot-deliver', 'state', 'tracked.txt');
+    await mkdir(path.dirname(trackedPath), { recursive: true });
+    await writeFile(trackedPath, 'tracked\n', 'utf8');
+    await git(tracked, ['add', '-f', '.copilot-deliver/state/tracked.txt']);
+    await expectDraftError(
+      runDraft(makeContext(tracked), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+    expect(await exists(path.join(tracked, '.copilot-deliver', 'state', 'ui-v1'))).toBe(false);
+
+    const nonGit = await createWorkspace({ git: false });
+    await expectDraftError(
+      runDraft(makeContext(nonGit), createInvocation(VALID_SPEC)),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+    expect(await exists(path.join(nonGit, '.copilot-deliver'))).toBe(false);
+  });
+
+  it('accepts actual Git ignores from info/exclude without caller flags', async () => {
+    const root = await createWorkspace({ ignore: null });
+    await writeFile(path.join(root, '.git', 'info', 'exclude'), '.copilot-deliver/\n', 'utf8');
+    const envelope = await runDraft(makeContext(root), createInvocation(VALID_SPEC));
+    expect(envelope.phase).toBe('awaiting_approval');
+  });
 });
 
 describe('ui draft adopt', () => {
@@ -497,6 +594,89 @@ describe('draft persistence validity', () => {
   });
 });
 
+describe('ui draft input preparation', () => {
+  it('creates an exclusively new restricted input file in a clean Git repo and supports stdin redirect', async () => {
+    const root = await createWorkspace();
+    expect(await exists(path.join(root, '.copilot-deliver'))).toBe(false);
+
+    const prepared = await prepareDraftInput(makeContext(root));
+    expect(prepared.protocolVersion).toBe('ui-v1');
+    expect(prepared.path).toMatch(/^\.copilot-deliver\/ui-input\/ui-input-[a-z0-9-]+\.md$/);
+    expect(prepared.artifacts.inputPath).toBe(prepared.path);
+    expect(prepared.trust).toEqual({
+      approvalSource: 'none',
+      provenance: 'unverified_draft',
+      writeMode: 'draft_only',
+      independentPassEnabled: false,
+    });
+
+    const absPath = path.join(root, ...prepared.path.split('/'));
+    const info = await lstat(absPath);
+    expect(info.isFile()).toBe(true);
+    expect(info.isSymbolicLink()).toBe(false);
+    expect(info.mode & 0o777).toBe(0o600);
+    expect((await readFile(absPath)).length).toBe(0);
+    const dirInfo = await lstat(path.dirname(absPath));
+    expect(dirInfo.isDirectory()).toBe(true);
+    expect(dirInfo.isSymbolicLink()).toBe(false);
+    expect((await git(root, ['ls-files', '--', prepared.path])).stdout.trim()).toBe('');
+    await git(root, ['check-ignore', '-q', '--no-index', '--', prepared.path]);
+
+    await writeFile(absPath, VALID_SPEC, 'utf8');
+    const envelope = await runDraft(
+      makeContext(root),
+      createInvocation('', { stdin: await readFile(absPath) }),
+    );
+    expect(envelope.facts.action).toBe('create');
+    expect(envelope.artifacts.fullText).toContain('# Order Export');
+
+    const cleanup = await cleanupDraftInput(makeContext(root), prepared.path);
+    expect(cleanup.removed).toBe(true);
+    expect(await exists(absPath)).toBe(false);
+    expect(await exists(path.dirname(absPath))).toBe(true);
+  });
+
+  it('does not overwrite existing files and rejects unsafe, unignored, or negated input paths', async () => {
+    const root = await createWorkspace();
+    const inputDir = path.join(root, '.copilot-deliver', 'ui-input');
+    await mkdir(inputDir, { recursive: true });
+    const keep = path.join(inputDir, 'keep.md');
+    await writeFile(keep, 'keep\n', 'utf8');
+    const prepared = await prepareDraftInput(makeContext(root));
+    expect(prepared.path).not.toBe('.copilot-deliver/ui-input/keep.md');
+    expect(await readFile(keep, 'utf8')).toBe('keep\n');
+    const cleanup = await cleanupDraftInput(makeContext(root), prepared.path);
+    expect(cleanup.removed).toBe(true);
+    expect(await readFile(keep, 'utf8')).toBe('keep\n');
+    await expectDraftError(
+      cleanupDraftInput(makeContext(root), '../outside.md'),
+      'POLICY_UNSAFE_PATH',
+      2,
+    );
+
+    const unignored = await createWorkspace({ ignore: null });
+    await expectDraftError(prepareDraftInput(makeContext(unignored)), 'POLICY_UNSAFE_PATH', 2);
+    expect(await exists(path.join(unignored, '.copilot-deliver'))).toBe(false);
+
+    const negated = await createWorkspace({
+      ignore: '.copilot-deliver/*\n!.copilot-deliver/ui-input/\n',
+    });
+    await expectDraftError(prepareDraftInput(makeContext(negated)), 'POLICY_UNSAFE_PATH', 2);
+
+    const symlinkRoot = await createWorkspace();
+    const outside = await createWorkspace({ git: false });
+    await mkdir(path.join(symlinkRoot, '.copilot-deliver'), { recursive: true });
+    await symlink(outside, path.join(symlinkRoot, '.copilot-deliver', 'ui-input'));
+    await expectDraftError(prepareDraftInput(makeContext(symlinkRoot)), 'POLICY_UNSAFE_PATH', 2);
+    expect(await readdir(outside)).toEqual([]);
+
+    const fileRoot = await createWorkspace();
+    await mkdir(path.join(fileRoot, '.copilot-deliver'), { recursive: true });
+    await writeFile(path.join(fileRoot, '.copilot-deliver', 'ui-input'), 'not a dir', 'utf8');
+    await expectDraftError(prepareDraftInput(makeContext(fileRoot)), 'POLICY_UNSAFE_PATH', 2);
+  });
+});
+
 describe('grill-spec skill asset', () => {
   const skill = buildGrillSpecSkill();
   const content = skill.content;
@@ -552,17 +732,20 @@ describe('grill-spec skill asset', () => {
     expect(content).toContain('Not written to docs/specs');
   });
 
-  it('uses a safe ignored single-use input file for stdin redirection and falls back to display-only', () => {
+  it('prepares a safe ignored input file through ui draft --prepare-input and falls back to display-only', () => {
+    expect(content).toContain('ui draft --prepare-input --json');
     expect(content).toContain('.copilot-deliver/ui-input/');
-    expect(content).toMatch(/<random[^>]*>\.md/);
-    expect(content).toMatch(/ignored/i);
-    expect(content).toMatch(/symlink|symbolic link/i);
-    expect(content).toMatch(/exclusive|does not already exist|already exists/i);
+    expect(content).toMatch(/exclusive(?:ly)?[- ]created|creates?[^.\n]*exclusive/i);
+    expect(content).toMatch(/restricted|0600/i);
+    expect(content).toMatch(/returned[^.\n]*relative path|relative path[^.\n]*returned/i);
+    expect(content).toMatch(/stdin redirect|<\s*<returned|<\s*\.copilot-deliver\/ui-input/i);
     expect(content).toMatch(/single command/i);
-    expect(content).toMatch(/stdin redirect|<\s*\.copilot-deliver\/ui-input/i);
-    expect(content).toMatch(/clean ?up only (?:this|the) (?:single-use )?temp(?:orary)? file|remove only (?:this|the) (?:single-use )?temp(?:orary)? file/i);
+    expect(content).toMatch(/clean ?up only (?:this|the) (?:single-use )?(?:prepared )?temp(?:orary)? file|remove only (?:this|the) (?:single-use )?(?:prepared )?temp(?:orary)? file/i);
     expect(content).toMatch(/never (?:put|pass|concatenate|include)[^.\n]*(?:argv|command|log)/i);
     expect(content).toMatch(/if (?:you )?(?:cannot|can'?t|lack)[^.\n]*(?:safe|capabilit)[^.\n]*(?:display|show) (?:only )?the draft/i);
+    expect(content).toMatch(/if[^.\n]*--prepare-input[^.\n]*fail[^.\n]*(?:display|show) (?:only )?the draft/i);
+    expect(content).not.toMatch(/Pick a fresh random id/i);
+    expect(content).not.toMatch(/create it exclusively with the edit\/write tool/i);
     expect(content).toContain('ui draft');
     expect(content).toContain('--input -');
     expect(content).toContain('--action adopt');

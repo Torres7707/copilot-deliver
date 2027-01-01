@@ -21,14 +21,18 @@ import {
   readRegularFileNoFollow,
   resolveAdoptTarget,
   resolveCanonicalRoot,
+  resolveDraftStorePaths,
   resolveDraftsDir,
   toRepoRelativePath,
   validateAdoptTarget,
   validateCreateTarget,
+  validateDraftScope,
 } from './draft-paths.js';
+import { assertPathsIgnoredAndUntracked } from './draft-git.js';
 import {
   createDraftDirectory,
   generateChallenge,
+  generateDraftId,
   isoUtc,
   loadStoredDraft,
   sha256Hex,
@@ -51,6 +55,8 @@ export type {
   DraftEnvelope,
   DraftErrorCode,
   DraftFacts,
+  DraftInputCleanupResult,
+  DraftInputPreparation,
   DraftInvocation,
   DraftLoadInvalidReason,
   DraftLoadOptions,
@@ -62,6 +68,7 @@ export type {
 } from './draft-types.js';
 export { sha256Hex } from './draft-store.js';
 export { validateAdoptTarget, validateCreateTarget } from './draft-paths.js';
+export { cleanupDraftInput, prepareDraftInput } from './draft-input.js';
 
 const FORBIDDEN_ARGV_BODY_KEYS = [
   'body',
@@ -91,7 +98,6 @@ const FORBIDDEN_POLICY_KEYS = [
   'head',
   'path',
 ] as const;
-const SCOPE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function validateInvocation(invocation: DraftInvocation): void {
@@ -115,16 +121,6 @@ function validateInvocation(invocation: DraftInvocation): void {
   }
   if (raw.action !== 'create' && raw.action !== 'adopt') {
     throw new DraftError('POLICY_INVALID_ACTION', 'ui draft action must be create or adopt.', 2);
-  }
-}
-
-function validateScope(scope: unknown): asserts scope is string {
-  if (typeof scope !== 'string' || !SCOPE_PATTERN.test(scope)) {
-    throw new DraftError(
-      'POLICY_INVALID_SCOPE',
-      'scope must be a safe identifier supplied by the verified scope layer.',
-      2,
-    );
   }
 }
 
@@ -249,11 +245,33 @@ async function persistDraft(params: {
   now: Date;
   ttlMs: number;
 }): Promise<DraftEnvelope> {
-  const draftsDir = await resolveDraftsDir(params.ctx, params.root, { create: true });
-  if (draftsDir === null) {
-    throw new DraftError('DRAFT_IO_ERROR', 'Draft store directory could not be created.', 1);
+  const storePaths = await resolveDraftStorePaths(params.ctx, params.root);
+  let allocation: { draftId: string; draftDir: string; opId: string } | null = null;
+  for (let attempt = 0; attempt < 5 && allocation === null; attempt += 1) {
+    const draftId = generateDraftId(params.now);
+    const draftDirRel = `${storePaths.draftsDirRel}/${draftId}`;
+    await assertPathsIgnoredAndUntracked(params.root, [
+      storePaths.stateDirRel,
+      storePaths.draftsDirRel,
+      `${draftDirRel}/spec.md`,
+      `${draftDirRel}/draft.json`,
+    ]);
+    const draftsDir = await resolveDraftsDir(params.ctx, params.root, { create: true });
+    if (draftsDir === null) {
+      throw new DraftError('DRAFT_IO_ERROR', 'Draft store directory could not be created.', 1);
+    }
+    try {
+      allocation = await createDraftDirectory(draftsDir, params.now, draftId);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        continue;
+      }
+      throw error;
+    }
   }
-  const allocation = await createDraftDirectory(draftsDir, params.now);
+  if (allocation === null) {
+    throw new DraftError('DRAFT_IO_ERROR', 'Could not allocate a unique draft directory.', 1);
+  }
   const challenge = generateChallenge();
   const expiresAt = new Date(params.now.getTime() + params.ttlMs);
   const specSha256 = sha256Hex(params.bytes);
@@ -306,7 +324,7 @@ export async function runDraft(
   invocation: DraftInvocation,
 ): Promise<DraftEnvelope> {
   validateInvocation(invocation);
-  validateScope(ctx.scope);
+  validateDraftScope(ctx.scope);
   const now = resolveNow(ctx.now);
   const ttlMs = resolveTtl(ctx.challengeTtlMs);
   const action = invocation.action;

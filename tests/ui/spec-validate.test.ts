@@ -86,6 +86,52 @@ describe('spec-validate', () => {
     expect(issueCodes(duplicateTable)).toContain('DUPLICATE_AC');
   });
 
+  it('rejects an empty AC line even when a later same-id line supplies a valid description', () => {
+    const emptyThenValid = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.',
+      '- **AC-1**:\n- **AC-1**: Users export the current filtered order list as CSV.',
+    );
+    const codes = issueCodes(emptyThenValid);
+    expect(codes).toContain('EMPTY_AC_DESCRIPTION');
+    expect(codes).toContain('DUPLICATE_AC');
+
+    const emptyWithSpaces = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.',
+      '- **AC-1**:   \nAC-1：Users export the current filtered order list as CSV.',
+    );
+    const spacedCodes = issueCodes(emptyWithSpaces);
+    expect(spacedCodes).toContain('EMPTY_AC_DESCRIPTION');
+    expect(spacedCodes).toContain('DUPLICATE_AC');
+  });
+
+  it('rejects mixed-format duplicates and empty declarations across bullets and tables', () => {
+    const bulletThenTable = VALID_SPEC.replace(
+      '## Out of Scope',
+      '| AC | Requirement |\n| --- | --- |\n| AC-1 | Table duplicate. |\n\n## Out of Scope',
+    );
+    expect(issueCodes(bulletThenTable)).toContain('DUPLICATE_AC');
+
+    const tableThenBullet = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.',
+      '- **AC-1**: Users export the current filtered order list as CSV.\n| AC | Requirement |\n| --- | --- |\n| AC-1 | Table duplicate. |',
+    );
+    expect(issueCodes(tableThenBullet)).toContain('DUPLICATE_AC');
+
+    const emptyTableThenBullet = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.',
+      '| AC | Requirement |\n| --- | --- |\n| AC-1 |   |\n\n- **AC-1**: Users export the current filtered order list as CSV.',
+    );
+    const emptyTableCodes = issueCodes(emptyTableThenBullet);
+    expect(emptyTableCodes).toContain('EMPTY_AC_DESCRIPTION');
+    expect(emptyTableCodes).toContain('DUPLICATE_AC');
+
+    const mixedValid = VALID_SPEC.replace(
+      '- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.',
+      '| AC | Requirement | Evidence | Source Files |\n| --- | --- | --- | --- |\n| AC-2 | CSV escaping handles commas, quotes, and newlines. | logic | src/orders/export.ts |',
+    );
+    expect(issueCodes(mixedValid)).toEqual([]);
+  });
+
   it('rejects ACs with empty descriptions and drafts with no ACs', () => {
     const emptyDescription = VALID_SPEC.replace(
       '- **AC-1**: Users export the current filtered order list as CSV.\n',

@@ -44,6 +44,10 @@ export function generateChallenge(): string {
   return challenge;
 }
 
+export function generateDraftId(now: Date): string {
+  return `draft-${now.getTime().toString(36)}-${randomBytes(6).toString('hex')}`;
+}
+
 export async function writeFileAtomic(destination: string, data: Buffer): Promise<void> {
   const directory = path.dirname(destination);
   const tempPath = path.join(
@@ -72,9 +76,11 @@ export async function writeFileAtomic(destination: string, data: Buffer): Promis
 export async function createDraftDirectory(
   draftsDir: string,
   now: Date,
+  fixedDraftId?: string,
 ): Promise<{ draftId: string; draftDir: string; opId: string }> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const draftId = `draft-${now.getTime().toString(36)}-${randomBytes(6).toString('hex')}`;
+  const attempts = fixedDraftId === undefined ? 5 : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const draftId = fixedDraftId ?? generateDraftId(now);
     const draftDir = path.join(draftsDir, draftId);
     if (containedRelative(draftsDir, draftDir) !== draftId) {
       throw new DraftError('POLICY_UNSAFE_PATH', 'Draft path escaped the draft store.', 2);
@@ -88,6 +94,9 @@ export async function createDraftDirectory(
       return { draftId, draftDir, opId: `op-draft-${draftId.slice('draft-'.length)}` };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        if (fixedDraftId !== undefined) {
+          throw error;
+        }
         continue;
       }
       throw error;

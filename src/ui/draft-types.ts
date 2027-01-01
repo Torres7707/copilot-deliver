@@ -130,6 +130,21 @@ export interface DraftLoadOptions {
   checkExpiry?: boolean;
 }
 
+export interface DraftInputPreparation {
+  protocolVersion: 'ui-v1';
+  inputId: string;
+  /** Repo-relative POSIX path under the ignored .copilot-deliver/ui-input/ directory. */
+  path: string;
+  artifacts: { inputPath: string };
+  trust: DraftTrust;
+  createdAt: string;
+}
+
+export interface DraftInputCleanupResult {
+  path: string;
+  removed: boolean;
+}
+
 export class DraftError extends Error {
   readonly code: DraftErrorCode;
   readonly exitCode: number;
