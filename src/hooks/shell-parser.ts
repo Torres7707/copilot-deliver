@@ -1,9 +1,18 @@
 export type ShellSeparator = '&&' | '||' | ';' | '|' | '\n' | '&';
 
+export interface ParsedShellHeredocBodyRange {
+  /** Start offset of the heredoc body (first body line) in the parsed command string. */
+  start: number;
+  /** End offset just past the delimiter line (including its trailing newline, when present). */
+  end: number;
+}
+
 export interface ParsedShellRedirect {
   operator: string;
   fd?: string;
   rawTarget?: string;
+  /** Redirect target with embedded heredoc bodies masked; used for path candidate scanning. */
+  pathCandidateTarget?: string;
   rawTargetQuoted: boolean;
   isBenign: boolean;
   isFileMutating: boolean;
@@ -13,6 +22,8 @@ export interface ParsedShellToken {
   value: string;
   raw: string;
   wasQuoted: boolean;
+  /** Token value with heredoc bodies inside embedded substitutions masked as spaces. */
+  pathValue: string;
 }
 
 export interface ParsedProcessSubstitution {
@@ -22,6 +33,14 @@ export interface ParsedProcessSubstitution {
 
 export interface ParsedShellSegment {
   raw: string;
+  /** Untrimmed source slice for this segment; heredoc body ranges below are absolute offsets. */
+  sourceText: string;
+  sourceStart: number;
+  sourceEnd: number;
+  /** Heredoc bodies owned by this segment (including bodies inside nested substitutions). */
+  heredocBodyRanges: ParsedShellHeredocBodyRange[];
+  /** Source text with heredoc bodies masked; safe for path candidate extraction. */
+  pathCandidateText: string;
   tokens: ParsedShellToken[];
   redirects: ParsedShellRedirect[];
   commandSubstitutions: string[];
@@ -130,6 +149,31 @@ function findHeredocBodyEnd(
     lineStart = lineEnd + 1;
   }
   return null;
+}
+
+const MAX_HEREDOC_PARSE_DEPTH = 8;
+
+function maskRangeSpans(
+  text: string,
+  ranges: readonly ParsedShellHeredocBodyRange[],
+): string {
+  let chars: string[] | null = null;
+  for (const range of ranges) {
+    const start = Math.max(0, Math.min(text.length, range.start));
+    const end = Math.max(start, Math.min(text.length, range.end));
+    if (end <= start) {
+      continue;
+    }
+    if (chars === null) {
+      chars = text.split('');
+    }
+    for (let j = start; j < end; j += 1) {
+      if (chars[j] !== '\n' && chars[j] !== '\r') {
+        chars[j] = ' ';
+      }
+    }
+  }
+  return chars === null ? text : chars.join('');
 }
 
 function matchRedirectOperator(input: string, index: number): string | null {
@@ -320,7 +364,11 @@ function scanBacktickSubstitution(
   return { raw, inner, endIndex: input.length, unclosed: true };
 }
 
-function scanBalancedParen(input: string, openParenIndex: number): ScanResult {
+function scanBalancedParen(
+  input: string,
+  openParenIndex: number,
+  parseDepth: number,
+): ScanResult {
   const prefix = input.charAt(openParenIndex - 1);
   let raw = `${prefix}(`;
   let inner = '';
@@ -328,6 +376,7 @@ function scanBalancedParen(input: string, openParenIndex: number): ScanResult {
   let inSingle = false;
   let inDouble = false;
   let i = openParenIndex + 1;
+  const pendingHeredocs: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
 
   while (i < input.length) {
     const ch = input.charAt(i);
@@ -361,7 +410,7 @@ function scanBalancedParen(input: string, openParenIndex: number): ScanResult {
         continue;
       }
       if (ch === '$' && next === '(') {
-        const nested = scanBalancedParen(input, i + 1);
+        const nested = scanBalancedParen(input, i + 1, parseDepth);
         raw += nested.raw;
         inner += nested.raw;
         i = nested.endIndex;
@@ -425,6 +474,57 @@ function scanBalancedParen(input: string, openParenIndex: number): ScanResult {
       }
       continue;
     }
+    if (
+      ch === '<' &&
+      next === '<' &&
+      input.charAt(i - 1) !== '<' &&
+      input.charAt(i + 2) !== '<'
+    ) {
+      const stripTabs = input.charAt(i + 2) === '-';
+      const opLen = stripTabs ? 3 : 2;
+      let delimiterIndex = i + opLen;
+      while (delimiterIndex < input.length && isHorizontalWhitespace(input.charAt(delimiterIndex))) {
+        delimiterIndex += 1;
+      }
+      const delimiterWord = readShellWord(input, delimiterIndex, true, parseDepth);
+      if (delimiterWord.hasWord) {
+        pendingHeredocs.push({
+          delimiter: delimiterWord.value,
+          quoted: delimiterWord.wasQuoted,
+          stripTabs,
+        });
+      }
+    }
+    if (ch === '\n') {
+      raw += ch;
+      inner += ch;
+      i += 1;
+      while (pendingHeredocs.length > 0) {
+        const heredoc = pendingHeredocs.shift();
+        if (!heredoc) {
+          break;
+        }
+        const bodyStart = i;
+        const bodyEnd = findHeredocBodyEnd(
+          input,
+          bodyStart,
+          heredoc.delimiter,
+          heredoc.quoted,
+          heredoc.stripTabs,
+        );
+        if (bodyEnd === null) {
+          const rest = input.slice(bodyStart);
+          raw += rest;
+          inner += rest;
+          return { raw, inner, endIndex: input.length, unclosed: true };
+        }
+        const body = input.slice(bodyStart, bodyEnd);
+        raw += body;
+        inner += body;
+        i = bodyEnd;
+      }
+      continue;
+    }
     if (ch === '(') {
       depth += 1;
       raw += ch;
@@ -451,13 +551,60 @@ function scanBalancedParen(input: string, openParenIndex: number): ScanResult {
   return { raw, inner, endIndex: input.length, unclosed: true };
 }
 
+interface NestedSubstitutionScan {
+  maskedRaw: string;
+  heredocBodyRanges: ParsedShellHeredocBodyRange[];
+}
+
+function collectHeredocBodyRangesInCommandText(
+  text: string,
+  parseDepth: number,
+): ParsedShellHeredocBodyRange[] {
+  if (parseDepth > MAX_HEREDOC_PARSE_DEPTH) {
+    return [];
+  }
+  const segments = parseShellCommandInternal(text, parseDepth);
+  const ranges: ParsedShellHeredocBodyRange[] = [];
+  for (const segment of segments) {
+    ranges.push(...segment.heredocBodyRanges);
+  }
+  return ranges;
+}
+
+function scanNestedSubstitution(
+  subRaw: string,
+  subInner: string,
+  rawStartIndex: number,
+  innerOffset: number,
+  parseDepth: number,
+): NestedSubstitutionScan {
+  const innerRanges = collectHeredocBodyRangesInCommandText(subInner, parseDepth + 1);
+  if (innerRanges.length === 0) {
+    return { maskedRaw: subRaw, heredocBodyRanges: [] };
+  }
+  const maskedRaw = maskRangeSpans(
+    subRaw,
+    innerRanges.map((range) => ({
+      start: innerOffset + range.start,
+      end: innerOffset + range.end,
+    })),
+  );
+  const heredocBodyRanges = innerRanges.map((range) => ({
+    start: rawStartIndex + innerOffset + range.start,
+    end: rawStartIndex + innerOffset + range.end,
+  }));
+  return { maskedRaw, heredocBodyRanges };
+}
+
 interface WordReadResult {
   hasWord: boolean;
   value: string;
+  pathValue: string;
   raw: string;
   wasQuoted: boolean;
   commandSubstitutions: string[];
   processSubstitutions: ParsedProcessSubstitution[];
+  heredocBodyRanges: ParsedShellHeredocBodyRange[];
   hasCommandSubstitution: boolean;
   hasUnclosedQuote: boolean;
   endIndex: number;
@@ -467,14 +614,17 @@ function readShellWord(
   input: string,
   startIndex: number,
   stopOnOperators: boolean,
+  parseDepth: number,
 ): WordReadResult {
   let i = startIndex;
   let hasWord = false;
   let value = '';
+  let pathValue = '';
   let raw = '';
   let wasQuoted = false;
   const commandSubstitutions: string[] = [];
   const processSubstitutions: ParsedProcessSubstitution[] = [];
+  const heredocBodyRanges: ParsedShellHeredocBodyRange[] = [];
   let hasCommandSubstitution = false;
   let hasUnclosedQuote = false;
 
@@ -505,6 +655,7 @@ function readShellWord(
       wasQuoted = true;
       raw += ansi.raw;
       value += ansi.value;
+      pathValue += ansi.value;
       if (ansi.unclosed) {
         hasUnclosedQuote = true;
       }
@@ -533,6 +684,7 @@ function readShellWord(
           break;
         }
         value += innerCh;
+        pathValue += innerCh;
       }
       if (!closed) {
         hasUnclosedQuote = true;
@@ -563,18 +715,23 @@ function readShellWord(
           if (DOUBLE_QUOTE_ESCAPABLE.has(innerNext)) {
             raw += innerCh + innerNext;
             value += innerNext;
+            pathValue += innerNext;
             i += 2;
             continue;
           }
           raw += innerCh;
           value += innerCh;
+          pathValue += innerCh;
           i += 1;
           continue;
         }
         if (innerCh === '$' && innerNext === '(') {
-          const sub = scanBalancedParen(input, i + 1);
+          const sub = scanBalancedParen(input, i + 1, parseDepth);
+          const nested = scanNestedSubstitution(sub.raw, sub.inner, i, 2, parseDepth);
           raw += sub.raw;
           value += sub.raw;
+          pathValue += nested.maskedRaw;
+          heredocBodyRanges.push(...nested.heredocBodyRanges);
           commandSubstitutions.push(sub.inner);
           hasCommandSubstitution = true;
           if (sub.unclosed) {
@@ -585,8 +742,11 @@ function readShellWord(
         }
         if (innerCh === '`') {
           const sub = scanBacktickSubstitution(input, i, true);
+          const nested = scanNestedSubstitution(sub.raw, sub.inner, i, 1, parseDepth);
           raw += sub.raw;
           value += sub.raw;
+          pathValue += nested.maskedRaw;
+          heredocBodyRanges.push(...nested.heredocBodyRanges);
           commandSubstitutions.push(sub.inner);
           hasCommandSubstitution = true;
           if (sub.unclosed) {
@@ -602,6 +762,7 @@ function readShellWord(
           break;
         }
         value += innerCh;
+        pathValue += innerCh;
       }
       if (!closed) {
         hasUnclosedQuote = true;
@@ -625,21 +786,26 @@ function readShellWord(
         wasQuoted = true;
         raw += ch + next;
         value += next;
+        pathValue += next;
         i += 2;
         continue;
       }
       hasWord = true;
       raw += ch;
       value += ch;
+      pathValue += ch;
       i += 1;
       continue;
     }
 
     if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
       hasWord = true;
-      const sub = scanBalancedParen(input, i + 1);
+      const sub = scanBalancedParen(input, i + 1, parseDepth);
+      const nested = scanNestedSubstitution(sub.raw, sub.inner, i, 2, parseDepth);
       raw += sub.raw;
       value += sub.raw;
+      pathValue += nested.maskedRaw;
+      heredocBodyRanges.push(...nested.heredocBodyRanges);
       commandSubstitutions.push(sub.inner);
       if (ch === '<' || ch === '>') {
         processSubstitutions.push({ direction: ch, inner: sub.inner });
@@ -655,8 +821,11 @@ function readShellWord(
     if (ch === '`') {
       hasWord = true;
       const sub = scanBacktickSubstitution(input, i, false);
+      const nested = scanNestedSubstitution(sub.raw, sub.inner, i, 1, parseDepth);
       raw += sub.raw;
       value += sub.raw;
+      pathValue += nested.maskedRaw;
+      heredocBodyRanges.push(...nested.heredocBodyRanges);
       commandSubstitutions.push(sub.inner);
       hasCommandSubstitution = true;
       if (sub.unclosed) {
@@ -669,16 +838,19 @@ function readShellWord(
     hasWord = true;
     raw += ch;
     value += ch;
+    pathValue += ch;
     i += 1;
   }
 
   return {
     hasWord,
     value,
+    pathValue,
     raw,
     wasQuoted,
     commandSubstitutions,
     processSubstitutions,
+    heredocBodyRanges,
     hasCommandSubstitution,
     hasUnclosedQuote,
     endIndex: i,
@@ -750,6 +922,7 @@ function createEmptySegment(
   redirects: ParsedShellRedirect[];
   commandSubstitutions: string[];
   processSubstitutions: ParsedProcessSubstitution[];
+  heredocBodyRanges: ParsedShellHeredocBodyRange[];
   hasFileRedirect: boolean;
   hasCommandSubstitution: boolean;
   hasUnclosedQuote: boolean;
@@ -762,6 +935,7 @@ function createEmptySegment(
     redirects: [],
     commandSubstitutions: [],
     processSubstitutions: [],
+    heredocBodyRanges: [],
     hasFileRedirect: false,
     hasCommandSubstitution: false,
     hasUnclosedQuote: false,
@@ -779,7 +953,51 @@ function hasSegmentContent(seg: ReturnType<typeof createEmptySegment>): boolean 
   );
 }
 
+function scanHeredocBodyExpansions(
+  body: string,
+  parseDepth: number,
+): { substitutions: string[]; unclosed: boolean } {
+  const substitutions: string[] = [];
+  let unclosed = false;
+  let i = 0;
+  while (i < body.length) {
+    const ch = body.charAt(i);
+    const next = body.charAt(i + 1);
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '$' && next === '(') {
+      const sub = scanBalancedParen(body, i + 1, parseDepth);
+      substitutions.push(sub.inner);
+      if (sub.unclosed) {
+        unclosed = true;
+      }
+      i = sub.endIndex;
+      continue;
+    }
+    if (ch === '`') {
+      const sub = scanBacktickSubstitution(body, i, false);
+      substitutions.push(sub.inner);
+      if (sub.unclosed) {
+        unclosed = true;
+      }
+      i = sub.endIndex;
+      continue;
+    }
+    i += 1;
+  }
+  return { substitutions, unclosed };
+}
+
 export function parseShellCommand(command: string): ParsedShellSegment[] {
+  return parseShellCommandInternal(command, 0);
+}
+
+function parseShellCommandInternal(
+  command: string,
+  parseDepth: number,
+): ParsedShellSegment[] {
   const segments: ParsedShellSegment[] = [];
   let groupDepth = 0;
   let braceDepth = 0;
@@ -788,18 +1006,30 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
 
   let tokActive = false;
   let tokValue = '';
+  let tokPathValue = '';
   let tokRaw = '';
   let tokWasQuoted = false;
-  const pendingHeredocs: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
+  const pendingHeredocs: Array<{
+    delimiter: string;
+    quoted: boolean;
+    stripTabs: boolean;
+    ownerSegmentIndex: number;
+  }> = [];
   let pendingHeredocSegmentStart: number | null = null;
 
   const flushToken = (): void => {
     if (!tokActive) {
       return;
     }
-    current.tokens.push({ value: tokValue, raw: tokRaw, wasQuoted: tokWasQuoted });
+    current.tokens.push({
+      value: tokValue,
+      raw: tokRaw,
+      wasQuoted: tokWasQuoted,
+      pathValue: tokPathValue,
+    });
     tokActive = false;
     tokValue = '';
+    tokPathValue = '';
     tokRaw = '';
     tokWasQuoted = false;
   };
@@ -807,8 +1037,19 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
   const finishSegment = (endIndex: number, separatorAfter: ShellSeparator | null): void => {
     flushToken();
     if (hasSegmentContent(current)) {
+      const sourceStart = current.startIndex;
+      const sourceText = command.slice(sourceStart, endIndex);
+      const relativeRanges = current.heredocBodyRanges.map((range) => ({
+        start: range.start - sourceStart,
+        end: range.end - sourceStart,
+      }));
       segments.push({
-        raw: command.slice(current.startIndex, endIndex).trim(),
+        raw: sourceText.trim(),
+        sourceText,
+        sourceStart,
+        sourceEnd: endIndex,
+        heredocBodyRanges: current.heredocBodyRanges,
+        pathCandidateText: maskRangeSpans(sourceText, relativeRanges),
         tokens: current.tokens,
         redirects: current.redirects,
         commandSubstitutions: current.commandSubstitutions,
@@ -898,9 +1139,10 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
         if (!heredoc) {
           break;
         }
+        const bodyStart = i;
         const bodyEnd = findHeredocBodyEnd(
           command,
-          i,
+          bodyStart,
           heredoc.delimiter,
           heredoc.quoted,
           heredoc.stripTabs,
@@ -914,6 +1156,28 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
           }
           i = command.length;
           break;
+        }
+        const ownerSegment = segments[heredoc.ownerSegmentIndex];
+        if (ownerSegment) {
+          ownerSegment.heredocBodyRanges.push({ start: bodyStart, end: bodyEnd });
+          ownerSegment.pathCandidateText = maskRangeSpans(
+            ownerSegment.sourceText,
+            ownerSegment.heredocBodyRanges.map((range) => ({
+              start: range.start - ownerSegment.sourceStart,
+              end: range.end - ownerSegment.sourceStart,
+            })),
+          );
+          if (!heredoc.quoted) {
+            const bodyText = command.slice(bodyStart, bodyEnd);
+            const expansions = scanHeredocBodyExpansions(bodyText, parseDepth);
+            if (expansions.substitutions.length > 0) {
+              ownerSegment.commandSubstitutions.push(...expansions.substitutions);
+              ownerSegment.hasCommandSubstitution = true;
+            }
+            if (expansions.unclosed) {
+              ownerSegment.hasUnclosedQuote = true;
+            }
+          }
         }
         i = bodyEnd;
         current.startIndex = i;
@@ -1021,10 +1285,13 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
 
     // Process substitution `<(...)` / `>(...)` and command substitution `$(...)`
     if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
-      const sub = scanBalancedParen(command, i + 1);
+      const sub = scanBalancedParen(command, i + 1, parseDepth);
+      const nested = scanNestedSubstitution(sub.raw, sub.inner, i, 2, parseDepth);
       tokActive = true;
       tokValue += sub.raw;
+      tokPathValue += nested.maskedRaw;
       tokRaw += sub.raw;
+      current.heredocBodyRanges.push(...nested.heredocBodyRanges);
       current.commandSubstitutions.push(sub.inner);
       if (ch === '<' || ch === '>') {
         current.processSubstitutions.push({ direction: ch, inner: sub.inner });
@@ -1051,6 +1318,7 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
         fd = tokValue;
         tokActive = false;
         tokValue = '';
+        tokPathValue = '';
         tokRaw = '';
         tokWasQuoted = false;
       } else {
@@ -1061,9 +1329,10 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
       while (i < command.length && isHorizontalWhitespace(command.charAt(i))) {
         i += 1;
       }
-      const targetWord = readShellWord(command, i, true);
+      const targetWord = readShellWord(command, i, true, parseDepth);
       i = targetWord.endIndex;
 
+      current.heredocBodyRanges.push(...targetWord.heredocBodyRanges);
       if (targetWord.hasCommandSubstitution) {
         current.hasCommandSubstitution = true;
         current.commandSubstitutions.push(...targetWord.commandSubstitutions);
@@ -1093,6 +1362,9 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
       }
       if (rawTarget !== undefined) {
         redirect.rawTarget = rawTarget;
+        if (targetWord.pathValue !== targetWord.value) {
+          redirect.pathCandidateTarget = targetWord.pathValue;
+        }
       }
       current.redirects.push(redirect);
       if (classification.isFileMutating) {
@@ -1108,17 +1380,20 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
           delimiter: rawTarget,
           quoted: targetWord.wasQuoted,
           stripTabs: redirectOp === '<<-',
+          ownerSegmentIndex: segments.length,
         });
       }
       continue;
     }
 
     // Read normal shell word chunk (stopping at whitespace or unquoted operators)
-    const word = readShellWord(command, i, true);
+    const word = readShellWord(command, i, true, parseDepth);
     if (word.hasWord) {
       tokActive = true;
       tokValue += word.value;
+      tokPathValue += word.pathValue;
       tokRaw += word.raw;
+      current.heredocBodyRanges.push(...word.heredocBodyRanges);
       if (word.wasQuoted) {
         tokWasQuoted = true;
       }
@@ -1137,6 +1412,7 @@ export function parseShellCommand(command: string): ParsedShellSegment[] {
     // Defensive fallback to guarantee forward progress.
     tokActive = true;
     tokValue += ch;
+    tokPathValue += ch;
     tokRaw += ch;
     i += 1;
   }

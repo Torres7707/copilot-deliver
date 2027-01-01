@@ -64,6 +64,7 @@ import {
   stripShellPathPrefixes,
   unwrapDangerWrappers,
 } from './shell-wrappers.js';
+import { areCommandSubstitutionsAuditedReadOnly } from './shell-substitution-audit.js';
 import type { HookPreToolResult } from './types.js';
 import {
   collectMutatorDirectoryContext,
@@ -1387,11 +1388,7 @@ async function evaluateProtectedPathAudit(
   if (!referencedProtected) {
     return { decision: null, auditedSafe: false };
   }
-  if (
-    segment.hasCommandSubstitution ||
-    segment.hasSubshellGrouping ||
-    hasDangerousEnvVar
-  ) {
+  if (segment.hasSubshellGrouping || hasDangerousEnvVar) {
     return {
       decision: toResult(
         'deny',
@@ -1408,6 +1405,27 @@ async function evaluateProtectedPathAudit(
     ctx.protectedPaths,
     ctx.protectedAncestors,
   );
+  if (segment.hasCommandSubstitution) {
+    const substitutionsSafe =
+      auditedSafe &&
+      segment.processSubstitutions.length === 0 &&
+      segment.commandSubstitutions.length > 0 &&
+      (await areCommandSubstitutionsAuditedReadOnly(segment.commandSubstitutions, {
+        segmentCwd,
+        realCwd: ctx.realCwd,
+        realRepoRoot: ctx.realRepoRoot,
+        protectedPaths: ctx.protectedPaths,
+      }));
+    if (!substitutionsSafe) {
+      return {
+        decision: toResult(
+          'deny',
+          `Blocked shell command referencing protected path ${referencedProtected} due to redirection, substitution, grouping, or unsafe environment variable.`,
+        ),
+        auditedSafe: false,
+      };
+    }
+  }
   if (!auditedSafe) {
     const delivery = extractCopilotDeliverInvocation(cmdTokens);
     if (delivery.isDelivery) {
