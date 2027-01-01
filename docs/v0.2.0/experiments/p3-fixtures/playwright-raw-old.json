@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "generatedAt": "2027-01-01T00:00:00.000Z",
+  "tests": [
+    {
+      "title": "AC-1 legacy list renders rows",
+      "fullTitle": "desktop > legacy-list.spec.ts > Legacy List > AC-1 legacy list renders rows",
+      "status": "passed",
+      "durationMs": 10,
+      "acIds": ["AC-1"],
+      "images": [],
+      "axe": [],
+      "state": "loaded",
+      "route": "/?scenario=loaded",
+      "viewport": "1440x900"
+    },
+    {
+      "title": "AC-2 legacy list remembers selection",
+      "fullTitle": "desktop > legacy-list.spec.ts > Legacy List > AC-2 legacy list remembers selection",
+      "status": "passed",
+      "durationMs": 10,
+      "acIds": ["AC-2"],
+      "images": [],
+      "axe": [],
+      "state": "selected",
+      "route": "/?scenario=loaded",
+      "viewport": "1440x900"
+    },
+    {
+      "title": "shows unrelated details for AC-1 and AC-2",
+      "fullTitle": "mobile > legacy-details.spec.ts > Legacy List > shows unrelated details for AC-1 and AC-2",
+      "status": "passed",
+      "durationMs": 10,
+      "images": [],
+      "axe": [],
+      "viewport": "390x844"
+    }
+  ]
+}

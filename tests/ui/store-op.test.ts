@@ -31,6 +31,7 @@ import {
   loadUiOpRecord,
   loadUiRunState,
   reconcileUiOp,
+  saveUiRunState,
   type CreateUiRunStateInput,
   type UiRunState,
 } from '../../src/ui/store.js';
@@ -547,5 +548,93 @@ describe('ui op directory safety, links, and permissions', () => {
     }
     const opsDir = path.dirname(opPath);
     expect((await readdir(opsDir)).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+  });
+
+  it('rejects committing an op older than expectedRev after state advanced', async () => {
+    const repo = await makeTempDir();
+    const created = await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const ctx = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' };
+    const begun = await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    expect(begun.kind).toBe('started');
+    const crashState = await saveUiRunState({
+      ...ctx,
+      state: { ...created, phase: 'stage1', updatedAt: '2027-01-01T00:01:00.000Z' },
+      expectedRev: 1,
+    });
+    expect(crashState.rev).toBe(2);
+    await expectUiError(
+      commitUiOpState({
+        ...ctx,
+        opId: 'op-1',
+        inputHash,
+        expectedRev: 2,
+        nextState: { ...crashState, phase: 'stage2', updatedAt: '2027-01-01T00:02:00.000Z' },
+        result: stepEnvelope(3, { opId: 'op-1' }),
+      }),
+      'STALE_REV',
+      2,
+    );
+    expect((await loadUiRunState(ctx))?.rev).toBe(2);
+    expect((await loadUiOpRecord({ ...ctx, opId: 'op-1' }))?.status).toBe('pending');
+    const recovered = await reconcileUiOp({
+      ...ctx,
+      opId: 'op-1',
+      inputHash,
+      reconcile: async () => ({
+        outcome: 'applied',
+        result: stepEnvelope(2, { opId: 'op-1' }),
+        revAfter: 2,
+      }),
+    });
+    expect(recovered.kind).toBe('recovered');
+    const replay = await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 2,
+    });
+    expect(replay.kind).toBe('replay');
+  });
+
+  it('rejects a mismatched result envelope before saving state', async () => {
+    const repo = await makeTempDir();
+    const created = await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const ctx = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' };
+    await beginUiOp({
+      ...ctx,
+      opId: 'op-1',
+      action: 'stage0_verdict',
+      inputHash,
+      expectedRev: 1,
+    });
+    const badResults = [
+      stepEnvelope(2, { opId: 'op-1', runId: 'run-99K' }),
+      stepEnvelope(2, { opId: 'op-1', scope: 's-ffffffffffffffff' }),
+      stepEnvelope(3, { opId: 'op-1' }),
+      stepEnvelope(2, { opId: 'op-other' }),
+    ];
+    for (const result of badResults) {
+      await expectUiError(
+        commitUiOpState({
+          ...ctx,
+          opId: 'op-1',
+          inputHash,
+          expectedRev: 1,
+          nextState: { ...created, phase: 'stage1', updatedAt: '2027-01-01T00:01:00.000Z' },
+          result,
+        }),
+        'INVALID_STATE',
+        1,
+      );
+      expect((await loadUiRunState(ctx))?.rev).toBe(1);
+    }
+    expect((await loadUiOpRecord({ ...ctx, opId: 'op-1' }))?.status).toBe('pending');
   });
 });
