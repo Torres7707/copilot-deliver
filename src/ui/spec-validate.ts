@@ -1,4 +1,5 @@
 import { parseSpecMarkdown, type AcceptanceCriterion } from '../core/spec-parser.js';
+import { blankHtmlComments } from './spec-validate-comments.js';
 
 export interface SpecValidationIssue {
   code: string;
@@ -381,9 +382,8 @@ function extractUiSections(lines: string[]): UiSection[] {
 }
 
 function visibleBodyLines(body: string[]): string[] {
-  return body
+  return blankHtmlComments(body)
     .join('\n')
-    .replace(/<!--[\s\S]*?-->/g, '')
     .split('\n')
     .map((line) => {
       const trimmed = line.trim();
@@ -431,10 +431,10 @@ export function validateSpecDraft(
     };
   }
 
-  const lines = withoutBom.split(/\r?\n/);
+  const lines = blankHtmlComments(withoutBom.split(/\r?\n/));
   const issues: SpecValidationIssue[] = [];
 
-  const parsed = parseSpecMarkdown(withoutBom, options.sourcePath);
+  const parsed = parseSpecMarkdown(lines.join('\n'), options.sourcePath);
   const hasTitle = lines.some((line) => {
     const match = HEADING_PATTERN.exec(line);
     return match !== null && (match[1] ?? '').length === 1 && (match[2] ?? '').trim().length > 0;

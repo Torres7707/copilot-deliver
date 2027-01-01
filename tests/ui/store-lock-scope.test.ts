@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { lstat } from 'node:fs/promises';
 import { NodeCommandRunner } from '../../src/core/exec.js';
 import { UiProtocolError } from '../../src/ui/protocol.js';
 import {
@@ -285,6 +286,44 @@ describe('worktree lock path scope independence', () => {
     }
     expect(await readdir(claimsDir).catch(() => [])).toEqual([]);
     expect((await readdir(path.dirname(winner.path))).filter((name) => name.includes('.takeover'))).toEqual([]);
+  });
+
+  it('rejects invalid lock fields before writing anything', async () => {
+    const repo = await makeTempRepo();
+    const invalidOptions = [
+      { instance: '' },
+      { instance: '   ' },
+      { scope: 'main' },
+      { host: '' },
+      { pid: 0 },
+    ];
+    const gitDir = await resolveCanonicalGitDir(repo);
+    const lockDir = path.dirname(uiLockPath(gitDir));
+    for (const overrides of invalidOptions) {
+      await expectUiError(
+        acquireWorktreeLock({
+          repoRoot: repo,
+          stateDir: STATE_DIR,
+          worktreeKey: WORKTREE_KEY,
+          now: 1_000_000,
+          ...overrides,
+        }),
+        'INVALID_INPUT',
+        1,
+      );
+      const exists = await lstat(lockDir).then(
+        () => true,
+        () => false,
+      );
+      expect(exists ? await readdir(lockDir) : []).toEqual([]);
+    }
+    const acquired = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      now: 1_000_000,
+    });
+    expect(acquired.record.instance.length).toBeGreaterThan(0);
   });
 
   it('fails closed outside a git repository', async () => {

@@ -7,6 +7,7 @@ import { UiProtocolError } from './protocol.js';
 import {
   UI_SCOPE_PATTERN,
   UI_WORKTREE_KEY_PATTERN,
+  assertScopeId,
   assertWorktreeKey,
   resolveCanonicalGitDir,
   uiLockPath,
@@ -132,11 +133,6 @@ export async function acquireWorktreeLock(
   options: AcquireWorktreeLockOptions,
 ): Promise<{ path: string; record: WorktreeLockRecord }> {
   const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const { gitDir, lockPath } = await resolveLockContext(options);
-  await resolveSafeDirPath(gitDir, path.dirname(lockPath), {
-    create: true,
-    label: 'worktree lock directory',
-  });
   const nowMs = nowToMillis(options.now);
   const ttlMs = options.ttlMs ?? DEFAULT_LOCK_TTL_MS;
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
@@ -146,20 +142,71 @@ export async function acquireWorktreeLock(
     });
   }
   const timestamp = new Date(nowMs).toISOString();
+  const instance = options.instance ?? randomUUID();
+  if (typeof instance !== 'string' || instance.trim().length === 0) {
+    throw new UiProtocolError('Invalid lock instance: expected non-empty string', {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { instance },
+    });
+  }
+  const host = options.host ?? os.hostname();
+  if (typeof host !== 'string' || host.trim().length === 0) {
+    throw new UiProtocolError('Invalid lock host: expected non-empty string', {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { host },
+    });
+  }
+  const pid = options.pid ?? process.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new UiProtocolError(`Invalid lock pid: ${String(pid)}`, {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { pid },
+    });
+  }
+  let scope: string | undefined;
+  if (options.scope !== undefined) {
+    try {
+      scope = assertScopeId(options.scope);
+    } catch (err) {
+      throw new UiProtocolError(`Invalid lock scope: ${String(options.scope)}`, {
+        reasonCode: 'INVALID_INPUT',
+        exitCode: 1,
+        details: { scope: options.scope },
+        cause: err,
+      });
+    }
+  }
   const record: WorktreeLockRecord = {
     version: 1,
     worktreeKey,
-    host: options.host ?? os.hostname(),
-    pid: options.pid ?? process.pid,
-    instance: options.instance ?? randomUUID(),
+    host,
+    pid,
+    instance,
     lease: {
       acquiredAt: timestamp,
       renewedAt: timestamp,
       expiresAt: new Date(nowMs + ttlMs).toISOString(),
       ttlMs,
     },
-    ...(options.scope !== undefined ? { scope: options.scope } : {}),
+    ...(scope !== undefined ? { scope } : {}),
   };
+  const parsedRecord = WorktreeLockSchema.safeParse(record);
+  if (!parsedRecord.success) {
+    throw new UiProtocolError('Invalid lock record', {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { issues: parsedRecord.error.issues },
+    });
+  }
+
+  const { gitDir, lockPath } = await resolveLockContext(options);
+  await resolveSafeDirPath(gitDir, path.dirname(lockPath), {
+    create: true,
+    label: 'worktree lock directory',
+  });
 
   // All ownership changes serialize through unique, non-replaceable claim files so a crashed
   // writer's claim can be recovered without ever deleting or renaming another writer's claim.
@@ -183,11 +230,11 @@ export async function acquireWorktreeLock(
         );
       }
     }
-    await atomicWriteJson(lockPath, record, {
+    await atomicWriteJson(lockPath, parsedRecord.data, {
       rootDir: gitDir,
       label: 'worktree lock',
     });
-    return { path: lockPath, record };
+    return { path: lockPath, record: parsedRecord.data };
   } finally {
     await releaseOwnershipClaim(gitDir, claim);
   }

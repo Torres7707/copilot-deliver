@@ -51,6 +51,38 @@ export type UiOpReconcileResult =
   | { kind: 'recovered'; record: UiOpRecord }
   | { kind: 'not_applied' };
 
+function validateOpResultEnvelope(record: UiOpRecord, candidate: UiEnvelope): UiEnvelope {
+  const parsedResult = UiEnvelopeSchema.safeParse(candidate);
+  if (!parsedResult.success) {
+    throw new UiProtocolError('Invalid op result envelope', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: { issues: parsedResult.error.issues },
+    });
+  }
+  const result = parsedResult.data;
+  if (
+    result.runId !== record.runId ||
+    result.scope !== record.scope ||
+    result.opId !== record.opId ||
+    result.rev !== record.revBefore + 1
+  ) {
+    throw new UiProtocolError('Op result envelope does not match op identity or rev', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: {
+        opId: record.opId,
+        expectedRev: record.revBefore + 1,
+        resultRunId: result.runId,
+        resultScope: result.scope,
+        resultOpId: result.opId,
+        resultRev: result.rev,
+      },
+    });
+  }
+  return result;
+}
+
 export async function beginUiOp(
   options: UiOpFileOptions & {
     action: UiStepAction | string;
@@ -164,19 +196,12 @@ export async function completeUiOp(
   if (existing.status === 'completed') {
     return existing;
   }
-  const parsedResult = UiEnvelopeSchema.safeParse(options.result);
-  if (!parsedResult.success) {
-    throw new UiProtocolError('Invalid op result envelope', {
-      reasonCode: 'INVALID_STATE',
-      exitCode: 1,
-      details: { issues: parsedResult.error.issues },
-    });
-  }
+  const validatedResult = validateOpResultEnvelope(existing, options.result);
   const now = options.now ?? new Date().toISOString();
   const candidate = {
     ...existing,
     status: 'completed' as const,
-    result: parsedResult.data,
+    result: validatedResult,
     ...(options.revAfter !== undefined ? { revAfter: options.revAfter } : {}),
     updatedAt: now,
   };
@@ -248,34 +273,7 @@ export async function commitUiOpState(
     }
     return { state: run, record: existing };
   }
-  const parsedResult = UiEnvelopeSchema.safeParse(options.result);
-  if (!parsedResult.success) {
-    throw new UiProtocolError('Invalid op result envelope', {
-      reasonCode: 'INVALID_STATE',
-      exitCode: 1,
-      details: { issues: parsedResult.error.issues },
-    });
-  }
-  const result = parsedResult.data;
-  if (
-    result.runId !== options.runId ||
-    result.scope !== options.scope ||
-    result.opId !== options.opId ||
-    result.rev !== options.expectedRev + 1
-  ) {
-    throw new UiProtocolError('Op result envelope does not match op identity or rev', {
-      reasonCode: 'INVALID_STATE',
-      exitCode: 1,
-      details: {
-        opId: options.opId,
-        expectedRev: options.expectedRev + 1,
-        resultRunId: result.runId,
-        resultScope: result.scope,
-        resultOpId: result.opId,
-        resultRev: result.rev,
-      },
-    });
-  }
+  validateOpResultEnvelope(existing, options.result);
   const state = await saveUiRunState({
     ...options,
     state: options.nextState,
