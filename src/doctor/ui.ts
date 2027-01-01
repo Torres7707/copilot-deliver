@@ -154,7 +154,7 @@ function buildCapabilities(input: CapabilityInput): UiPreflightCapabilities {
       summary:
         'Read-only verifier tool narrowing is not verified at runtime; declaring tools: [read, search] is configuration, not proof.',
       downgrade:
-        'Keep review at reviewed_unverified until runtime tool activity and before/after snapshots verify read-only behavior.',
+        'Stay pending_verifier with readOnly unknown until runtime tool activity and before/after snapshots verify read-only behavior.',
     },
     modelIdentity: {
       status: 'unknown',
@@ -164,7 +164,7 @@ function buildCapabilities(input: CapabilityInput): UiPreflightCapabilities {
       summary:
         'Reviewer/implementer model identity is unknown; existing profiles, local files, and self-report are not identity proof.',
       downgrade:
-        'Keep modelIdentity unknown and keep independent_pass closed; do not treat an unconfirmed identity as approval.',
+        'Stay pending_verifier with modelIdentity unknown and receipt missing; keep independent_pass closed and do not treat an unconfirmed identity as approval.',
     },
     reviewReceipt: {
       status: 'unknown',
@@ -174,7 +174,7 @@ function buildCapabilities(input: CapabilityInput): UiPreflightCapabilities {
       summary:
         'No verifiable review receipt adapter is available; missing reliable Stop body persists "no verifiable receipt".',
       downgrade:
-        'Stay pending_verifier or reviewed_unverified and recheck on the next UI call instead of claiming a receipt.',
+        'Stay pending_verifier with receipt missing (no verifiable receipt) and recheck on the next UI call instead of claiming a receipt.',
     },
     independentPass: {
       status: 'disabled',
@@ -182,9 +182,9 @@ function buildCapabilities(input: CapabilityInput): UiPreflightCapabilities {
       enabled: false,
       reasonCode: 'P2_UNVERIFIED',
       summary:
-        'independent_pass is disabled by default until P1/P2 adapters are proven; the maximum result is reviewed_unverified.',
+        'independent_pass is disabled by default until P1/P2 adapters are proven; review stays pending_verifier with unknown or missing dimensions.',
       downgrade:
-        'Report reviewed_unverified; same-chat review is only a second opinion, never independent_pass.',
+        'Report pending_verifier with modelIdentity, readOnly, and receipt unknown or missing; never claim independent_pass.',
     },
   };
 }
@@ -217,7 +217,7 @@ function buildDowngrades(checks: readonly UiPreflightCheck[]): UiPreflightDowngr
       id: 'independent-pass-disabled',
       reasonCode: 'P2_UNVERIFIED',
       summary: 'independent_pass is disabled by default.',
-      action: 'Report pending_verifier or reviewed_unverified; never claim independent_pass.',
+      action: 'Report pending_verifier with unknown/missing review dimensions; never claim independent_pass.',
     },
   ];
 
@@ -256,7 +256,7 @@ function buildUserMessage(
   authorization: UiPreflightAuthorization,
 ): string {
   if (ready) {
-    return `UI preflight static checks passed. Native handoff card is ${capabilities.nativeHandoffCard.enabled ? 'enabled' : 'disabled'}; manual fresh-chat review is the fallback. Authorization is ${authorization.status} and independent_pass is disabled.`;
+    return `UI preflight static checks passed. Native handoff card is ${capabilities.nativeHandoffCard.enabled ? 'enabled' : 'disabled'}; manual fresh-chat review is the fallback. Review stays pending_verifier with unknown/missing receipt. Authorization is ${authorization.status} and independent_pass is disabled.`;
   }
   return `UI preflight blocked by: ${blockers.join(', ')}. Fix the blocking checks or apply their documented downgrade; delivery cannot start while blocked.`;
 }

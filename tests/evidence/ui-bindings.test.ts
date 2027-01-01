@@ -79,6 +79,7 @@ function reportPayload(
   return {
     version: 1,
     schemaVersion: 2,
+    startedAt: '2027-01-01T10:00:00.000Z',
     generatedAt: '2027-01-01T10:05:00.000Z',
     runId: RUN_ID,
     round: ROUND,
@@ -402,6 +403,25 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
     expect(missingConfig.reasonCodes).toContain('CONFIG_DIGEST_MISSING');
   });
 
+  it('requires valid startedAt and generatedAt ordering when roundStartedAt is expected', () => {
+    const started = ROUND_STARTED_AT;
+    expect(bind([baseTest()], { metadata: { startedAt: started } }).owned).toBe(true);
+    const missingStarted = bind([baseTest()], { metadata: { startedAt: undefined } });
+    expect(missingStarted.owned).toBe(false);
+    expect(missingStarted.reasonCodes).toContain('MISSING_REPORT_STARTED_AT');
+    const invalidStarted = bind([baseTest()], { metadata: { startedAt: 'not-a-date' } });
+    expect(invalidStarted.reasonCodes).toContain('INVALID_REPORT_STARTED_AT');
+    const staleStarted = bind([baseTest()], {
+      metadata: { startedAt: '2027-01-01T09:59:59.000Z' },
+    });
+    expect(staleStarted.reasonCodes).toContain('STALE_REPORT_STARTED_AT');
+    const generatedBeforeStarted = bind([baseTest()], {
+      metadata: { startedAt: '2027-01-01T10:03:00.000Z', generatedAt: '2027-01-01T10:01:00.000Z' },
+    });
+    expect(generatedBeforeStarted.reasonCodes).toContain('REPORT_TIME_ORDER_INVALID');
+    expect(generatedBeforeStarted.owned).toBe(false);
+  });
+
   it('does not treat execution context metadata as per-test attribution', () => {
     const result = bind([
       baseTest({
@@ -624,6 +644,76 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
     expect(duplicate.acs['AC-1']?.status).toBe('unverified');
     expect(duplicate.acs['AC-1']?.reasonCodes).toContain('DUPLICATE_CASE');
     expect(duplicate.acs['AC-1']?.tests).toEqual([]);
+  });
+
+  it('keeps the latest failed attempt with valid metadata as failed evidence', () => {
+    const result = bind([
+      baseTest({ testId: 'retry-valid', status: 'passed', retry: 0, attempt: 1 }),
+      baseTest({
+        testId: 'retry-valid',
+        status: 'failed',
+        retry: 1,
+        attempt: 2,
+        failures: [
+          {
+            message: 'latest assertion failed',
+            location: { file: 'tests/e2e/order-export.spec.ts', line: 12, column: 3 },
+          },
+        ],
+      }),
+    ]);
+    expect(result.acs['AC-1']).toMatchObject({ status: 'bound', allPassed: false });
+    expect(result.acs['AC-1']?.tests).toHaveLength(1);
+    expect(result.acs['AC-1']?.tests[0]).toMatchObject({ status: 'failed', attempt: 2 });
+    expect(result.acs['AC-1']?.failureAssertions[0]?.message).toBe('latest assertion failed');
+  });
+
+  it('never falls back to an earlier success when the latest attempt fails without state', () => {
+    const result = bind([
+      baseTest({ testId: 'retry-case', status: 'passed', retry: 0, attempt: 1 }),
+      baseTest({
+        testId: 'retry-case',
+        status: 'failed',
+        retry: 1,
+        attempt: 2,
+        state: undefined,
+        failures: [
+          {
+            message: 'latest exception without state',
+            location: { file: 'tests/e2e/order-export.spec.ts', line: 24, column: 44 },
+          },
+        ],
+      }),
+      baseTest({
+        testId: 'other-file-case',
+        title: 'AC-1 other file',
+        file: 'tests/e2e/other.spec.ts',
+        explicitAcIds: ['AC-1'],
+        annotations: [{ type: 'ac', description: 'AC-1' }],
+      }),
+    ]);
+    const ac1 = result.acs['AC-1'];
+    expect(ac1?.status).toBe('unverified');
+    expect(ac1?.allPassed).toBe(false);
+    expect(ac1?.tests.map((test) => test.testId)).not.toContain('retry-case');
+    expect(ac1?.tests.map((test) => test.testId)).toContain('other-file-case');
+    expect(ac1?.reasonCodes).toEqual(
+      expect.arrayContaining(['MISSING_STATE', 'LATEST_ATTEMPT_INVALID']),
+    );
+    expect(ac1?.failureAssertions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ testId: 'retry-case', message: 'latest exception without state' }),
+      ]),
+    );
+    expect(result.unboundTests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          testId: 'retry-case',
+          status: 'failed',
+          reasonCodes: expect.arrayContaining(['MISSING_STATE', 'LATEST_ATTEMPT_INVALID']),
+        }),
+      ]),
+    );
   });
 
   it('accepts bound test records in the additive manifest schema', () => {

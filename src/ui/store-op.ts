@@ -223,6 +223,20 @@ export async function commitUiOpState(
       details: { opId: options.opId, existingInputHash: existing.inputHash },
     });
   }
+  if (existing.revBefore !== options.expectedRev) {
+    throw new UiProtocolError(
+      `Op ${options.opId} revBefore ${existing.revBefore} does not match expectedRev ${options.expectedRev}`,
+      {
+        reasonCode: 'STALE_REV',
+        exitCode: 2,
+        details: {
+          opId: options.opId,
+          revBefore: existing.revBefore,
+          expectedRev: options.expectedRev,
+        },
+      },
+    );
+  }
   if (existing.status === 'completed') {
     const run = await loadUiRunState(options);
     if (!run) {
@@ -233,6 +247,34 @@ export async function commitUiOpState(
       });
     }
     return { state: run, record: existing };
+  }
+  const parsedResult = UiEnvelopeSchema.safeParse(options.result);
+  if (!parsedResult.success) {
+    throw new UiProtocolError('Invalid op result envelope', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: { issues: parsedResult.error.issues },
+    });
+  }
+  const result = parsedResult.data;
+  if (
+    result.runId !== options.runId ||
+    result.scope !== options.scope ||
+    result.opId !== options.opId ||
+    result.rev !== options.expectedRev + 1
+  ) {
+    throw new UiProtocolError('Op result envelope does not match op identity or rev', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: {
+        opId: options.opId,
+        expectedRev: options.expectedRev + 1,
+        resultRunId: result.runId,
+        resultScope: result.scope,
+        resultOpId: result.opId,
+        resultRev: result.rev,
+      },
+    });
   }
   const state = await saveUiRunState({
     ...options,

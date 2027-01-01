@@ -113,15 +113,35 @@ export function checkReportOwnership(
     addReason(reasons, 'MODE_MISMATCH');
   }
   if (expectation.roundStartedAt !== undefined) {
-    if (meta.generatedAt === undefined) {
-      addReason(reasons, 'MISSING_REPORT_TIME');
+    const roundStarted = Date.parse(expectation.roundStartedAt);
+    if (!Number.isFinite(roundStarted)) {
+      addReason(reasons, 'INVALID_ROUND_STARTED_AT');
     } else {
-      const generated = Date.parse(meta.generatedAt);
-      const started = Date.parse(expectation.roundStartedAt);
-      if (!Number.isFinite(generated) || !Number.isFinite(started)) {
-        addReason(reasons, 'INVALID_REPORT_TIME');
-      } else if (generated < started) {
-        addReason(reasons, 'STALE_REPORT_TIME');
+      let reportStarted: number | undefined;
+      if (meta.startedAt === undefined) {
+        addReason(reasons, 'MISSING_REPORT_STARTED_AT');
+      } else {
+        reportStarted = Date.parse(meta.startedAt);
+        if (!Number.isFinite(reportStarted)) {
+          addReason(reasons, 'INVALID_REPORT_STARTED_AT');
+        } else if (reportStarted < roundStarted) {
+          addReason(reasons, 'STALE_REPORT_STARTED_AT');
+        }
+      }
+      if (meta.generatedAt === undefined) {
+        addReason(reasons, 'MISSING_REPORT_TIME');
+      } else {
+        const generated = Date.parse(meta.generatedAt);
+        if (!Number.isFinite(generated)) {
+          addReason(reasons, 'INVALID_REPORT_TIME');
+        } else {
+          if (generated < roundStarted) {
+            addReason(reasons, 'STALE_REPORT_TIME');
+          }
+          if (reportStarted !== undefined && generated < reportStarted) {
+            addReason(reasons, 'REPORT_TIME_ORDER_INVALID');
+          }
+        }
       }
     }
   }

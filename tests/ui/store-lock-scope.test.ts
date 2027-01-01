@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -216,6 +217,74 @@ describe('worktree lock path scope independence', () => {
         instance: linked.record.instance,
       }),
     ).toBe(true);
+  });
+
+  it('recovers stale ownership claims atomically under concurrent contenders', async () => {
+    const repo = await makeTempRepo();
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const deadPid = child.pid;
+    await new Promise<void>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', () => resolve());
+    });
+    expect(deadPid).toBeDefined();
+    if (!deadPid) {
+      throw new Error('missing dead pid');
+    }
+    const expired = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
+    const gitDir = await resolveCanonicalGitDir(repo);
+    const claimsDir = `${uiLockPath(gitDir)}.claims`;
+    await mkdir(claimsDir, { recursive: true });
+    await writeFile(
+      path.join(claimsDir, `000000000000000-${deadPid}-stale.claim`),
+      JSON.stringify({
+        version: 1,
+        host: os.hostname(),
+        pid: deadPid,
+        instance: 'crashed-claim',
+        name: `000000000000000-${deadPid}-stale.claim`,
+        acquiredAt: new Date(1_000_000).toISOString(),
+      }),
+      'utf8',
+    );
+    const results = await Promise.allSettled(
+      Array.from({ length: 3 }, () =>
+        acquireWorktreeLock({
+          repoRoot: repo,
+          stateDir: STATE_DIR,
+          worktreeKey: WORKTREE_KEY,
+          ttlMs: 5000,
+          now: 1_010_000,
+        }),
+      ),
+    );
+    const winners = results.filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireWorktreeLock>>> =>
+        result.status === 'fulfilled',
+    );
+    expect(winners.length).toBe(1);
+    const winner = winners[0]?.value;
+    expect(winner).toBeDefined();
+    if (!winner) {
+      throw new Error('missing takeover winner');
+    }
+    expect(winner.record.instance).not.toBe(expired.record.instance);
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        expect(result.reason).toBeInstanceOf(UiProtocolError);
+        expect((result.reason as UiProtocolError).reasonCode).toBe('LOCK_CONFLICT');
+      }
+    }
+    expect(await readdir(claimsDir).catch(() => [])).toEqual([]);
+    expect((await readdir(path.dirname(winner.path))).filter((name) => name.includes('.takeover'))).toEqual([]);
   });
 
   it('fails closed outside a git repository', async () => {

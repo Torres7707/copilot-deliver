@@ -153,6 +153,16 @@ describe('runUiPreflight', () => {
     );
     expect(report.userMessage).not.toMatch(/\bsuccess/i);
     expect(JSON.stringify(report)).not.toContain('"policyAllowed":true');
+    expect(report.capabilities.readOnlyVerifierTools.downgrade).toMatch(/pending_verifier/);
+    expect(report.capabilities.readOnlyVerifierTools.downgrade).toMatch(/unknown/i);
+    expect(report.capabilities.reviewReceipt.downgrade).toMatch(/pending_verifier/);
+    expect(report.capabilities.reviewReceipt.downgrade).toMatch(/missing/i);
+    expect(report.capabilities.independentPass.downgrade).toMatch(/pending_verifier/);
+    expect(report.capabilities.independentPass.downgrade).toMatch(/unknown|missing/i);
+    expect(report.downgrades.find((item) => item.id === 'independent-pass-disabled')?.action).toMatch(
+      /pending_verifier/,
+    );
+    expect(JSON.stringify(report)).not.toContain('reviewed_unverified');
   });
 
   it('reports static hooks config pass separately from unknown active signal and rejects unknown events', async () => {
