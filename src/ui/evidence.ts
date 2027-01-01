@@ -19,6 +19,8 @@ import { parsePlaywrightReportDocument } from '../evidence/playwright-parser.js'
 import { assertFreshReportPath, deriveRoundDir } from './evidence-archive.js';
 import { bindEvidenceReport, type EvidenceTestBindingMetadata } from './bindings.js';
 import { evaluateStrictEntries } from './evidence-evaluate.js';
+import { failedCheck, stableStringify } from './evidence-check-helpers.js';
+import { sealedAttachmentIndex } from './evidence-index.js';
 
 export interface StrictEvidenceExpectation {
   cwd?: string;
@@ -63,19 +65,6 @@ export interface VerifyStrictEvidenceInput {
   expectedRound?: number;
   expectedSpecSha256?: string;
   git?: GitClient;
-}
-
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
-  }
-  if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, item]) => item !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
 }
 
 async function readCommittedBytes(
@@ -272,23 +261,6 @@ export async function archiveStrictEvidenceRound(
   };
 }
 
-function failedCheck(
-  manifestPath: string,
-  reasonCodes: StrictEvidenceReasonCode[],
-  mismatches: string[],
-): StrictEvidenceCheckResult {
-  return {
-    ok: false,
-    degraded: reasonCodes.includes('LEGACY_MANIFEST'),
-    reasonCodes,
-    mismatches,
-    manifestPath,
-    commitMatches: false,
-    specMatches: false,
-    rawReportMatches: false,
-  };
-}
-
 /**
  * Re-verifies a sealed strict round against the actual Git H, committed specification/config,
  * archived raw report digest, T04 exact bindings and every attachment hash. Legacy v1 manifests
@@ -476,6 +448,7 @@ export async function verifyStrictEvidenceRound(
     ...(manifest.roundStartedAt !== undefined
       ? { roundStartedAt: manifest.roundStartedAt }
       : {}),
+    sealed: sealedAttachmentIndex(manifest.entries),
     config,
     viewports: config.evidence.viewports,
     requireAxe: config.evidence.requireAxe,

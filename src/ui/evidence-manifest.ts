@@ -30,6 +30,14 @@ export const StrictEvidenceReasonCodeSchema = z.enum([
   'CONFIG_MISMATCH',
   'CONFIG_DIGEST_MISSING',
   'UNABLE_TO_READ_ARTIFACT',
+  'MISSING_ARCHIVED_ATTACHMENT',
+  'ATTACHMENT_HASH_MISMATCH',
+  'MISSING_AXE_ATTACHMENT',
+  'INVALID_AXE_ATTACHMENT',
+  'MISSING_COVERAGE_ATTACHMENT',
+  'MISSING_UNIT_ATTACHMENT',
+  'FORGED_ARCHIVED_CHECK',
+  'MANIFEST_ARCHIVE_MISMATCH',
 ]);
 export type StrictEvidenceReasonCode = z.infer<typeof StrictEvidenceReasonCodeSchema>;
 
@@ -55,6 +63,12 @@ export const StrictEvidenceAcEntrySchema = z.object({
   viewports: z.array(z.string().min(1)),
   axeViolations: z.number().int().min(0),
   axeVerified: z.boolean(),
+  axeAttachments: z.array(z.object({
+    path: z.string().min(1),
+    sha256: z.string().regex(SHA256_PATTERN),
+    testId: z.string().min(1),
+    sourcePath: z.string().min(1).optional(),
+  })).optional(),
   unitEvidence: EvidenceUnitEvidenceSchema.optional(),
   coverage: EvidenceCoverageSchema.optional(),
 });
