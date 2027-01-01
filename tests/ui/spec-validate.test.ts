@@ -397,3 +397,86 @@ describe('HTML comment hiding in UI spec validation', () => {
     expect(issueCodes(hiddenList)).toContain('MISSING_OUT_OF_SCOPE');
   });
 });
+
+describe('Markdown visibility state machine and Unicode text', () => {
+  it('does not let fenced content opened inside a multiline comment become visible contract text', () => {
+    const commentedFence = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '## Frozen Contract\n\n<!--\n```yaml\nGET /api/orders:\n```\n-->\n\n',
+    );
+    expect(issueCodes(commentedFence)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const commentedFenceWithVisibleText = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '## Frozen Contract\n\n<!--\n```yaml\n```\nvisible contract text\n-->\n\n',
+    );
+    expect(issueCodes(commentedFenceWithVisibleText)).toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('ignores comments inside fenced code but keeps fenced contract examples visible', () => {
+    const commentMarkerInsideFence = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '```yaml\n# <!-- visible example\nGET /api/orders:\n  response: Order[]\n```',
+    );
+    const result = validateSpecDraft(commentMarkerInsideFence);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.contractSection).toContain('GET /api/orders');
+    }
+  });
+
+  it('does not accept structural declarations or headings hidden inside fenced code', () => {
+    const fencedTitle = VALID_SPEC.replace(
+      '# Order Export\n',
+      '```markdown\n# Order Export\n```\n',
+    );
+    expect(issueCodes(fencedTitle)).toContain('MISSING_TITLE');
+
+    const fencedAc = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.\n- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.\n',
+      '```markdown\n- **AC-1**: Users export the current filtered order list as CSV.\n- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.\n```\n',
+    );
+    expect(issueCodes(fencedAc)).toContain('MISSING_ACCEPTANCE_CRITERIA');
+
+    const fencedSections = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n## Out of Scope\n\n- Scheduled exports.\n',
+      '```markdown\n## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n## Out of Scope\n\n- Scheduled exports.\n```\n',
+    );
+    const codes = issueCodes(fencedSections);
+    expect(codes).toContain('MISSING_FROZEN_CONTRACT');
+    expect(codes).toContain('MISSING_OUT_OF_SCOPE');
+  });
+
+  it('accepts valid non-Latin non-CJK contract and out-of-scope content', () => {
+    const unicodeSpec = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '- Повертає звіт.',
+    ).replace('- Scheduled exports.', '- Експорт за розкладом.');
+    const result = validateSpecDraft(unicodeSpec);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.contractSection).toContain('Повертає звіт');
+      expect(result.spec.outOfScope).toEqual(['Експорт за розкладом.']);
+    }
+  });
+
+  it('rejects punctuation-only visible contract and out-of-scope text', () => {
+    const punctuationOnly = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '- --- !!!',
+    ).replace('- Scheduled exports.', '- ??? ...');
+    const codes = issueCodes(punctuationOnly);
+    expect(codes).toContain('MISSING_FROZEN_CONTRACT');
+    expect(codes).toContain('MISSING_OUT_OF_SCOPE');
+  });
+
+  it('treats a comment marker after a valid fence opener as fenced example text', () => {
+    const fencedWithMarker = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '```yaml\n# visible example <!-- never closes a fence\nGET /api/orders:\n  response: Order[]\n```',
+    ).replace('## Out of Scope\n\n- Scheduled exports.\n', '');
+    const codes = issueCodes(fencedWithMarker);
+    expect(codes).not.toContain('MISSING_FROZEN_CONTRACT');
+    expect(codes).toContain('MISSING_OUT_OF_SCOPE');
+  });
+});
