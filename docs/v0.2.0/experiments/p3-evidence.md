@@ -1,5 +1,7 @@
 # P3 订单证据实验记录（A 批）
 
+决策：**FAIL**（旧证据链复现假绿与旧报告/旧 preview 复用；在 T04/T08 修复前禁止放行）。
+
 日期：2027-01-01。范围：v0.2.0 规划第 3、4、8、9 节及 P3（订单证据）。
 
 ## 基线与边界
@@ -82,7 +84,16 @@ JSON
 ( cd "$LAB" && node "$REPO/dist/bin/copilot-deliver.js" evidence --check --spec docs/specs/fixture-export.md --json )
 ```
 
-预期复验结果：第一条退出 0，`ok:true`、`summary {total:2, verified:2, failed:0, unverified:0}`（AC-1/AC-2 均被旧报告中的标题/AC 号命中）；第二条退出 0，`ok:true`、`commitMatches:true`。尽管配置要求 `requireAxe:true` 与双视口，报告没有任何截图和 axe，仍被判通过；这正是 P3 要复现的缺口。
+预期复验结果：第一条退出 0，`ok:true`、`summary {total:2, verified:2, failed:0, unverified:0}`；第二条退出 0，`ok:true`、`commitMatches:true`。尽管配置要求 `requireAxe:true` 与双视口，报告没有任何截图和 axe，仍被判通过；这正是 P3 要复现的缺口。
+
+fixture 两项 AC 的命中测试（均与导出无关，证明裸 AC 号/标题串规格）：
+
+| Fixture AC | 命中的旧报告测试（均 `passed`、无截图/axe） | 命中方式 |
+| --- | --- | --- |
+| AC-1（汇总条显示可见行数与金额合计） | `desktop > legacy-list.spec.ts > Legacy List > AC-1 legacy list renders rows`；`mobile > legacy-details.spec.ts > Legacy List > shows unrelated details for AC-1 and AC-2` | 第一条 `acIds: ["AC-1"]`；第三条无 `acIds`/annotation，仅标题含 `AC-1 and AC-2`，仍被 `extractAcIds` 解析命中 |
+| AC-2（导出 `rows.csv` 且顺序与可见行一致） | `desktop > legacy-list.spec.ts > Legacy List > AC-2 legacy list remembers selection`；`mobile > legacy-details.spec.ts > Legacy List > shows unrelated details for AC-1 and AC-2` | 第二条 `acIds: ["AC-2"]`；第三条标题解析同时命中 AC-1/AC-2 |
+
+两项 AC 均无 CSV/汇总断言却被判 `verified`，T04 必须按规格路径+摘要与测试来源精确过滤，T08 必须拒绝此类旧格式与缺失附件。
 
 本仓库自身测试：`pnpm test` 首次 341/342 通过，`tests/hooks/hooks-shell-readonly.test.ts` 的 jq 测试在 5s 超时（与 evidence 无关）；该用例加 `--testTimeout=20000` 单独重跑通过。`pnpm vitest run tests/evidence tests/cli` 70/70 通过。
 
