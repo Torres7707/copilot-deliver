@@ -31,7 +31,8 @@ export interface StrictEvidenceExpectation {
   baseSha?: string;
   treeSha?: string;
   configSha256?: string;
-  roundStartedAt?: string;
+  /** Required by the strict path: the report startedAt must be >= roundStartedAt. */
+  roundStartedAt: string;
   viewports?: readonly string[];
   requireAxe?: boolean;
   bindings?: readonly EvidenceTestBindingMetadata[];
@@ -163,6 +164,26 @@ export async function archiveStrictEvidenceRound(
     JSON.parse(rawBytes.toString('utf8')) as unknown,
     reportPath,
   );
+  if (
+    typeof input.roundStartedAt !== 'string' ||
+    !Number.isFinite(Date.parse(input.roundStartedAt))
+  ) {
+    throw new ConfigError('Strict evidence requires a valid roundStartedAt timestamp');
+  }
+  const reportStarted = report.metadata.startedAt;
+  const reportGenerated = report.metadata.generatedAt;
+  if (
+    reportStarted === undefined ||
+    reportGenerated === undefined ||
+    !Number.isFinite(Date.parse(reportStarted)) ||
+    !Number.isFinite(Date.parse(reportGenerated)) ||
+    Date.parse(reportStarted) < Date.parse(input.roundStartedAt) ||
+    Date.parse(reportGenerated) < Date.parse(reportStarted)
+  ) {
+    throw new ConfigError(
+      'Strict evidence requires a fresh report with startedAt >= roundStartedAt and generatedAt >= startedAt',
+    );
+  }
   const viewports = [...(input.viewports ?? config.evidence.viewports)];
   const requireAxe = input.requireAxe ?? config.evidence.requireAxe;
   const binding = bindEvidenceReport({
@@ -177,7 +198,7 @@ export async function archiveStrictEvidenceRound(
       ...(input.baseSha !== undefined ? { baseSha: input.baseSha } : {}),
       ...(input.treeSha !== undefined ? { treeSha: input.treeSha } : {}),
       ...(configSha256 !== undefined ? { configSha256 } : {}),
-      ...(input.roundStartedAt !== undefined ? { roundStartedAt: input.roundStartedAt } : {}),
+      roundStartedAt: input.roundStartedAt,
       requiredViewports: viewports,
       ...(input.bindings !== undefined ? { bindings: input.bindings } : {}),
     },
@@ -215,8 +236,8 @@ export async function archiveStrictEvidenceRound(
     ...(input.baseSha !== undefined ? { baseSha: input.baseSha } : {}),
     ...(input.treeSha !== undefined ? { treeSha: input.treeSha } : {}),
     ...(configSha256 !== undefined ? { configSha256 } : {}),
-    ...(input.roundStartedAt !== undefined ? { roundStartedAt: input.roundStartedAt } : {}),
-    generatedAt: report.metadata.generatedAt ?? new Date().toISOString(),
+    roundStartedAt: input.roundStartedAt,
+    generatedAt: reportGenerated,
     viewports,
     requireAxe,
     rawReport: {
@@ -452,6 +473,9 @@ export async function verifyStrictEvidenceRound(
     reportPath,
     reportDir: path.dirname(reportPath),
     binding,
+    ...(manifest.roundStartedAt !== undefined
+      ? { roundStartedAt: manifest.roundStartedAt }
+      : {}),
     config,
     viewports: config.evidence.viewports,
     requireAxe: config.evidence.requireAxe,
