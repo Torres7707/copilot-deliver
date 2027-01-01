@@ -1,0 +1,359 @@
+import { readdir } from 'node:fs/promises';
+import { z } from 'zod';
+import {
+  UI_PROTOCOL_VERSION,
+  UiEnvelopeSchema,
+  UiProtocolError,
+  assertUiStepAction,
+  type UiEnvelope,
+  type UiStepAction,
+} from './protocol.js';
+import {
+  assertSafeUiToken,
+  uiOpFilePath,
+  uiRunOpsDir,
+} from './scope.js';
+import {
+  atomicWriteJson,
+  isEnoent,
+  removeFileIfExists,
+  resolveSafeDirPath,
+} from './store-atomic.js';
+import {
+  UiOpRecordSchema,
+  loadUiOpRecord,
+  type UiOpFileOptions,
+  type UiOpRecord,
+  type UiOpStoreOptions,
+} from './store-op-record.js';
+import {
+  loadUiRunState,
+  saveUiRunState,
+  type UiRunState,
+} from './store-run.js';
+
+export * from './store-op-record.js';
+
+const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+export type UiOpBeginResult =
+  | { kind: 'started'; record: UiOpRecord }
+  | { kind: 'replay'; record: UiOpRecord }
+  | { kind: 'pending'; record: UiOpRecord };
+
+export type UiOpReconcileDecision =
+  | { outcome: 'applied'; result: UiEnvelope; revAfter?: number }
+  | { outcome: 'not_applied' }
+  | { outcome: 'unknown'; detail?: string };
+
+export type UiOpReconcileResult =
+  | { kind: 'replay'; record: UiOpRecord }
+  | { kind: 'recovered'; record: UiOpRecord }
+  | { kind: 'not_applied' };
+
+export async function beginUiOp(
+  options: UiOpFileOptions & {
+    action: UiStepAction | string;
+    inputHash: string;
+    expectedRev: number;
+    now?: string;
+  },
+): Promise<UiOpBeginResult> {
+  const action = assertUiStepAction(options.action);
+  if (!Sha256HexSchema.safeParse(options.inputHash).success) {
+    throw new UiProtocolError(`Invalid op input hash: ${options.inputHash}`, {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+    });
+  }
+  const existing = await loadUiOpRecord(options);
+  if (existing) {
+    if (existing.inputHash !== options.inputHash || existing.action !== action) {
+      throw new UiProtocolError(`Op ${options.opId} was already used with different input`, {
+        reasonCode: 'OP_INPUT_MISMATCH',
+        exitCode: 2,
+        details: {
+          opId: options.opId,
+          existingAction: existing.action,
+          existingInputHash: existing.inputHash,
+        },
+      });
+    }
+    return existing.status === 'completed'
+      ? { kind: 'replay', record: existing }
+      : { kind: 'pending', record: existing };
+  }
+
+  const run = await loadUiRunState(options);
+  if (!run) {
+    throw new UiProtocolError(`Unknown ui run: ${options.runId}`, {
+      reasonCode: 'UNKNOWN_RUN',
+      exitCode: 1,
+      details: { runId: options.runId, scope: options.scope },
+    });
+  }
+  if (run.rev !== options.expectedRev) {
+    throw new UiProtocolError(
+      `Stale rev for ${options.runId}: expected ${options.expectedRev}, actual ${run.rev}`,
+      {
+        reasonCode: 'STALE_REV',
+        exitCode: 2,
+        details: {
+          runId: options.runId,
+          expectedRev: options.expectedRev,
+          actualRev: run.rev,
+        },
+      },
+    );
+  }
+  const now = options.now ?? new Date().toISOString();
+  const candidate = {
+    protocolVersion: UI_PROTOCOL_VERSION,
+    opId: options.opId,
+    runId: options.runId,
+    scope: options.scope,
+    action,
+    inputHash: options.inputHash,
+    status: 'pending' as const,
+    revBefore: options.expectedRev,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const parsed = UiOpRecordSchema.safeParse(candidate);
+  if (!parsed.success) {
+    throw new UiProtocolError('Invalid pending op record', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: { issues: parsed.error.issues },
+    });
+  }
+  const opPath = uiOpFilePath(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.runId,
+    options.opId,
+  );
+  await atomicWriteJson(opPath, parsed.data, { rootDir: options.repoRoot, label: 'ui op record' });
+  return { kind: 'started', record: parsed.data };
+}
+
+export async function completeUiOp(
+  options: UiOpFileOptions & {
+    inputHash: string;
+    result: UiEnvelope;
+    revAfter?: number;
+    now?: string;
+  },
+): Promise<UiOpRecord> {
+  const existing = await loadUiOpRecord(options);
+  if (!existing) {
+    throw new UiProtocolError(`Unknown ui op: ${options.opId}`, {
+      reasonCode: 'UNKNOWN_OP',
+      exitCode: 1,
+      details: { opId: options.opId, runId: options.runId, scope: options.scope },
+    });
+  }
+  if (existing.inputHash !== options.inputHash) {
+    throw new UiProtocolError(`Op ${options.opId} input hash mismatch`, {
+      reasonCode: 'OP_INPUT_MISMATCH',
+      exitCode: 2,
+      details: { opId: options.opId, existingInputHash: existing.inputHash },
+    });
+  }
+  if (existing.status === 'completed') {
+    return existing;
+  }
+  const parsedResult = UiEnvelopeSchema.safeParse(options.result);
+  if (!parsedResult.success) {
+    throw new UiProtocolError('Invalid op result envelope', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: { issues: parsedResult.error.issues },
+    });
+  }
+  const now = options.now ?? new Date().toISOString();
+  const candidate = {
+    ...existing,
+    status: 'completed' as const,
+    result: parsedResult.data,
+    ...(options.revAfter !== undefined ? { revAfter: options.revAfter } : {}),
+    updatedAt: now,
+  };
+  const parsed = UiOpRecordSchema.safeParse(candidate);
+  if (!parsed.success) {
+    throw new UiProtocolError('Invalid completed op record', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: { issues: parsed.error.issues },
+    });
+  }
+  const opPath = uiOpFilePath(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.runId,
+    options.opId,
+  );
+  await atomicWriteJson(opPath, parsed.data, { rootDir: options.repoRoot, label: 'ui op record' });
+  return parsed.data;
+}
+
+export async function commitUiOpState(
+  options: UiOpFileOptions & {
+    inputHash: string;
+    expectedRev: number;
+    nextState: UiRunState;
+    result: UiEnvelope;
+    now?: string;
+  },
+): Promise<{ state: UiRunState; record: UiOpRecord }> {
+  const existing = await loadUiOpRecord(options);
+  if (!existing) {
+    throw new UiProtocolError(`Unknown ui op: ${options.opId}`, {
+      reasonCode: 'UNKNOWN_OP',
+      exitCode: 1,
+      details: { opId: options.opId, runId: options.runId, scope: options.scope },
+    });
+  }
+  if (existing.inputHash !== options.inputHash) {
+    throw new UiProtocolError(`Op ${options.opId} input hash mismatch`, {
+      reasonCode: 'OP_INPUT_MISMATCH',
+      exitCode: 2,
+      details: { opId: options.opId, existingInputHash: existing.inputHash },
+    });
+  }
+  if (existing.status === 'completed') {
+    const run = await loadUiRunState(options);
+    if (!run) {
+      throw new UiProtocolError(`Unknown ui run: ${options.runId}`, {
+        reasonCode: 'UNKNOWN_RUN',
+        exitCode: 1,
+        details: { runId: options.runId, scope: options.scope },
+      });
+    }
+    return { state: run, record: existing };
+  }
+  const state = await saveUiRunState({
+    ...options,
+    state: options.nextState,
+    expectedRev: options.expectedRev,
+    now: options.now,
+  });
+  const record = await completeUiOp({
+    repoRoot: options.repoRoot,
+    stateDir: options.stateDir,
+    scope: options.scope,
+    runId: options.runId,
+    opId: options.opId,
+    inputHash: options.inputHash,
+    result: options.result,
+    revAfter: state.rev,
+    now: options.now,
+  });
+  return { state, record };
+}
+
+export async function reconcileUiOp(
+  options: UiOpFileOptions & {
+    inputHash?: string;
+    reconcile: (record: UiOpRecord) => Promise<UiOpReconcileDecision>;
+    now?: string;
+  },
+): Promise<UiOpReconcileResult> {
+  const existing = await loadUiOpRecord(options);
+  if (!existing) {
+    throw new UiProtocolError(`Unknown ui op: ${options.opId}`, {
+      reasonCode: 'UNKNOWN_OP',
+      exitCode: 1,
+      details: { opId: options.opId, runId: options.runId, scope: options.scope },
+    });
+  }
+  if (options.inputHash !== undefined && existing.inputHash !== options.inputHash) {
+    throw new UiProtocolError(`Op ${options.opId} input hash mismatch`, {
+      reasonCode: 'OP_INPUT_MISMATCH',
+      exitCode: 2,
+      details: { opId: options.opId, existingInputHash: existing.inputHash },
+    });
+  }
+  if (existing.status === 'completed') {
+    return { kind: 'replay', record: existing };
+  }
+  const decision = await options.reconcile(existing);
+  if (decision.outcome === 'unknown') {
+    throw new UiProtocolError(`Pending op ${options.opId} requires manual reconciliation`, {
+      reasonCode: 'OP_RECONCILIATION_REQUIRED',
+      exitCode: 1,
+      details: { opId: options.opId, runId: options.runId, detail: decision.detail },
+    });
+  }
+  if (decision.outcome === 'not_applied') {
+    const opPath = uiOpFilePath(
+      options.repoRoot,
+      options.stateDir,
+      options.scope,
+      options.runId,
+      options.opId,
+    );
+    await removeFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
+    return { kind: 'not_applied' };
+  }
+  const record = await completeUiOp({
+    repoRoot: options.repoRoot,
+    stateDir: options.stateDir,
+    scope: options.scope,
+    runId: options.runId,
+    opId: options.opId,
+    inputHash: existing.inputHash,
+    result: decision.result,
+    revAfter: decision.revAfter,
+    now: options.now,
+  });
+  return { kind: 'recovered', record };
+}
+
+export async function listUiOps(options: UiOpStoreOptions): Promise<UiOpRecord[]> {
+  const opsDir = uiRunOpsDir(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.runId,
+  );
+  const resolvedOps = await resolveSafeDirPath(options.repoRoot, opsDir, {
+    create: false,
+    label: 'ui ops directory',
+  });
+  if (!resolvedOps.exists) {
+    return [];
+  }
+  let entries;
+  try {
+    entries = await readdir(resolvedOps.path, { withFileTypes: true });
+  } catch (err) {
+    if (isEnoent(err)) {
+      return [];
+    }
+    throw err;
+  }
+  const records: UiOpRecord[] = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('.tmp-')) {
+      continue;
+    }
+    const opId = entry.name.slice(0, -'.json'.length);
+    try {
+      assertSafeUiToken(opId, 'opId');
+    } catch {
+      continue;
+    }
+    const record = await loadUiOpRecord({ ...options, opId });
+    if (record) {
+      records.push(record);
+    }
+  }
+  records.sort((a, b) => {
+    const created = a.createdAt.localeCompare(b.createdAt);
+    return created !== 0 ? created : a.opId.localeCompare(b.opId);
+  });
+  return records;
+}

@@ -57,6 +57,25 @@ export interface RunState {
   prUrl?: string;
   blockedFilePath?: string;
   specPath?: string;
+  // v0.2.0 UI extension fields (optional; old Runner records round-trip unchanged).
+  protocolVersion?: 'ui-v1';
+  phase?: string;
+  rev?: number;
+  origin?: string;
+  specDigest?: string | Record<string, unknown>;
+  approvalRef?: string;
+  baseSha?: string;
+  startHead?: string;
+  expectedHead?: string;
+  tree?: string;
+  policyDigest?: string;
+  round?: number;
+  op?: string | Record<string, unknown>;
+  receiptRefs?: Array<string | Record<string, unknown>>;
+  review?: Record<string, unknown>;
+  invalidation?: Array<string | Record<string, unknown>>;
+  branchBinding?: Record<string, unknown>;
+  autoSelectable?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -111,6 +130,28 @@ export const RunStateSchema = z.object({
   prUrl: z.string().min(1).optional(),
   blockedFilePath: z.string().min(1).optional(),
   specPath: z.string().min(1).optional(),
+  protocolVersion: z.literal('ui-v1').optional(),
+  phase: z.string().min(1).optional(),
+  rev: z.number().int().min(0).optional(),
+  origin: z.string().min(1).optional(),
+  specDigest: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional(),
+  approvalRef: z.string().min(1).optional(),
+  baseSha: z.string().min(1).optional(),
+  startHead: z.string().min(1).optional(),
+  expectedHead: z.string().min(1).optional(),
+  tree: z.string().min(1).optional(),
+  policyDigest: z.string().min(1).optional(),
+  round: z.number().int().min(1).optional(),
+  op: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional(),
+  receiptRefs: z
+    .array(z.union([z.string().min(1), z.record(z.string(), z.unknown())]))
+    .optional(),
+  review: z.record(z.string(), z.unknown()).optional(),
+  invalidation: z
+    .array(z.union([z.string().min(1), z.record(z.string(), z.unknown())]))
+    .optional(),
+  branchBinding: z.record(z.string(), z.unknown()).optional(),
+  autoSelectable: z.boolean().optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 });
