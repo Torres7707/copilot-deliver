@@ -498,19 +498,74 @@ describe('draft persistence validity', () => {
 });
 
 describe('grill-spec skill asset', () => {
-  it('exports an unregistered skill asset that uses stdin drafts and never approves or writes specs', () => {
-    const skill = buildGrillSpecSkill();
+  const skill = buildGrillSpecSkill();
+  const content = skill.content;
+
+  it('exports an optional, non-auto-invoked skill asset without a model claim', () => {
     expect(skill.path).toBe(GRILL_SPEC_SKILL_PATH);
     expect(skill.path).toBe('.github/skills/grill-spec/SKILL.md');
-    expect(skill.content.startsWith('---\n')).toBe(true);
-    expect(skill.content).toMatch(/^name:\s+grill-spec$/m);
-    expect(skill.content).toMatch(/^description:\s+.+$/m);
-    expect(skill.content).not.toMatch(/^model:\s*/m);
-    expect(skill.content).toContain('ui draft');
-    expect(skill.content).toContain('--input -');
-    expect(skill.content).toContain('--action adopt');
-    expect(skill.content).toContain('docs/specs');
-    expect(skill.content).toContain('Not written to docs/specs');
-    expect(skill.content).toMatch(/never approve|NEVER approve/i);
+    expect(content.startsWith('---\n')).toBe(true);
+    expect(content).toMatch(/^name:\s+grill-spec$/m);
+    expect(content).toMatch(/^description:\s+.+$/m);
+    expect(content).toMatch(/^disable-model-invocation:\s+true$/m);
+    expect(content).not.toMatch(/^model:\s*/m);
+    expect(content).not.toMatch(/under docs\/specs/i);
+    expect(content).not.toMatch(/Ask one focused round/i);
+  });
+
+  it('investigates repository facts first and interviews in dependency-ordered frontier rounds', () => {
+    expect(content).toContain('design tree');
+    expect(content).toContain('frontier');
+    expect(content).toContain('_template.md');
+    expect(content).toContain('existing specs');
+    expect(content).toContain('docs/feature-map.md');
+    expect(content).toContain('schemas/openapi.yaml');
+    expect(content).toContain('source code');
+    expect(content).toContain('tests');
+    expect(content).toContain('contract');
+    expect(content).toContain('Facts are your job');
+    expect(content).toContain('Q1');
+    expect(content).toContain('Recommended answer');
+    expect(content).toMatch(/wait for the user'?s answers?/i);
+    expect(content).toMatch(/recompute/i);
+    expect(content).toMatch(/later round/i);
+    expect(content).toMatch(/never ask the user (?:for|to provide) (?:a )?spec path|do not ask the user (?:for|to provide)/i);
+    expect(content).toMatch(/terminal commands/i);
+  });
+
+  it('separately confirms understanding, displays full text, path, and hash, and treats confirmation as content-only', () => {
+    expect(content).toMatch(/explicit(?:ly)? confirm(?:ation)? of (?:shared )?understanding/i);
+    expect(content).toMatch(/frontier is empty/i);
+    expect(content).toMatch(/complete, template-shaped draft/i);
+    expect(content).toMatch(/full text/i);
+    expect(content).toMatch(/target (?:relative )?path/i);
+    expect(content).toMatch(/SHA-256/);
+    expect(content).toMatch(/explicit user confirmation/i);
+    expect(content).toMatch(/content confirmation only/i);
+    expect(content).toMatch(/P0/);
+    expect(content).toMatch(/cannot grant (?:write )?authority|does not grant/i);
+    expect(content).toMatch(/pending governance registration/i);
+    expect(content).toMatch(/registered existing spec/i);
+    expect(content).toContain('/deliver');
+    expect(content).toMatch(/Stage 0[^.\n]*(?:never skipped|not skipped)/i);
+    expect(content).toMatch(/never (?:approve|writes?|write)|NEVER (?:approve|write)/i);
+    expect(content).toContain('Not written to docs/specs');
+  });
+
+  it('uses a safe ignored single-use input file for stdin redirection and falls back to display-only', () => {
+    expect(content).toContain('.copilot-deliver/ui-input/');
+    expect(content).toMatch(/<random[^>]*>\.md/);
+    expect(content).toMatch(/ignored/i);
+    expect(content).toMatch(/symlink|symbolic link/i);
+    expect(content).toMatch(/exclusive|does not already exist|already exists/i);
+    expect(content).toMatch(/single command/i);
+    expect(content).toMatch(/stdin redirect|<\s*\.copilot-deliver\/ui-input/i);
+    expect(content).toMatch(/clean ?up only (?:this|the) (?:single-use )?temp(?:orary)? file|remove only (?:this|the) (?:single-use )?temp(?:orary)? file/i);
+    expect(content).toMatch(/never (?:put|pass|concatenate|include)[^.\n]*(?:argv|command|log)/i);
+    expect(content).toMatch(/if (?:you )?(?:cannot|can'?t|lack)[^.\n]*(?:safe|capabilit)[^.\n]*(?:display|show) (?:only )?the draft/i);
+    expect(content).toContain('ui draft');
+    expect(content).toContain('--input -');
+    expect(content).toContain('--action adopt');
+    expect(content).toContain('docs/specs');
   });
 });
