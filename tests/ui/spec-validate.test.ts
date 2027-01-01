@@ -313,3 +313,87 @@ This document introduces excluded work.
     expect(issueCodes(titleOnly)).toContain('MISSING_OUT_OF_SCOPE');
   });
 });
+
+describe('HTML comment hiding in UI spec validation', () => {
+  it('rejects a complete hidden contract section even if the comment starts within another section', () => {
+    const hiddenContract = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '<!--\n## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n-->\n\n',
+    );
+    expect(issueCodes(hiddenContract)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const hiddenContractInline = VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '<!-- ## Frozen Contract\n- `GET /api/orders` returns `{ items: Order[] }`.\n-->\n\n',
+    );
+    expect(issueCodes(hiddenContractInline)).toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('rejects hidden AC declarations, visible AC descriptions, out-of-scope items, and title headings', () => {
+    const hiddenAc = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.\n- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.\n',
+      '<!--\n- **AC-1**: Users export the current filtered order list as CSV.\n- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.\n-->\n',
+    );
+    const hiddenAcCodes = issueCodes(hiddenAc);
+    expect(hiddenAcCodes).toContain('MISSING_ACCEPTANCE_CRITERIA');
+
+    const hiddenAcDescription = VALID_SPEC.replace(
+      '- **AC-1**: Users export the current filtered order list as CSV.',
+      '- **AC-1**:\n<!-- hidden description -->',
+    );
+    expect(issueCodes(hiddenAcDescription)).toContain('EMPTY_AC_DESCRIPTION');
+
+    const hiddenOutOfScope = VALID_SPEC.replace(
+      '## Out of Scope\n\n- Scheduled exports.\n',
+      '<!--\n## Out of Scope\n\n- Scheduled exports.\n-->\n',
+    );
+    expect(issueCodes(hiddenOutOfScope)).toContain('MISSING_OUT_OF_SCOPE');
+
+    const hiddenTitle = VALID_SPEC.replace(
+      '# Order Export',
+      '<!--\n# Order Export\n-->',
+    );
+    expect(issueCodes(hiddenTitle)).toContain('MISSING_TITLE');
+  });
+
+  it('preserves code fences and visible siblings while ignoring comments inside fenced code', () => {
+    const fenced = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '```yaml\n# Orders API\n# <!--\nGET /api/orders:\n  response: Order[]\n```',
+    );
+    expect(issueCodes(fenced)).toEqual([]);
+    const fencedResult = validateSpecDraft(fenced);
+    if (fencedResult.ok) {
+      expect(fencedResult.spec.contractSection).toContain('GET /api/orders');
+    }
+
+    const withVisibleContract = `${VALID_SPEC.replace(
+      '## Frozen Contract\n\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+      '## Frozen Contract\n\n<!--\n- hidden note\n-->\n- `GET /api/orders` returns `{ items: Order[] }`.\n\n',
+    )}`;
+    expect(issueCodes(withVisibleContract)).toEqual([]);
+
+    const withVisibleOutOfScope = `${VALID_SPEC.replace(
+      '## Out of Scope\n\n- Scheduled exports.\n',
+      '## Out of Scope\n\n- Scheduled exports.\n<!-- removed note -->\n',
+    )}`;
+    expect(issueCodes(withVisibleOutOfScope)).toEqual([]);
+  });
+
+  it('rejects hidden headings, content, and list items', () => {
+    const nearMissHeading = VALID_SPEC.replace('## Frozen Contract', '## Hidden Contract');
+    expect(issueCodes(nearMissHeading)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const hiddenTitle = VALID_SPEC.replace('# Order Export', '<!-- hidden --> # Order Export');
+    expect(issueCodes(hiddenTitle)).toContain('MISSING_TITLE');
+
+    const hiddenText = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '<!--\n- `GET /api/orders` returns `{ items: Order[] }`.\n-->',
+    );
+    expect(issueCodes(hiddenText)).toContain('MISSING_FROZEN_CONTRACT');
+
+    const hiddenList = VALID_SPEC.replace('- Scheduled exports.', '<!-- - Scheduled exports. -->');
+    expect(issueCodes(hiddenList)).toContain('MISSING_OUT_OF_SCOPE');
+  });
+});
