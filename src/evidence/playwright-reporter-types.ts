@@ -132,7 +132,7 @@ export interface PlaywrightReporterFailure {
   actual?: string;
 }
 
-export type PlaywrightViewportSource = 'project_config' | 'annotation';
+export type PlaywrightViewportSource = 'project_config' | 'annotation' | 'option_fallback';
 
 export interface PlaywrightReporterTestEntry {
   title: string;
@@ -154,6 +154,7 @@ export interface PlaywrightReporterTestEntry {
   explicitAcIds?: string[];
   specPath?: string;
   specSha256?: string;
+  bindingAmbiguous?: boolean;
   viewportSource?: PlaywrightViewportSource;
   annotations?: PlaywrightAnnotationLike[];
   failures?: PlaywrightReporterFailure[];

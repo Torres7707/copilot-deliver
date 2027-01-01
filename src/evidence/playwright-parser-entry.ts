@@ -164,16 +164,25 @@ export function applyExtendedEntryFields(
     (annotations !== undefined ? collectExplicitAcIds(annotations) : undefined);
   if (explicit !== undefined) entry.explicitAcIds = explicit;
 
-  const specFromAnnotations = annotations !== undefined
-    ? extractSpecBindingFromAnnotations(annotations)
-    : {};
-  const specPath = optionalNonEmptyString(rec, 'specPath') ?? specFromAnnotations.specPath;
-  if (specPath !== undefined) entry.specPath = specPath;
-  const specSha256 = optionalNonEmptyString(rec, 'specSha256') ?? specFromAnnotations.specSha256;
-  if (specSha256 !== undefined) entry.specSha256 = specSha256;
+  const specFromAnnotations =
+    annotations !== undefined
+      ? extractSpecBindingFromAnnotations(annotations)
+      : { ambiguous: false };
+  if (rec.bindingAmbiguous === true || specFromAnnotations.ambiguous) {
+    entry.bindingAmbiguous = true;
+  } else {
+    const specPath = optionalNonEmptyString(rec, 'specPath') ?? specFromAnnotations.specPath;
+    if (specPath !== undefined) entry.specPath = specPath;
+    const specSha256 = optionalNonEmptyString(rec, 'specSha256') ?? specFromAnnotations.specSha256;
+    if (specSha256 !== undefined) entry.specSha256 = specSha256;
+  }
 
   const viewportSource = rec.viewportSource;
-  if (viewportSource === 'project_config' || viewportSource === 'annotation') {
+  if (
+    viewportSource === 'project_config' ||
+    viewportSource === 'annotation' ||
+    viewportSource === 'option_fallback'
+  ) {
     entry.viewportSource = viewportSource satisfies PlaywrightViewportSource;
   }
 

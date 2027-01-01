@@ -40,8 +40,51 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
 
 const TRUNCATION_SUFFIX = '...[truncated]';
 
+function stripAnsiSequences(input: string): string {
+  let output = '';
+  for (let index = 0; index < input.length; index += 1) {
+    const code = input.charCodeAt(index);
+    if (code !== 27) {
+      output += input[index];
+      continue;
+    }
+    const next = input.charCodeAt(index + 1);
+    if (next === 91) {
+      let cursor = index + 2;
+      while (cursor < input.length) {
+        const current = input.charCodeAt(cursor);
+        cursor += 1;
+        if (current >= 0x40 && current <= 0x7e) {
+          break;
+        }
+      }
+      index = cursor - 1;
+      continue;
+    }
+    if (next === 93) {
+      let cursor = index + 2;
+      while (cursor < input.length) {
+        const current = input.charCodeAt(cursor);
+        if (current === 7) {
+          cursor += 1;
+          break;
+        }
+        if (current === 27 && input.charCodeAt(cursor + 1) === 92) {
+          cursor += 2;
+          break;
+        }
+        cursor += 1;
+      }
+      index = cursor - 1;
+      continue;
+    }
+    index += 1;
+  }
+  return output;
+}
+
 export function sanitizeText(value: string, maxLength: number): string {
-  let sanitized = value;
+  let sanitized = stripAnsiSequences(value);
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     sanitized = sanitized.replace(pattern, replacement);
   }

@@ -6,7 +6,6 @@ import {
 } from './playwright-reporter-execution.js';
 import { extractFailures } from './playwright-reporter-failures.js';
 import {
-  buildProjectViewportMap,
   collectExplicitAcIds,
   collectLegacyAcIds,
   deriveTestId,
@@ -20,6 +19,10 @@ import {
   resolveTestFile,
   resolveTestLocation,
 } from './playwright-reporter-provenance.js';
+import {
+  buildOptionViewportMap,
+  buildProjectViewportMap,
+} from './playwright-reporter-viewport.js';
 import {
   MAX_ROUTE_LENGTH,
   MAX_STATE_LENGTH,
@@ -122,6 +125,7 @@ export class CopilotDeliverPlaywrightReporter {
   private executionContext: Partial<UiExecutionContext> = {};
   private rootDir: string;
   private viewportMap = new Map<string, string>();
+  private optionViewportMap = new Map<string, string>();
   private startedAt: string | undefined;
 
   constructor(options: PlaywrightReporterOptions = {}) {
@@ -131,9 +135,7 @@ export class CopilotDeliverPlaywrightReporter {
     this.executionContext = { ...(envContext ?? {}), ...optionContext };
     this.extended = envContext !== undefined || hasV2Options(options);
     this.rootDir = options.rootDir ?? process.cwd();
-    if (this.extended) {
-      this.viewportMap = buildProjectViewportMap(undefined, options.projectViewports);
-    }
+    this.optionViewportMap = buildOptionViewportMap(options.projectViewports);
   }
 
   printsToStdio(): boolean {
@@ -150,7 +152,7 @@ export class CopilotDeliverPlaywrightReporter {
       // The execution cwd (or explicit project-root option) is the relative file root;
       // Playwright config.rootDir is often tests/e2e and must not drop path prefixes.
       this.rootDir = this.options.rootDir ?? process.cwd();
-      this.viewportMap = buildProjectViewportMap(configLike, this.options.projectViewports);
+      this.viewportMap = buildProjectViewportMap(configLike);
       this.startedAt = new Date().toISOString();
     }
   }
@@ -269,18 +271,32 @@ export class CopilotDeliverPlaywrightReporter {
     const testId = deriveTestId(test, file, location);
     const projectName = resolveProjectName(test, this.viewportMap);
     const annotationViewport = extractAnnotationValue(sanitizedAnnotations, 'viewport');
-    const projectViewport =
+    const configViewport =
       projectName !== undefined ? this.viewportMap.get(projectName) : undefined;
-    const resolvedViewport = projectViewport ?? annotationViewport;
+    const optionViewport =
+      projectName !== undefined ? this.optionViewportMap.get(projectName) : undefined;
+    const resolvedViewport = configViewport ?? optionViewport ?? annotationViewport;
+    const viewportSource =
+      configViewport !== undefined
+        ? 'project_config'
+        : optionViewport !== undefined
+          ? 'option_fallback'
+          : annotationViewport !== undefined
+            ? 'annotation'
+            : undefined;
 
     entry.mode = resolveEntryMode(annotations, this.options.mode ?? this.executionContext.mode);
     entry.explicitAcIds = collectExplicitAcIds(annotations);
     const specBinding = extractSpecBindingFromAnnotations(annotations);
-    if (specBinding.specPath !== undefined) {
-      entry.specPath = specBinding.specPath;
-    }
-    if (specBinding.specSha256 !== undefined) {
-      entry.specSha256 = specBinding.specSha256;
+    if (specBinding.ambiguous) {
+      entry.bindingAmbiguous = true;
+    } else {
+      if (specBinding.specPath !== undefined) {
+        entry.specPath = specBinding.specPath;
+      }
+      if (specBinding.specSha256 !== undefined) {
+        entry.specSha256 = specBinding.specSha256;
+      }
     }
     entry.annotations = sanitizedAnnotations;
     entry.failures = sanitizeFailures(extractFailures(result.errors, this.rootDir));
@@ -299,7 +315,9 @@ export class CopilotDeliverPlaywrightReporter {
     }
     if (resolvedViewport !== undefined) {
       entry.viewport = resolvedViewport;
-      entry.viewportSource = projectViewport !== undefined ? 'project_config' : 'annotation';
+      if (viewportSource !== undefined) {
+        entry.viewportSource = viewportSource;
+      }
     }
     if (typeof result.retry === 'number' && Number.isInteger(result.retry) && result.retry >= 0) {
       entry.retry = result.retry;

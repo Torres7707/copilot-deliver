@@ -109,6 +109,7 @@ export interface CandidateContext {
 
 export interface MappingIndex {
   byKey: Map<string, EvidenceTestBindingMetadata>;
+  conflicts: Map<string, Set<string>>;
 }
 
 export interface CandidateEvaluation {

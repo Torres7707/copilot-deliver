@@ -1,6 +1,7 @@
 import type { EvidenceMode } from '../core/spec-parser.js';
 import { readLocationLineColumn } from './playwright-parser-entry.js';
 import { extractFailures } from './playwright-reporter-failures.js';
+import { sanitizeAnnotations, sanitizeFailures } from './playwright-reporter-sanitize.js';
 import {
   collectExplicitAcIds,
   collectLegacyAcIds,
@@ -182,14 +183,20 @@ export function collectBuiltInSuiteTests(
           entry.mode = resolveEntryMode(testAnnotations, ctx.defaultMode);
           entry.explicitAcIds = collectExplicitAcIds(testAnnotations);
           const specBinding = extractSpecBindingFromAnnotations(testAnnotations);
-          if (specBinding.specPath !== undefined) entry.specPath = specBinding.specPath;
-          if (specBinding.specSha256 !== undefined) entry.specSha256 = specBinding.specSha256;
-          entry.annotations = testAnnotations.map((annotation) => ({ ...annotation }));
-          entry.failures = extractFailures(
-            Array.isArray(lastResult?.errors)
-              ? (lastResult.errors as PlaywrightTestErrorLike[])
-              : undefined,
-            ctx.rootDir,
+          if (specBinding.ambiguous) {
+            entry.bindingAmbiguous = true;
+          } else {
+            if (specBinding.specPath !== undefined) entry.specPath = specBinding.specPath;
+            if (specBinding.specSha256 !== undefined) entry.specSha256 = specBinding.specSha256;
+          }
+          entry.annotations = sanitizeAnnotations(testAnnotations);
+          entry.failures = sanitizeFailures(
+            extractFailures(
+              Array.isArray(lastResult?.errors)
+                ? (lastResult.errors as PlaywrightTestErrorLike[])
+                : undefined,
+              ctx.rootDir,
+            ),
           );
           if (caseId !== undefined) entry.testId = caseId;
           if (file !== undefined) entry.file = file;

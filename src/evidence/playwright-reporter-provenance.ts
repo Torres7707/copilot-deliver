@@ -3,8 +3,6 @@ import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import type {
   PlaywrightAnnotationLike,
   PlaywrightAttachmentLike,
-  PlaywrightProjectLike,
-  PlaywrightReporterConfigLike,
   PlaywrightReporterTestLocation,
   PlaywrightTestCaseLike,
   PlaywrightTestStatus,
@@ -18,6 +16,7 @@ const VALID_STATUSES = new Set<PlaywrightTestStatus>([
   'skipped',
   'interrupted',
 ]);
+const LEGACY_AC_ANNOTATION_TYPES = new Set(['ac']);
 const AC_ANNOTATION_TYPES = new Set(['ac', 'ac-id', 'acid', 'acids']);
 const SPEC_PATH_ANNOTATION_TYPES = new Set(['spec', 'spec-path', 'specpath']);
 const SPEC_SHA_ANNOTATION_TYPES = new Set([
@@ -157,7 +156,10 @@ export function collectLegacyAcIds(
 ): string[] {
   const parts: string[] = [title];
   for (const annotation of annotations) {
-    if (AC_ANNOTATION_TYPES.has(annotation.type.trim().toLowerCase()) && annotation.description) {
+    if (
+      LEGACY_AC_ANNOTATION_TYPES.has(annotation.type.trim().toLowerCase()) &&
+      annotation.description
+    ) {
       for (const token of annotation.description.split(',')) {
         const trimmed = token.trim();
         if (trimmed.length > 0) {
@@ -186,15 +188,62 @@ export function collectExplicitAcIds(
   return extractAcIds(parts.join(' '));
 }
 
+function collectDistinctAnnotationValues(
+  annotations: readonly PlaywrightAnnotationLike[],
+  types: ReadonlySet<string>,
+): string[] {
+  const values: string[] = [];
+  for (const annotation of annotations) {
+    if (types.has(annotation.type.trim().toLowerCase())) {
+      const value = annotation.description?.trim();
+      if (value && value.length > 0 && !values.includes(value)) {
+        values.push(value);
+      }
+    }
+  }
+  return values;
+}
+
+function modeValuesAmbiguous(annotations: readonly PlaywrightAnnotationLike[]): boolean {
+  const values = new Set<string>();
+  for (const annotation of annotations) {
+    if (!MODE_ANNOTATION_TYPES.has(annotation.type.trim().toLowerCase())) {
+      continue;
+    }
+    const raw = annotation.description?.trim();
+    if (!raw) {
+      continue;
+    }
+    const token = raw.toLowerCase();
+    const normalized = token === 'ui' || token === '界面'
+      ? 'ui'
+      : token === 'logic' || token === '逻辑'
+        ? 'logic'
+        : `invalid:${token}`;
+    values.add(normalized);
+  }
+  return values.size > 1;
+}
+
 export function extractSpecBindingFromAnnotations(
   annotations: readonly PlaywrightAnnotationLike[],
-): { specPath?: string; specSha256?: string } {
-  const specPath = extractAnnotationValueBySet(annotations, SPEC_PATH_ANNOTATION_TYPES);
-  const specSha256 = extractAnnotationValueBySet(annotations, SPEC_SHA_ANNOTATION_TYPES);
+): { specPath?: string; specSha256?: string; ambiguous: boolean } {
+  const paths = collectDistinctAnnotationValues(annotations, SPEC_PATH_ANNOTATION_TYPES);
+  const shas = collectDistinctAnnotationValues(annotations, SPEC_SHA_ANNOTATION_TYPES);
+  if (paths.length > 1 || shas.length > 1 || modeValuesAmbiguous(annotations)) {
+    return { ambiguous: true };
+  }
   return {
-    ...(specPath !== undefined ? { specPath } : {}),
-    ...(specSha256 !== undefined ? { specSha256 } : {}),
+    ...(paths[0] !== undefined ? { specPath: paths[0] } : {}),
+    ...(shas[0] !== undefined ? { specSha256: shas[0] } : {}),
+    ambiguous: false,
   };
+}
+
+export function hasAmbiguousBindingAnnotations(
+  annotations: readonly PlaywrightAnnotationLike[] | undefined,
+): boolean {
+  return annotations !== undefined && extractSpecBindingFromAnnotations(annotations).ambiguous;
 }
 
 export function extractModeFromAnnotations(
@@ -241,59 +290,6 @@ export function toRepoRelativePath(rawPath: string, rootDir: string): string | u
     return undefined;
   }
   return normalized;
-}
-
-export function resolveViewportString(value: unknown): string | undefined {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return /^\d+x\d+$/i.test(trimmed) ? trimmed.toLowerCase() : undefined;
-  }
-  if (typeof value === 'object' && value !== null) {
-    const rec = value as Record<string, unknown>;
-    const width = rec.width;
-    const height = rec.height;
-    if (
-      typeof width === 'number' &&
-      typeof height === 'number' &&
-      Number.isInteger(width) &&
-      Number.isInteger(height) &&
-      width > 0 &&
-      height > 0
-    ) {
-      return `${width}x${height}`;
-    }
-  }
-  return undefined;
-}
-
-export function buildProjectViewportMap(
-  config: PlaywrightReporterConfigLike | undefined,
-  overrides?: Record<string, string>,
-): Map<string, string> {
-  const map = new Map<string, string>();
-  const projects: PlaywrightProjectLike[] = Array.isArray(config?.projects)
-    ? config.projects
-    : [];
-  for (const project of projects) {
-    const name = typeof project.name === 'string' ? project.name.trim() : '';
-    if (name.length === 0) {
-      continue;
-    }
-    const viewport =
-      resolveViewportString(project.use?.viewport) ?? resolveViewportString(project.viewport);
-    if (viewport !== undefined) {
-      map.set(name, viewport);
-    }
-  }
-  if (overrides) {
-    for (const [name, raw] of Object.entries(overrides)) {
-      const viewport = resolveViewportString(raw);
-      if (name.trim().length > 0 && viewport !== undefined) {
-        map.set(name.trim(), viewport);
-      }
-    }
-  }
-  return map;
 }
 
 export function resolveProjectName(

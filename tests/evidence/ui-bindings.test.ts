@@ -465,6 +465,87 @@ describe('bindEvidenceReport strict spec + AC binding', () => {
     expect(conflict.acs['AC-1']?.reasonCodes).toContain('BINDING_CONFLICT');
   });
 
+  it('rejects conflicting mappings for the same identity in both orders', () => {
+    const first = {
+      file: 'tests/e2e/order-export.spec.ts',
+      testId: 'shared-case',
+      projectName: 'desktop',
+      specPath: EXPORT_SPEC_PATH,
+      specSha256: exportSha,
+      acIds: ['AC-1'],
+    };
+    const second = { ...first, specPath: CONSOLE_SPEC_PATH, specSha256: consoleSha };
+    for (const bindings of [[first, second], [second, first]]) {
+      const result = bind(
+        [
+          baseTest({
+            testId: 'shared-case',
+            explicitAcIds: [],
+            specPath: undefined,
+            specSha256: undefined,
+            annotations: [{ type: 'state', description: 'loaded' }],
+          }),
+        ],
+        { expectation: { bindings } },
+      );
+      expect(result.acs['AC-1']?.status).toBe('unverified');
+      expect(result.acs['AC-1']?.tests).toEqual([]);
+      expect(result.acs['AC-1']?.reasonCodes).toContain('BINDING_CONFLICT');
+      expect(result.unboundTests).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            testId: 'shared-case',
+            reasonCodes: expect.arrayContaining(['BINDING_CONFLICT']),
+          }),
+        ]),
+      );
+    }
+  });
+
+  it('fails closed on ambiguous spec annotations without mapping rescue', () => {
+    const mapping = [
+      {
+        file: 'tests/e2e/order-export.spec.ts',
+        testId: 'ambiguous-case',
+        projectName: 'desktop',
+        specPath: EXPORT_SPEC_PATH,
+        specSha256: exportSha,
+        acIds: ['AC-1'],
+      },
+    ];
+    const result = bind(
+      [
+        baseTest({
+          testId: 'ambiguous-case',
+          title: 'AC-1 ambiguous',
+          explicitAcIds: ['AC-1'],
+          specPath: undefined,
+          specSha256: undefined,
+          annotations: [
+            { type: 'ac', description: 'AC-1' },
+            { type: 'spec', description: EXPORT_SPEC_PATH },
+            { type: 'spec-sha256', description: exportSha },
+            { type: 'spec', description: CONSOLE_SPEC_PATH },
+            { type: 'spec-sha256', description: consoleSha },
+            { type: 'state', description: 'loaded' },
+          ],
+        }),
+      ],
+      { expectation: { bindings: mapping } },
+    );
+    expect(result.acs['AC-1']?.status).toBe('unverified');
+    expect(result.acs['AC-1']?.tests).toEqual([]);
+    expect(result.acs['AC-1']?.reasonCodes).toContain('BINDING_CONFLICT');
+  });
+
+  it('rejects option fallback viewport provenance as unproven', () => {
+    const result = bind([
+      baseTest({ testId: 'option-vp', viewport: '390x844', viewportSource: 'option_fallback' }),
+    ]);
+    expect(result.acs['AC-1']?.status).toBe('unverified');
+    expect(result.acs['AC-1']?.reasonCodes).toContain('VIEWPORT_SOURCE_UNVERIFIED');
+  });
+
   it('preserves failure assertion locations and marks non-passing bound tests', () => {
     const result = bind([
       baseTest({

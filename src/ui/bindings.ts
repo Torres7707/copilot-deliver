@@ -6,12 +6,11 @@ import type {
 import {
   addReason,
   buildFailureAssertions,
-  buildMappingIndex,
   checkReportOwnership,
   evaluateCandidate,
-  normalizeRepoPath,
   toDocument,
 } from './bindings-candidates.js';
+import { buildMappingIndex, normalizeRepoPath } from './bindings-mapping.js';
 import type {
   BindEvidenceReportInput,
   CandidateEvaluation,

@@ -5,7 +5,7 @@ import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import { isContainedWithinRoot, isRegularFile, toPosixPath } from './helpers.js';
 import { normalizeFormatAEntry } from './playwright-parser-format-a.js';
 import { collectBuiltInSuiteTests } from './playwright-parser-format-b.js';
-import { buildProjectViewportMap } from './playwright-reporter-provenance.js';
+import { buildProjectViewportMap } from './playwright-reporter-viewport.js';
 import type {
   PlaywrightProjectLike,
   PlaywrightReporterTestEntry,

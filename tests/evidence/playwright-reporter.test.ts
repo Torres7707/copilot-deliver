@@ -597,6 +597,123 @@ describe('execution context JSON and v2 opt-in safety', () => {
     });
   });
 
+  it('keeps legacy ac-id annotations out of old Runner AC ids while parsing mixed Playwright JSON', async () => {
+    await withExecutionEnv(undefined, async () => {
+      const dir = await createTempDir();
+      const outputFile = path.join(dir, 'legacy-ac-id.json');
+      const reporter = new CopilotDeliverPlaywrightReporter({ outputFile });
+      reporter.onBegin({ rootDir: '/repo/tests/e2e' });
+      reporter.onTestEnd(
+        {
+          title: 'ignores ac-id annotation',
+          annotations: [{ type: 'ac-id', description: 'AC-9' }, { type: 'ac', description: 'AC-1' }],
+        },
+        { status: 'passed', duration: 1, attachments: [] },
+      );
+      await reporter.onEnd();
+      const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+      expect(raw.tests[0]?.acIds).toEqual(['AC-1']);
+
+      const builtIn = {
+        suites: [{
+          title: 'tests/e2e',
+          file: 'tests/e2e/order-export.spec.ts',
+          specs: [{
+            id: 'legacy-mixed',
+            title: 'mixed old and Playwright annotations',
+            line: 10,
+            column: 2,
+            annotations: [
+              { type: 'ac', description: 'AC-1' },
+              { type: 'ac-id', description: 'AC-9' },
+            ],
+            tests: [{
+              projectName: 'desktop',
+              annotations: [{ type: 'ac-id', description: 'AC-8' }],
+              results: [{ status: 'passed', duration: 5, attachments: [] }],
+            }],
+          }],
+        }],
+      };
+      const parsed = parsePlaywrightReportDocument(builtIn, 'pw.json');
+      expect(parsed.legacy).toBe(true);
+      expect(parsed.tests[0]?.acIds).toEqual(['AC-1']);
+    });
+  });
+
+  it('marks conflicting spec annotations ambiguous and omits spec binding', async () => {
+    const dir = await createTempDir();
+    const outputFile = path.join(dir, 'ambiguous.json');
+    const reporter = new CopilotDeliverPlaywrightReporter({
+      outputFile, rootDir: '/repo', runId: 'run-ambiguous', round: 1,
+      commitSha: COMMIT_SHA, specPath: SPEC_PATH, specSha256: SPEC_SHA,
+    });
+    reporter.onBegin(extendedConfig());
+    reporter.onTestEnd(
+      {
+        id: 'case-ambiguous',
+        title: 'AC-1 ambiguous spec',
+        location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 10, column: 2 },
+        parent: { project: () => ({ name: 'desktop' }) },
+        annotations: [
+          { type: 'ac', description: 'AC-1' }, { type: 'spec', description: SPEC_PATH },
+          { type: 'spec-sha256', description: SPEC_SHA }, { type: 'ac', description: 'AC-2' },
+          { type: 'spec', description: 'docs/specs/orders-console.md' },
+          { type: 'spec-sha256', description: 'b'.repeat(64) },
+          { type: 'state', description: 'loaded' },
+        ],
+      },
+      { status: 'passed', duration: 5, attachments: [] },
+    );
+    await reporter.onEnd();
+    const raw = JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+    const entry = raw.tests[0];
+    expect(entry?.bindingAmbiguous).toBe(true);
+    expect(entry?.specPath).toBeUndefined();
+    expect(entry?.specSha256).toBeUndefined();
+    expect(entry?.explicitAcIds).toEqual(['AC-1', 'AC-2']);
+    const parsed = parsePlaywrightReportDocument(raw, outputFile);
+    expect(parsed.tests[0]?.bindingAmbiguous).toBe(true);
+    expect(parsed.tests[0]?.specPath).toBeUndefined();
+  });
+
+  it('prefers actual project viewport and marks option fallback as unproven', async () => {
+    const dir = await createTempDir();
+    const run = async (
+      name: string,
+      config: Record<string, unknown>,
+    ): Promise<PlaywrightRawReport> => {
+      const outputFile = path.join(dir, `${name}.json`);
+      const reporter = new CopilotDeliverPlaywrightReporter({
+        outputFile, rootDir: '/repo', runId: `run-${name}`, round: 1,
+        commitSha: COMMIT_SHA, specPath: SPEC_PATH, specSha256: SPEC_SHA,
+        projectViewports: { desktop: '390x844' },
+      });
+      reporter.onBegin(config);
+      reporter.onTestEnd(
+        {
+          id: `case-${name}`, title: 'AC-1 viewport',
+          location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 10, column: 2 },
+          parent: { project: () => ({ name: 'desktop' }) },
+          annotations: [
+            { type: 'ac', description: 'AC-1' }, { type: 'spec', description: SPEC_PATH },
+            { type: 'spec-sha256', description: SPEC_SHA }, { type: 'state', description: 'loaded' },
+          ],
+        },
+        { status: 'passed', duration: 1, attachments: [] },
+      );
+      await reporter.onEnd();
+      return JSON.parse(await readFile(outputFile, 'utf8')) as PlaywrightRawReport;
+    };
+    const configWins = await run('config-wins', extendedConfig());
+    expect(configWins.tests[0]).toMatchObject({ viewport: '1440x900', viewportSource: 'project_config' });
+    const optionFallback = await run('option-fallback', {
+      rootDir: '/repo/tests/e2e',
+      projects: [{ name: 'desktop' }],
+    });
+    expect(optionFallback.tests[0]).toMatchObject({ viewport: '390x844', viewportSource: 'option_fallback' });
+  });
+
   it('redacts and length-limits v2 annotations and failure fields', async () => {
     const dir = await createTempDir();
     const outputFile = path.join(dir, 'sanitized.json');
@@ -612,6 +729,7 @@ describe('execution context JSON and v2 opt-in safety', () => {
     reporter.onBegin(extendedConfig());
     const secret = 'topsecret123';
     const longSecret = `Authorization: Bearer ${'s'.repeat(1500)} password=hunter2 api_key=k123456`;
+    const ansiMessage = `\u001b[2mExpected\u001b[22m: \u001b[31mvisible\u001b[39m ${longSecret}`;
     reporter.onTestEnd(
       {
         id: 'case-sanitize',
@@ -625,7 +743,7 @@ describe('execution context JSON and v2 opt-in safety', () => {
           { type: 'state', description: 'loaded' },
           { type: 'debug-secret', description: `token=${secret}` },
           { type: 'custom-payload', description: 'x'.repeat(5000) },
-          { type: 'route', description: `/orders?token=${secret}` },
+          { type: 'route', description: `\u001b[31m/orders?token=${secret}\u001b[39m` },
         ],
       },
       {
@@ -634,7 +752,7 @@ describe('execution context JSON and v2 opt-in safety', () => {
         attachments: [],
         errors: [
           {
-            message: longSecret,
+            message: ansiMessage,
             location: { file: '/repo/tests/e2e/order-export.spec.ts', line: 10, column: 9 },
             expected: `Expected token=${secret} ${longSecret} ${'z'.repeat(500)}`,
             actual: `Actual password=hunter2 ${longSecret} ${'z'.repeat(500)}`,
@@ -660,8 +778,12 @@ describe('execution context JSON and v2 opt-in safety', () => {
     expect(entry?.route).not.toContain(secret);
     expect(entry?.failures).toHaveLength(1);
     const failure = entry?.failures?.[0];
+    expect(rawText).not.toContain('\u001b');
+    expect(rawText).not.toContain('[2m');
+    expect(rawText).not.toContain('[31m');
     expect(failure?.message.length).toBeLessThanOrEqual(1000);
     expect(failure?.message).toContain('[REDACTED]');
+    expect(failure?.message).toContain('Expected: visible');
     expect(failure?.expected?.length).toBeLessThanOrEqual(300);
     expect(failure?.actual?.length).toBeLessThanOrEqual(300);
     expect(failure?.expected).toBeDefined();

@@ -1,22 +1,25 @@
-import path from 'node:path';
-import { extractAcIds } from '../core/spec-parser.js';
 import type { ParsedPlaywrightReport } from '../evidence/playwright-parser.js';
 import type {
   PlaywrightReporterTestEntry,
   PlaywrightTestStatus,
 } from '../evidence/playwright-reporter.js';
+import { hasAmbiguousBindingAnnotations } from '../evidence/playwright-reporter-provenance.js';
 import type {
   EvidenceBindingReasonCode,
   EvidenceBoundTest,
   EvidenceTestFailure,
 } from '../evidence/schema.js';
+import {
+  keyOf,
+  normalizeAcIds,
+  normalizeRepoPath,
+  sameStringSet,
+} from './bindings-mapping.js';
 import type {
   CandidateContext,
   CandidateEvaluation,
   EvidenceBindingExpectation,
   EvidenceFailureAssertion,
-  EvidenceTestBindingMetadata,
-  MappingIndex,
 } from './bindings-types.js';
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -28,36 +31,6 @@ export function addReason(
   if (!list.includes(code)) {
     list.push(code);
   }
-}
-
-export function normalizeRepoPath(raw: string | undefined): string | undefined {
-  if (typeof raw !== 'string') {
-    return undefined;
-  }
-  const trimmed = raw.trim().replace(/\\/g, '/');
-  if (trimmed.length === 0 || path.posix.isAbsolute(trimmed) || /^[A-Za-z]:\//.test(trimmed)) {
-    return undefined;
-  }
-  const normalized = path.posix.normalize(trimmed);
-  if (
-    normalized.length === 0 ||
-    normalized === '.' ||
-    normalized === '..' ||
-    normalized.startsWith('../') ||
-    path.posix.isAbsolute(normalized)
-  ) {
-    return undefined;
-  }
-  return normalized;
-}
-
-function normalizeAcIds(ids: readonly string[]): string[] {
-  return extractAcIds(ids.join(' '));
-}
-
-function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((value) => b.includes(value));
 }
 
 export function toDocument(
@@ -155,29 +128,6 @@ export function checkReportOwnership(
   return reasons;
 }
 
-function keyOf(
-  file: string | undefined,
-  testId: string | undefined,
-  projectName: string | undefined,
-): string | undefined {
-  if (file === undefined || testId === undefined || projectName === undefined) {
-    return undefined;
-  }
-  return `${file}|${testId}|${projectName}`;
-}
-
-export function buildMappingIndex(expectation: EvidenceBindingExpectation): MappingIndex {
-  const byKey = new Map<string, EvidenceTestBindingMetadata>();
-  for (const mapping of expectation.bindings ?? []) {
-    const file = normalizeRepoPath(mapping.file);
-    const key = keyOf(file, mapping.testId.trim(), mapping.projectName.trim());
-    if (key !== undefined) {
-      byKey.set(key, mapping);
-    }
-  }
-  return { byKey };
-}
-
 function attemptOf(test: PlaywrightReporterTestEntry): number | undefined {
   if (typeof test.attempt === 'number' && Number.isInteger(test.attempt) && test.attempt >= 1) {
     return test.attempt;
@@ -202,10 +152,37 @@ export function evaluateCandidate(
     projectName.length > 0 ? projectName : undefined,
   );
   const mapping = identityKey !== undefined ? mappingIndex.byKey.get(identityKey) : undefined;
-
+  const mappingConflictAcIds =
+    identityKey !== undefined ? mappingIndex.conflicts.get(identityKey) : undefined;
   const inlineAcIds = Array.isArray(test.explicitAcIds) ? normalizeAcIds(test.explicitAcIds) : [];
-  let effectiveAcIds = inlineAcIds;
+  const legacyHit = test.acIds.includes(ac.id);
+  const attempt = attemptOf(test);
   const reasons: EvidenceBindingReasonCode[] = [];
+  const ambiguousAnnotations =
+    test.bindingAmbiguous === true || hasAmbiguousBindingAnnotations(test.annotations);
+
+  if (ambiguousAnnotations || mappingConflictAcIds !== undefined) {
+    const possible = new Set<string>([
+      ...inlineAcIds,
+      ...(mapping !== undefined ? normalizeAcIds(mapping.acIds) : []),
+      ...(mappingConflictAcIds ?? []),
+    ]);
+    if (legacyHit) {
+      possible.add(ac.id);
+    }
+    if (possible.has(ac.id)) {
+      addReason(reasons, 'BINDING_CONFLICT');
+      return {
+        reasons,
+        test,
+        ...(identityKey !== undefined ? { identityKey } : {}),
+        ...(attempt !== undefined ? { attempt } : {}),
+      };
+    }
+    return undefined;
+  }
+
+  let effectiveAcIds = inlineAcIds;
   let effectiveSpecPath: string | undefined;
   let effectiveSpecSha = test.specSha256;
 
@@ -231,7 +208,6 @@ export function evaluateCandidate(
   }
 
   const declaredForAc = effectiveAcIds.includes(ac.id);
-  const legacyHit = test.acIds.includes(ac.id);
   if (!declaredForAc) {
     if (legacyHit) {
       addReason(reasons, 'TITLE_ONLY_AC');
@@ -239,6 +215,7 @@ export function evaluateCandidate(
         reasons,
         test,
         ...(identityKey !== undefined ? { identityKey } : {}),
+        ...(attempt !== undefined ? { attempt } : {}),
       };
     }
     return undefined;
@@ -284,7 +261,12 @@ export function evaluateCandidate(
       addReason(reasons, 'MISSING_VIEWPORT');
     } else {
       if (test.viewportSource !== 'project_config') {
-        addReason(reasons, 'VIEWPORT_SOURCE_ANNOTATION');
+        addReason(
+          reasons,
+          test.viewportSource === 'annotation'
+            ? 'VIEWPORT_SOURCE_ANNOTATION'
+            : 'VIEWPORT_SOURCE_UNVERIFIED',
+        );
       }
       if (
         expectation.requiredViewports !== undefined &&
@@ -299,7 +281,6 @@ export function evaluateCandidate(
     }
   }
 
-  const attempt = attemptOf(test);
   if (reasons.length > 0) {
     return {
       reasons,
