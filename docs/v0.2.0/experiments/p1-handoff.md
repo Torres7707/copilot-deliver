@@ -14,6 +14,8 @@
 | 启动方式 | `env -i HOME=h TMPDIR=t PATH=... Code --user-data-dir=u --extensions-dir=e --new-window --disable-telemetry --disable-updates --disable-workspace-trust --password-store=basic s`；隔离 settings：telemetry off、update none、workspace trust off、git off |
 | 合规 | 未使用日用配置/私人窗口/账户凭据/登录/个人会话；未改全局设置；未调用 `code chat` 或 CLI 驱动；仅关闭 `user-data-dir` 指向 `p1/u` 的自建实例（pid 65607） |
 
+**隔离补正（P0 发现后）**：本轮已设新 HOME、TMPDIR、user-data-dir、extensions-dir，共享存储与 `~/.copilot` 日志落在隔离 `p1/h` 下，且隔离日志/配置中未出现默认 `~/.copilot`、`~/.claude` 或默认 Code 目录引用；但未设 `COPILOT_HOME`，无法证明 Copilot 运行时不读取默认 Copilot home 元数据。未查看任何默认账户元数据；本文件所有结果仍按未在真机证明处理。
+
 **样本**（`s/.github/agents/`）：
 - `deliver-implementer.agent.md`：两条 `handoffs`——① `label: 只读复核-显式模型`，`agent: deliver-verifier`，`model: some-explicit-model`，`send: false`；② `label: 只读复核-继承模型`，仅有 `agent`/`prompt`，无 `model`，`send: false`。
 - `deliver-verifier.agent.md`：`tools: ['read', 'search']`，正文要求只读。
