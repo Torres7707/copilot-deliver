@@ -14,14 +14,16 @@ import {
 } from './scope.js';
 import {
   commitUiOpState,
+  completeUiOp,
   loadUiOpRecord,
   loadUiRunState,
   reconcileUiOp,
 } from './store.js';
 import type { UiRunState } from './store.js';
 import type { UiApprovalResolver, UiResolutionCommonOptions } from './resolve-types.js';
+import { BASELINE_BRANCHES } from './branch-scope.js';
 
-export const BASELINE_BRANCHES = new Set(['main', 'master']);
+export { BASELINE_BRANCHES } from './branch-scope.js';
 const SHA40 = /^[0-9a-f]{40}$/;
 
 export interface BindingInput {
@@ -30,6 +32,7 @@ export interface BindingInput {
   stateDir: string;
   scope: WorktreeScope;
   opScopeId: string;
+  foundBranchRef: string;
   run: UiRunState;
   options: EnsureUiDeliveryBranchOptions;
   branchPrefix: string;
@@ -90,6 +93,7 @@ export interface EnsureUiDeliveryBranchOptions extends UiResolutionCommonOptions
   expectedRev: number;
   opId: string;
   inputHash: string;
+  projectRoot?: string;
   resolveApproval: UiApprovalResolver;
 }
 
@@ -209,46 +213,23 @@ export function bindingEnvelope(
   });
 }
 
-export interface FoundRun {
-  run: UiRunState;
-  scopeId: string;
-}
-
-export async function findRunAcrossScopes(
-  root: string,
-  stateDir: string,
-  runId: string,
-): Promise<FoundRun | null> {
-  const { listUiRunStates } = await import('./store.js');
-  const { readdir } = await import('node:fs/promises');
-  const scopes: string[] = [];
-  const base = path.join(root, stateDir, 'ui-v1');
+export function expectedDeliveryBranchRef(
+  run: UiRunState,
+  branchPrefix: string,
+): string | null {
+  if (run.origin === 'legacy_explicit') {
+    return null;
+  }
+  const slug =
+    run.slug ||
+    path
+      .basename(runSpecPath(run) ?? run.runId)
+      .replace(/\.md$/i, '');
   try {
-    for (const entry of await readdir(base, { withFileTypes: true })) {
-      if (entry.isDirectory() && /^s-[0-9a-f]{16}$/.test(entry.name)) {
-        scopes.push(entry.name);
-      }
-    }
+    return deliveryBranchRef(slug, branchPrefix);
   } catch {
     return null;
   }
-  for (const scopeId of scopes) {
-    const runs = await listUiRunStates({ repoRoot: root, stateDir, scope: scopeId });
-    const match = runs.find((run) => run.runId === runId);
-    if (match) {
-      return { run: match, scopeId };
-    }
-  }
-  return null;
-}
-
-export async function findBoundRun(
-  root: string,
-  stateDir: string,
-  runId: string,
-): Promise<UiRunState | null> {
-  const found = await findRunAcrossScopes(root, stateDir, runId);
-  return found?.run ?? null;
 }
 
 async function loadOpRecord(
@@ -282,8 +263,7 @@ export async function replayResult(
       stateDir: input.stateDir,
       scope: input.scope.scope,
       runId: input.run.runId,
-    }).catch(() => null)) ??
-    (await findBoundRun(input.root, input.stateDir, input.run.runId));
+    }).catch(() => null));
   const binding = observedState?.branchBinding;
   if (!observedState || !binding) {
     throw new UiProtocolError('Replayed branch op has no recorded binding', {
@@ -310,7 +290,9 @@ export async function replayResult(
   };
 }
 
-export async function reconcilePending(input: BindingInput): Promise<EnsureUiDeliveryBranchResult> {
+export async function reconcilePending(
+  input: BindingInput,
+): Promise<EnsureUiDeliveryBranchResult | null> {
   const { root, stateDir, options } = input;
   const currentRef = await resolveCurrentBranchRef(root, input.runner);
   const currentHead = await revParse(input.runner, root, 'HEAD');
@@ -326,8 +308,7 @@ export async function reconcilePending(input: BindingInput): Promise<EnsureUiDel
       stateDir,
       scope: input.scope.scope,
       runId: input.run.runId,
-    }).catch(() => null)) ??
-    (await findBoundRun(root, stateDir, input.run.runId));
+    }).catch(() => null));
   if (!existing) {
     throw new UiProtocolError(`Unknown ui run: ${input.run.runId}`, {
       reasonCode: 'UNKNOWN_RUN',
@@ -342,74 +323,106 @@ export async function reconcilePending(input: BindingInput): Promise<EnsureUiDel
     });
   }
   const expectedRev = opRecord.revBefore + 1;
-  const result = await reconcileUiOp({
+  const currentName = currentRef.replace(/^refs\/heads\//, '');
+  const expectedTargetRef = expectedDeliveryBranchRef(existing, input.branchPrefix);
+  const binding = existing.branchBinding;
+
+  // Distinguish pre-checkout (pending op removed, approval untouched) from post-checkout
+  // (complete the pending op and bind once) using observable Git and scope state.
+  let applied: 'not_applied' | 'post_checkout' | 'in_place' | 'unknown' = 'unknown';
+  if (binding) {
+    applied = binding.branchRef === currentRef && currentHead !== null ? 'in_place' : 'unknown';
+  } else if (currentHead !== null && expectedTargetRef !== null && currentRef === expectedTargetRef) {
+    applied = 'post_checkout';
+  } else if (currentRef === input.foundBranchRef) {
+    if (existing.origin === 'legacy_explicit' || !BASELINE_BRANCHES.has(currentName)) {
+      applied = 'in_place';
+    } else if (
+      expectedTargetRef === null ||
+      (await revParse(input.runner, root, expectedTargetRef)) === null
+    ) {
+      applied = 'not_applied';
+    }
+  }
+  if (applied === 'not_applied') {
+    await reconcileUiOp({
+      repoRoot: root,
+      stateDir,
+      scope: input.opScopeId,
+      runId: input.run.runId,
+      opId: options.opId,
+      inputHash: options.inputHash,
+      reconcile: async () => ({ outcome: 'not_applied' }),
+    });
+    return null;
+  }
+  if (applied === 'unknown') {
+    throw new UiProtocolError(`Pending op ${options.opId} requires manual reconciliation`, {
+      reasonCode: 'OP_RECONCILIATION_REQUIRED',
+      exitCode: 1,
+      details: {
+        opId: options.opId,
+        runId: input.run.runId,
+        currentBranchRef: currentRef,
+        currentHead,
+      },
+    });
+  }
+  const target: TargetBranch = binding
+    ? {
+        branchRef: binding.branchRef,
+        sourceRef: binding.sourceRef ?? binding.branchRef,
+        startHead: binding.startHead ?? currentHead ?? '',
+        created: false,
+      }
+    : {
+        branchRef: currentRef,
+        sourceRef: applied === 'post_checkout' ? input.foundBranchRef : currentRef,
+        startHead: currentHead ?? '',
+        created: applied === 'post_checkout',
+      };
+  const appliedScope = { ...input.scope, scope: input.opScopeId };
+  if (existing.rev === expectedRev && binding) {
+    const envelope = bindingEnvelope(existing, appliedScope, expectedRev, target, options.opId);
+    await completeUiOp({
+      repoRoot: root,
+      stateDir,
+      scope: input.opScopeId,
+      runId: existing.runId,
+      opId: options.opId,
+      inputHash: options.inputHash,
+      result: envelope,
+      revAfter: existing.rev,
+    });
+    return replayResult(input, 'recovered', options.opId, expectedRev);
+  }
+  if (existing.rev !== opRecord.revBefore) {
+    throw new UiProtocolError(
+      `Op ${options.opId} revBefore ${opRecord.revBefore} does not match run rev ${existing.rev}`,
+      {
+        reasonCode: 'STALE_REV',
+        exitCode: 2,
+        details: {
+          opId: options.opId,
+          revBefore: opRecord.revBefore,
+          actualRev: existing.rev,
+        },
+      },
+    );
+  }
+  const nextState = binding ? existing : boundState(existing, target, options.opId);
+  await commitUiOpState({
     repoRoot: root,
     stateDir,
     scope: input.opScopeId,
-    runId: input.run.runId,
+    runId: existing.runId,
     opId: options.opId,
     inputHash: options.inputHash,
-    reconcile: async () => {
-      const branchName = currentRef.replace(/^refs\/heads\//, '');
-      const bindingRef = existing.branchBinding?.branchRef;
-      const branchApplied =
-        currentHead !== null &&
-        (bindingRef !== undefined
-          ? bindingRef === currentRef
-          : currentRef === input.scope.branchRef ||
-            branchName.startsWith(input.branchPrefix) ||
-            branchName.startsWith('deliver/'));
-      const effectiveBranch = bindingRef ?? currentRef;
-      const effectiveName = effectiveBranch.replace(/^refs\/heads\//, '');
-      if (!branchApplied && bindingRef === undefined && !effectiveName.startsWith('deliver/')) {
-        return {
-          outcome: 'unknown',
-          detail: 'branch creation state cannot be proven after crash',
-        };
-      }
-      const target: TargetBranch = {
-        branchRef: effectiveBranch,
-        sourceRef:
-          existing.branchBinding?.sourceRef ??
-          (BASELINE_BRANCHES.has(effectiveName) ? effectiveBranch : 'refs/heads/main'),
-        startHead: existing.branchBinding?.startHead ?? currentHead ?? '',
-        created: !BASELINE_BRANCHES.has(effectiveName),
-      };
-      const appliedScope = { ...input.scope, scope: input.opScopeId };
-      const committed = await commitUiOpState({
-        repoRoot: root,
-        stateDir,
-        scope: input.opScopeId,
-        runId: existing.runId,
-        opId: options.opId,
-        inputHash: options.inputHash,
-        expectedRev: opRecord.revBefore,
-        result: bindingEnvelope(existing, appliedScope, expectedRev, target, options.opId),
-        nextState: boundState(existing, target, options.opId),
-      });
-      return {
-        outcome: 'applied',
-        result: bindingEnvelope(
-          committed.state,
-          { ...input.scope, scope: input.opScopeId },
-          expectedRev,
-          target,
-          options.opId,
-        ),
-        revAfter: committed.state.rev,
-      };
-    },
+    expectedRev: opRecord.revBefore,
+    result: bindingEnvelope(existing, appliedScope, expectedRev, target, options.opId),
+    nextState,
   });
-  const terminalRev =
-    result.kind === 'recovered' && result.record.result?.rev !== undefined
-      ? result.record.result.rev
-      : expectedRev;
-  return replayResult(
-    input,
-    result.kind === 'recovered' ? 'recovered' : 'replay',
-    options.opId,
-    terminalRev,
-  );
+  return replayResult(input, 'recovered', options.opId, expectedRev);
 }
 
 export function isForeignChange(line: string, run: UiRunState, target: TargetBranch): boolean {

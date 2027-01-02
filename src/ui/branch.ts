@@ -1,9 +1,9 @@
 import path from 'node:path';
-import { NodeCommandRunner } from '../core/exec.js';
 import { atomicWriteJson, readFileIfExists, removeFileIfExists, resolveSafeDirPath } from './store-atomic.js';
 import { UiProtocolError } from './protocol.js';
-import { assertFreshUiRun, assertUiPolicyResolves } from './resolve.js';
 import { resolveCurrentBranchRef, resolveWorktreeScope, uiOpFilePath, uiScopeDir, type WorktreeScope } from './scope.js';
+import { assertBranchAuthorization } from './branch-guard.js';
+import { findOwnedRun, resolveBranchContext } from './branch-scope.js';
 import {
   acquireWorktreeLock,
   beginUiOp,
@@ -19,7 +19,7 @@ import {
   bindingEnvelope,
   boundState,
   branchConflict,
-  findRunAcrossScopes,
+  expectedDeliveryBranchRef,
   git,
   isForeignChange,
   reconcilePending,
@@ -47,17 +47,6 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
         details: { recorded: existingBinding.branchRef, current: currentRef },
       });
     }
-    // Before replaying an existing binding, re-verify policyDigest, baseSha, and spec
-    // to prevent replay of stale authorization if policy has changed. On State B failure,
-    // assertUiPolicyResolves persists stale and throws invalidationError; re-throw as-is.
-    await assertUiPolicyResolves({
-      cwd: root,
-      stateDir,
-      scope,
-      run,
-      commandRunner: runner,
-      resolveApproval: input.options.resolveApproval,
-    });
     const target = {
       branchRef: existingBinding.branchRef,
       sourceRef: existingBinding.sourceRef ?? existingBinding.branchRef,
@@ -104,9 +93,13 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
     expectedRev: options.expectedRev,
   });
   if (op.kind !== 'started') {
-    return op.kind === 'replay'
-      ? replayResult(input, 'replay', options.opId, op.record.revBefore + 1)
-      : reconcilePending(input);
+    if (op.kind === 'replay') {
+      return replayResult(input, 'replay', options.opId, op.record.revBefore + 1);
+    }
+    throw new UiProtocolError(`Pending op ${options.opId} requires reconciliation`, {
+      reasonCode: 'OP_RECONCILIATION_REQUIRED',
+      exitCode: 1,
+    });
   }
 
   let effectiveOpScope = opScopeId;
@@ -119,7 +112,11 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
         stderr: switched.stderr.trim(),
       });
     }
-    const newScope = await resolveWorktreeScope({ cwd: root, commandRunner: runner });
+    const newScope = await resolveWorktreeScope({
+      cwd: root,
+      projectRoot: input.scope.identity.projectRoot,
+      commandRunner: runner,
+    });
     effectiveOpScope = newScope.scope;
     if (newScope.scope !== opScopeId) {
       await migrateRunToScope(input, newScope.scope, newScope, target);
@@ -218,10 +215,7 @@ async function migrateRunToScope(
 export async function ensureUiDeliveryBranch(
   options: EnsureUiDeliveryBranchOptions,
 ): Promise<EnsureUiDeliveryBranchResult> {
-  const runner = options.commandRunner ?? new NodeCommandRunner();
-  const stateDir = options.stateDir ?? '.copilot-deliver/state';
-  const scope = await resolveWorktreeScope({ cwd: options.cwd, commandRunner: runner });
-  const root = scope.identity.worktreeRoot;
+  const { runner, root, stateDir, scope, approvalCwd } = await resolveBranchContext(options);
   const repoKey = { repoRoot: root, stateDir, worktreeKey: scope.worktreeKey };
 
   if (await isWorktreeLockActive(repoKey)) {
@@ -233,16 +227,7 @@ export async function ensureUiDeliveryBranch(
   }
   const lock = await acquireWorktreeLock({ ...repoKey, scope: scope.scope });
   try {
-    const foundDefault =
-      (await loadUiRunState({
-        repoRoot: root,
-        stateDir,
-        scope: scope.scope,
-        runId: options.runId,
-      }).catch(() => null)) ?? null;
-    const found = foundDefault
-      ? { run: foundDefault, scopeId: scope.scope }
-      : await findRunAcrossScopes(root, stateDir, options.runId);
+    const found = await findOwnedRun({ runner, root, stateDir, scope, runId: options.runId });
     if (!found) {
       throw new UiProtocolError(`Unknown ui run: ${options.runId}`, {
         reasonCode: 'UNKNOWN_RUN',
@@ -260,16 +245,6 @@ export async function ensureUiDeliveryBranch(
             opId: options.opId,
           }).catch(() => null)
         : null;
-    const replayInput: BindingInput = {
-      runner,
-      root,
-      stateDir,
-      scope,
-      opScopeId: found.scopeId,
-      run: existing,
-      options,
-      branchPrefix: 'deliver/',
-    };
     if (existingOp && existingOp.inputHash !== options.inputHash) {
       throw new UiProtocolError(`Op ${options.opId} was already used with different input`, {
         reasonCode: 'OP_INPUT_MISMATCH',
@@ -280,7 +255,10 @@ export async function ensureUiDeliveryBranch(
     const run = existing;
     // The run may live in another scope after a branch-scope migration; stale is persisted
     // where the run record actually lives.
-    const runScope = found.scopeId === scope.scope ? scope : { ...scope, scope: found.scopeId };
+    const runScope =
+      found.scopeId === scope.scope
+        ? scope
+        : { ...scope, scope: found.scopeId, branchRef: found.branchRef };
     if (run.phase === 'stale') {
       throw new UiProtocolError('Stale run cannot bind a delivery branch', {
         reasonCode: 'INVALID_TRANSITION',
@@ -288,18 +266,47 @@ export async function ensureUiDeliveryBranch(
         details: { runId: run.runId, phase: run.phase },
       });
     }
+    // Locked validation runs before every replay, reconcile, resume, and fresh binding path.
+    const authorization = await assertBranchAuthorization({
+      runner,
+      root,
+      stateDir,
+      scope,
+      approvalCwd,
+      runScope,
+      run,
+      resolveApproval: options.resolveApproval,
+      now: options.now,
+    });
+    const branchPrefix = authorization.approval.config.runner.branchPrefix;
+    if (!run.branchBinding && found.branchRef !== scope.branchRef) {
+      const expectedTarget = expectedDeliveryBranchRef(run, branchPrefix);
+      if (expectedTarget === null || expectedTarget !== scope.branchRef) {
+        throw new UiProtocolError('Run is not owned by the current branch scope', {
+          reasonCode: 'SCOPE_MISMATCH',
+          exitCode: 2,
+          details: {
+            runId: run.runId,
+            currentScope: scope.scope,
+            currentBranchRef: scope.branchRef,
+            foundScope: found.scopeId,
+            foundBranchRef: found.branchRef,
+          },
+        });
+      }
+    }
+    const replayInput: BindingInput = {
+      runner,
+      root,
+      stateDir,
+      scope,
+      opScopeId: found.scopeId,
+      foundBranchRef: found.branchRef,
+      run,
+      options,
+      branchPrefix,
+    };
     if (existingOp) {
-      // A replayed or reconciled op must never bypass a §5.2 State B refusal: the policy is
-      // resolved under the writer lock and a refusal persists `stale` before exiting 2.
-      await assertUiPolicyResolves({
-        cwd: root,
-        stateDir,
-        scope: runScope,
-        commandRunner: runner,
-        resolveApproval: options.resolveApproval,
-        now: options.now,
-        run,
-      });
       if (
         existingOp.status === 'completed' &&
         existingOp.revBefore !== options.expectedRev - 1
@@ -317,30 +324,17 @@ export async function ensureUiDeliveryBranch(
           },
         );
       }
-      return existingOp.status === 'completed'
-        ? replayResult(replayInput, 'replay', options.opId, existingOp.revBefore + 1)
-        : reconcilePending(replayInput);
+      if (existingOp.status === 'completed') {
+        return replayResult(replayInput, 'replay', options.opId, existingOp.revBefore + 1);
+      }
+      const reconciled = await reconcilePending(replayInput);
+      if (reconciled) {
+        return reconciled;
+      }
+      // Pre-checkout pending op was rolled back; fall through to create the branch afresh.
     }
-    const approval = await assertFreshUiRun({
-      cwd: root,
-      stateDir,
-      run,
-      scope: runScope,
-      commandRunner: runner,
-      resolveApproval: options.resolveApproval,
-      now: options.now,
-    });
     assertBindablePhase(run);
-    return await runLocked({
-      runner,
-      root,
-      stateDir,
-      scope,
-      opScopeId: found.scopeId,
-      run,
-      options,
-      branchPrefix: approval.config.runner.branchPrefix,
-    });
+    return await runLocked(replayInput);
   } finally {
     await releaseWorktreeLock({ ...repoKey, instance: lock.record.instance }).catch(
       () => undefined,
