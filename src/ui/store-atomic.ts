@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { UiProtocolError, type UiReasonCode } from './protocol.js';
 import {
@@ -10,6 +10,7 @@ import {
   uiIdDigest,
 } from './scope-ids.js';
 import { toUiIoError } from './store-io.js';
+import { uiScopeDir } from './scope-paths.js';
 
 // A concurrent writer can take the temp file name before it is opened, so the write is
 // retried under a fresh name; every other failure fails closed.
@@ -48,6 +49,53 @@ function unsafePathError(
   });
 }
 
+export function isCaseAlias(requested: string, existing: string): boolean {
+  return requested !== existing && requested.toLowerCase() === existing.toLowerCase();
+}
+function caseAliasError(
+  label: string,
+  requestedPath: string,
+  existingPath: string,
+): UiProtocolError {
+  return new UiProtocolError(
+    `${label} ${requestedPath} collides with ${existingPath} only by letter case`,
+    {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: {
+        label,
+        path: requestedPath,
+        existing: existingPath,
+        alias: true,
+      },
+    },
+  );
+}
+
+// Verify exact file name match on case-insensitive volumes to prevent alias collisions.
+export async function assertExactEntryName(
+  dirPath: string,
+  entryName: string,
+  label: string,
+): Promise<boolean> {
+  let entries: string[];
+  try {
+    entries = await readdir(dirPath);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return false;
+    }
+    throw toUiIoError(err, `list ${label} directory`, { path: dirPath });
+  }
+  if (entries.includes(entryName)) {
+    return true;
+  }
+  const alias = entries.find((entry) => isCaseAlias(entryName, entry));
+  if (alias !== undefined) {
+    throw caseAliasError(label, path.join(dirPath, entryName), path.join(dirPath, alias));
+  }
+  return false;
+}
 function relativeInside(base: string, candidate: string): string | null {
   const relative = path.relative(base, candidate);
   if (relative.length === 0) {
@@ -58,7 +106,6 @@ function relativeInside(base: string, candidate: string): string | null {
   }
   return relative;
 }
-
 export async function resolveSafeDirPath(
   rootDir: string,
   dirPath: string,
@@ -99,15 +146,21 @@ export async function resolveSafeDirPath(
   const label = options?.label ?? 'ui directory';
   const segments = relative.split(path.sep).filter((segment) => segment.length > 0);
   let current = canonicalRoot;
-  for (const segment of segments) {
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    if (segment === undefined) {
+      continue;
+    }
     const next = path.join(current, segment);
     let stats: Stats;
+    let alreadyExisted = true;
     try {
       stats = await lstat(next);
     } catch (err) {
       if (!isEnoent(err)) {
         throw toUiIoError(err, 'stat ui directory', { path: next });
       }
+      alreadyExisted = false;
       if (options?.create !== true) {
         return { path: path.join(canonicalRoot, relative), exists: false };
       }
@@ -123,6 +176,13 @@ export async function resolveSafeDirPath(
       } catch (lstatErr) {
         throw toUiIoError(lstatErr, 'stat ui directory', { path: next });
       }
+    }
+    // Only check for case aliases if the entry already existed, or we're at the final
+    // segment (where we might be about to interact with it). Intermediate segments in a
+    // creation path don't need case-alias validation.
+    const isLeafSegment = index === segments.length - 1;
+    if (alreadyExisted || isLeafSegment) {
+      await assertExactEntryName(current, segment, label);
     }
     if (stats.isSymbolicLink()) {
       throw new UiProtocolError(`${label} must not contain symlinks or junctions`, {
@@ -141,6 +201,24 @@ export async function resolveSafeDirPath(
     current = next;
   }
   return { path: current, exists: true };
+}
+
+export async function resolveRunScopeIdentity(
+  repoRoot: string,
+  stateDir: string,
+  scope: string,
+  runId: string,
+  options?: { create?: boolean; label?: string },
+): Promise<ResolvedSafeDir> {
+  const resolved = await resolveSafeDirPath(repoRoot, uiScopeDir(repoRoot, stateDir, scope), {
+    create: options?.create === true,
+    label: options?.label ?? 'ui run directory',
+  });
+  if (resolved.exists) {
+    await assertExactEntryName(resolved.path, `${runId}.json`, 'ui run record');
+    await assertExactEntryName(resolved.path, runId, 'ui run directory');
+  }
+  return resolved;
 }
 
 export async function assertSafeRegularFile(
@@ -199,6 +277,7 @@ async function resolveSafeFilePath(
 export interface FileAccessOptions {
   rootDir?: string;
   label?: string;
+  checkCaseAlias?: boolean;
 }
 
 export async function pathExists(filePath: string): Promise<boolean> {
@@ -238,6 +317,10 @@ export async function readFileIfExists(
     if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
       throw unsafePathError('Parent directory must not be a symlink', resolved.dirPath);
     }
+  }
+  // Check for case-alias file names before attempting to read (only if explicitly enabled).
+  if (options?.checkCaseAlias === true) {
+    await assertExactEntryName(resolved.dirPath, path.basename(resolved.filePath), options?.label ?? 'ui record');
   }
   const label = options?.label ?? 'ui record';
   const noFollow = constants.O_NOFOLLOW ?? 0;
@@ -287,6 +370,13 @@ export async function removeFileIfExists(
   });
   if (options?.rootDir && !resolved.dirExists) {
     return false;
+  }
+  // Check for case-alias file names before attempting to remove (only if explicitly enabled).
+  if (options?.checkCaseAlias === true) {
+    const entryExists = await assertExactEntryName(resolved.dirPath, path.basename(resolved.filePath), options?.label ?? 'ui record');
+    if (!entryExists) {
+      return false;
+    }
   }
   const check = await assertSafeRegularFile(resolved.filePath, {
     label: options?.label ?? 'ui record',

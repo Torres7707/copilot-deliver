@@ -25,12 +25,14 @@ import {
   atomicWriteJson,
   isEnoent,
   readFileIfExists,
+  resolveRunScopeIdentity,
   resolveSafeDirPath,
 } from './store-atomic.js';
+import { readRecordFileIfExists } from './store-file-io.js';
 import {
+  assertRecordNotQuarantined,
   listQuarantineMarkers,
   quarantineRecord,
-  readQuarantineMarker,
 } from './store-quarantine.js';
 
 export const UiOriginSchema = z.enum(['ui_trusted', 'legacy_explicit']);
@@ -269,6 +271,21 @@ async function parseUiRunRecord(
   return result.data;
 }
 
+async function assertRunQuarantineClear(
+  options: UiRunStoreOptions,
+  runId: string,
+  markerPath: string,
+): Promise<void> {
+  await assertRecordNotQuarantined(
+    markerPath,
+    uiQuarantineDir(options.repoRoot, options.stateDir, options.scope),
+    'run',
+    { runId },
+    'Run',
+    { rootDir: options.repoRoot },
+  );
+}
+
 export async function loadUiRunState(options: UiRunFileOptions): Promise<UiRunState | null> {
   const runPath = uiRunFilePath(options.repoRoot, options.stateDir, options.scope, options.runId);
   const markerPath = uiRunQuarantineMarkerPath(
@@ -277,15 +294,18 @@ export async function loadUiRunState(options: UiRunFileOptions): Promise<UiRunSt
     options.scope,
     options.runId,
   );
-  const marker = await readQuarantineMarker(markerPath, { rootDir: options.repoRoot });
-  if (marker) {
-    throw new UiProtocolError(`Run ${options.runId} is quarantined`, {
-      reasonCode: 'QUARANTINED_RECORD',
-      exitCode: 1,
-      details: { runId: options.runId, scope: options.scope, marker },
-    });
+  await assertRunQuarantineClear(options, options.runId, markerPath);
+  const resolvedScope = await resolveRunScopeIdentity(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.runId,
+    { label: 'ui run record' },
+  );
+  if (!resolvedScope.exists) {
+    return null;
   }
-  const raw = await readFileIfExists(runPath, { rootDir: options.repoRoot, label: 'ui run record' });
+  const raw = await readRecordFileIfExists(runPath, { rootDir: options.repoRoot, label: 'ui run record' });
   if (raw === null) {
     return null;
   }
@@ -307,19 +327,17 @@ export async function createUiRunState(
     options.scope,
     options.seed.runId,
   );
-  const marker = await readQuarantineMarker(markerPath, { rootDir: options.repoRoot });
-  if (marker) {
-    throw new UiProtocolError(`Run ${options.seed.runId} is quarantined`, {
-      reasonCode: 'QUARANTINED_RECORD',
-      exitCode: 1,
-      details: { runId: options.seed.runId, scope: options.scope, marker },
-    });
-  }
-  const scopeDir = uiScopeDir(options.repoRoot, options.stateDir, options.scope);
-  const resolvedDir = await resolveSafeDirPath(options.repoRoot, scopeDir, {
+  await assertRunQuarantineClear(options, options.seed.runId, markerPath);
+  const resolvedDir = await resolveRunScopeIdentity(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.seed.runId,
+    {
     create: true,
     label: 'ui run directory',
-  });
+    },
+  );
   const safeRunPath = path.join(resolvedDir.path, path.basename(runPath));
   const existing = await assertSafeRegularFile(safeRunPath, { label: 'ui run record' });
   if (existing.exists) {

@@ -15,9 +15,9 @@ import {
 import { toUiLockConflictError } from './store-io.js';
 import {
   atomicWriteJson,
-  readFileIfExists,
   resolveSafeDirPath,
 } from './store-atomic.js';
+import { readLockFileIfExists } from './store-file-io.js';
 import {
   acquireOwnershipClaim,
   releaseOwnershipClaim,
@@ -108,7 +108,7 @@ async function readLockFile(
   lockPath: string,
   gitDir: string,
 ): Promise<WorktreeLockRecord | null> {
-  const raw = await readFileIfExists(lockPath, {
+  const raw = await readLockFileIfExists(lockPath, {
     rootDir: gitDir,
     label: 'worktree lock',
   }).catch((err: unknown) => {

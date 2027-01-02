@@ -12,8 +12,12 @@ import {
   uiOpQuarantineMarkerPath,
   uiQuarantineDir,
 } from './scope.js';
-import { readFileIfExists } from './store-atomic.js';
-import { quarantineRecord, readQuarantineMarker } from './store-quarantine.js';
+import { resolveRunScopeIdentity } from './store-atomic.js';
+import { readRecordFileIfExists } from './store-file-io.js';
+import {
+  assertRecordNotQuarantined,
+  quarantineRecord,
+} from './store-quarantine.js';
 import type { UiRunStoreOptions } from './store-run.js';
 
 export const UiOpStatusSchema = z.enum(['pending', 'completed']);
@@ -181,6 +185,20 @@ async function parseUiOpRecord(
   return result.data;
 }
 
+async function assertOpQuarantineClear(
+  options: UiOpFileOptions,
+  markerPath: string,
+): Promise<void> {
+  await assertRecordNotQuarantined(
+    markerPath,
+    uiQuarantineDir(options.repoRoot, options.stateDir, options.scope),
+    'op',
+    { runId: options.runId, opId: options.opId },
+    'Op',
+    { rootDir: options.repoRoot },
+  );
+}
+
 export async function loadUiOpRecord(
   options: UiOpFileOptions,
 ): Promise<UiOpRecord | null> {
@@ -198,15 +216,18 @@ export async function loadUiOpRecord(
     options.runId,
     options.opId,
   );
-  const marker = await readQuarantineMarker(markerPath, { rootDir: options.repoRoot });
-  if (marker) {
-    throw new UiProtocolError(`Op ${options.opId} is quarantined`, {
-      reasonCode: 'QUARANTINED_RECORD',
-      exitCode: 1,
-      details: { opId: options.opId, runId: options.runId, scope: options.scope, marker },
-    });
+  await assertOpQuarantineClear(options, markerPath);
+  const resolvedScope = await resolveRunScopeIdentity(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.runId,
+    { label: 'ui run directory' },
+  );
+  if (!resolvedScope.exists) {
+    return null;
   }
-  const raw = await readFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
+  const raw = await readRecordFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
   if (raw === null) {
     return null;
   }

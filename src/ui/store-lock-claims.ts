@@ -4,11 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   atomicWriteJson,
-  readFileIfExists,
   removeFileIfExists,
   resolveSafeDirPath,
   type ResolvedSafeDir,
 } from './store-atomic.js';
+import {
+  readLockFileIfExists,
+  removeLockFileIfExists,
+} from './store-file-io.js';
 import { isClaimStale, lockConflict } from './store-lock-shared.js';
 import { isUiFsRaceError, toUiLockConflictError } from './store-io.js';
 
@@ -35,7 +38,7 @@ function claimDirPath(lockPath: string): string {
 // removal pass runs. Only those pure races may be retried; every other failure fails closed.
 async function removeClaimFile(claimPath: string, gitDir: string): Promise<boolean> {
   try {
-    await removeFileIfExists(claimPath, {
+    await removeLockFileIfExists(claimPath, {
       rootDir: gitDir,
       label: 'ownership claim',
     });
@@ -137,7 +140,7 @@ async function scanClaims(
     let raced = false;
     for (const entry of entries) {
       const candidatePath = path.join(dir.path, entry);
-      const raw = await readFileIfExists(candidatePath, {
+      const raw = await readLockFileIfExists(candidatePath, {
         rootDir: gitDir,
         label: 'ownership claim',
       }).catch((err: unknown) => {

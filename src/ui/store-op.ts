@@ -20,8 +20,10 @@ import {
 import { toUiIoError } from './store-io.js';
 import {
   atomicWriteJson,
+  isCaseAlias,
   isEnoent,
   removeFileIfExists,
+  resolveRunScopeIdentity,
   resolveSafeDirPath,
 } from './store-atomic.js';
 import { listQuarantineMarkers } from './store-quarantine.js';
@@ -364,11 +366,19 @@ async function assertNoQuarantinedOps(options: UiOpStoreOptions): Promise<void> 
   const runDigest = uiIdDigest(options.runId);
   const runMarkers = markers.filter((marker) => {
     const parsed = parseUiQuarantineMarkerName(path.basename(marker.markerPath));
-    if (parsed) {
-      return parsed.kind === 'op' && parsed.runDigest === runDigest;
+    if (parsed?.kind === 'op' && parsed.runDigest === runDigest) {
+      return true;
     }
-    // A marker whose name cannot be parsed is attributed by its recorded metadata only.
-    return marker.metadata?.kind === 'op' && marker.metadata?.runId === options.runId;
+    // A marker whose name cannot be parsed, or whose recorded identity differs only by
+    // case, is attributed by its recorded metadata.
+    if (marker.metadata?.kind !== 'op') {
+      return false;
+    }
+    const recordedRunId = marker.metadata.runId;
+    return (
+      recordedRunId === options.runId ||
+      (typeof recordedRunId === 'string' && isCaseAlias(options.runId, recordedRunId))
+    );
   });
   if (runMarkers.length > 0) {
     throw new UiProtocolError(`Run ${options.runId} has quarantined op records`, {
@@ -385,6 +395,16 @@ async function assertNoQuarantinedOps(options: UiOpStoreOptions): Promise<void> 
 
 export async function listUiOps(options: UiOpStoreOptions): Promise<UiOpRecord[]> {
   await assertNoQuarantinedOps(options);
+  const resolvedScope = await resolveRunScopeIdentity(
+    options.repoRoot,
+    options.stateDir,
+    options.scope,
+    options.runId,
+    { label: 'ui ops directory' },
+  );
+  if (!resolvedScope.exists) {
+    return [];
+  }
   const opsDir = uiRunOpsDir(
     options.repoRoot,
     options.stateDir,

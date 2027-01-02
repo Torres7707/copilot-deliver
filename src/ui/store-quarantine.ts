@@ -7,11 +7,13 @@ import {
   uiFileNameBytes,
   uiIdDigest,
 } from './scope-ids.js';
+import { UiProtocolError } from './protocol.js';
 import { toUiIoError } from './store-io.js';
 import {
   assertSafeRegularFile,
   atomicWriteJson,
   isEnoent,
+  isCaseAlias,
   readFileIfExists,
   resolveSafeDirPath,
   type FileAccessOptions,
@@ -190,4 +192,71 @@ export async function listQuarantineMarkers(
     }
   }
   return markers;
+}
+
+// Quarantine markers keep the original identifier in metadata. A differently-cased lookup
+// must fail closed against that history instead of starting an unrelated alias marker.
+export async function findCaseAliasQuarantineMarker(
+  quarantineDir: string,
+  kind: 'run' | 'op',
+  identity: { runId: string; opId?: string },
+  options?: { rootDir?: string },
+): Promise<QuarantinedRecordInfo | null> {
+  const markers = await listQuarantineMarkers(quarantineDir, options);
+  for (const marker of markers) {
+    if (marker.metadata?.kind !== kind) {
+      continue;
+    }
+    const recordedRunId = marker.metadata.runId;
+    if (typeof recordedRunId === 'string' && isCaseAlias(identity.runId, recordedRunId)) {
+      return marker;
+    }
+    if (kind === 'op' && identity.opId !== undefined) {
+      const recordedOpId = marker.metadata.opId;
+      if (typeof recordedOpId === 'string' && isCaseAlias(identity.opId, recordedOpId)) {
+        return marker;
+      }
+    }
+  }
+  return null;
+}
+
+export async function assertRecordNotQuarantined(
+  markerPath: string,
+  quarantineDir: string,
+  kind: 'run' | 'op',
+  identity: { runId: string; opId?: string },
+  recordLabel: string,
+  options?: FileAccessOptions,
+): Promise<void> {
+  const marker = await readQuarantineMarker(markerPath, options);
+  if (marker) {
+    throw new UiProtocolError(
+      `${recordLabel} ${identity.opId || identity.runId} is quarantined`,
+      {
+        reasonCode: 'QUARANTINED_RECORD',
+        exitCode: 1,
+        details: {
+          ...(identity.opId ? { opId: identity.opId } : { runId: identity.runId }),
+          ...(kind === 'run' ? { scope: identity.runId } : {}),
+          marker,
+        },
+      },
+    );
+  }
+  const aliasMarker = await findCaseAliasQuarantineMarker(quarantineDir, kind, identity, options);
+  if (aliasMarker) {
+    throw new UiProtocolError(
+      `${recordLabel} ${identity.opId || identity.runId} is a case alias of a quarantined record`,
+      {
+        reasonCode: 'QUARANTINED_RECORD',
+        exitCode: 1,
+        details: {
+          ...(identity.opId ? { opId: identity.opId } : { runId: identity.runId }),
+          alias: true,
+          marker: aliasMarker,
+        },
+      },
+    );
+  }
 }
