@@ -15,6 +15,7 @@ import {
   atomicWriteJson,
   beginUiOp,
   buildAtomicTempFileName,
+  buildQuarantineFileName,
   computeUiOpInputHash,
   createUiRunState,
   listQuarantineMarkers,
@@ -224,6 +225,22 @@ describe('quarantine flow with 128-char ids', () => {
   });
 });
 
+describe('quarantined copy names stay inside the filesystem limit', () => {
+  it('keeps distinct copies apart and bounds a very long base name', () => {
+    const first = buildQuarantineFileName(LONG_OP, '2027-01-01T00-00-00-000Z', 'aaaaaaaa');
+    const second = buildQuarantineFileName(LONG_OP, '2027-01-01T00-00-00-000Z', 'bbbbbbbb');
+    expect(first).not.toBe(second);
+    expect(bytes(first)).toBeLessThanOrEqual(MAX_FILENAME_BYTES);
+    expect(bytes(second)).toBeLessThanOrEqual(MAX_FILENAME_BYTES);
+
+    const longBase = 'q'.repeat(300);
+    const bounded = buildQuarantineFileName(longBase, '2027-01-01T00-00-00-000Z', 'aaaaaaaa');
+    expect(bytes(bounded)).toBeLessThanOrEqual(MAX_FILENAME_BYTES);
+    expect(bounded).not.toContain(longBase);
+    expect(bounded).not.toBe(buildQuarantineFileName(longBase, '2027-01-01T00-00-00-000Z', 'bbbbbbbb'));
+  });
+});
+
 describe('temporary file names stay inside the filesystem limit', () => {
   it('bounds the temp name used for long record names', () => {
     const dir = path.resolve('/repo/state');
@@ -231,6 +248,17 @@ describe('temporary file names stay inside the filesystem limit', () => {
     const tempName = buildAtomicTempFileName(target);
     expect(bytes(tempName)).toBeLessThanOrEqual(MAX_FILENAME_BYTES);
     expect(tempName.startsWith('.tmp-')).toBe(true);
+  });
+
+  it('gives every atomic temp file a distinct name', () => {
+    const target = path.join(path.resolve('/repo/state'), `${'z'.repeat(128)}.json`);
+    const names = new Set(
+      Array.from({ length: 5 }, () => buildAtomicTempFileName(target)),
+    );
+    expect(names.size).toBe(5);
+    for (const name of names) {
+      expect(bytes(name)).toBeLessThanOrEqual(MAX_FILENAME_BYTES);
+    }
   });
 
   it('writes a long-named record atomically without leaving temp files behind', async () => {
