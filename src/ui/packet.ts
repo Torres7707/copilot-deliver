@@ -96,6 +96,7 @@ export async function sealUiPacket(
     );
   }
   await atomicWriteFile(packetPath, bytes.toString('utf8'), {
+    rootDir: options.repoRoot,
     label: 'sealed packet',
   });
   const finalBytes = await readFile(packetPath);
@@ -325,7 +326,27 @@ export async function writeUiRoundReport(
     options.packetSha256,
     options.packetRelativePath,
   );
-  await atomicWriteFile(reportPath, content, { label: 'ui round report' });
+  const existing = await readFileIfExists(reportPath, {
+    rootDir: options.repoRoot,
+    label: 'ui round report',
+  });
+  if (existing !== null) {
+    if (existing === content) {
+      return reportPath;
+    }
+    throw new UiProtocolError(
+      `Round ${options.round} report is immutable and already written with different bytes`,
+      {
+        reasonCode: 'POLICY_REFUSED',
+        exitCode: 2,
+        details: { reportPath, round: options.round },
+      },
+    );
+  }
+  await atomicWriteFile(reportPath, content, {
+    rootDir: options.repoRoot,
+    label: 'ui round report',
+  });
   return reportPath;
 }
 

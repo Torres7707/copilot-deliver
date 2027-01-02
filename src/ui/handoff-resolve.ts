@@ -24,6 +24,7 @@ const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const WORKTREE_KEY = /^w-[0-9a-f]{16}$/;
 const DYNAMIC_MODEL_TOKENS = new Set(['auto', 'fusion', 'dynamic', 'router', 'routing', 'route', 'any']);
+const COMPOUND_MODEL_PATTERN = /[,;|&+\r\n\t]|->|=>|(?:^|\s)(?:or|and)(?=\s|$)/i;
 const PACKET_RELATIVE =
   /^\.copilot-deliver\/evidence\/ui-v1\/(s-[0-9a-f]{16})\/([A-Za-z0-9][A-Za-z0-9._-]*)\/round-([1-9]\d*)\/packet\.json$/;
 
@@ -115,11 +116,29 @@ function isConcreteModelName(model: string): boolean {
   return tokens.length > 0 && !tokens.some((token) => DYNAMIC_MODEL_TOKENS.has(token));
 }
 
+function isCompoundModelName(model: string): boolean {
+  const normalized = normalizeModelIdentity(model);
+  if (COMPOUND_MODEL_PATTERN.test(normalized)) {
+    return true;
+  }
+  const tokens = normalized.split(/\s+/).filter((part) => part.length > 0);
+  return tokens.length > 1;
+}
+
+function isQualifiedModel(normalized: string): boolean {
+  const segments = normalized.split('/');
+  return segments.length >= 2 && segments.every((segment) => segment.length > 0);
+}
+
 type PreferenceVerdict =
   | { kind: 'target'; model: string }
   | { kind: 'reason'; reasonCode: HandoffResultReason; status: NativeCardStatus };
 
-function evaluatePreference(target: SealedHandoffTarget, prefs: HandoffPrefs | null): PreferenceVerdict {
+function evaluatePreference(
+  target: SealedHandoffTarget,
+  prefs: HandoffPrefs | null,
+  options: Pick<HandoffOptions, 'availableModels'> = {},
+): PreferenceVerdict {
   const entry = prefs?.projects[target.worktreeKey]?.handoff;
   if (prefs === null || entry === undefined || entry === null || typeof entry !== 'object') {
     return { kind: 'reason', reasonCode: 'HANDOFF_PREFS_MISSING', status: 'missing_preference' };
@@ -144,10 +163,50 @@ function evaluatePreference(target: SealedHandoffTarget, prefs: HandoffPrefs | n
   if (typeof model !== 'string' || model.trim().length === 0 || !isConcreteModelName(model)) {
     return { kind: 'reason', reasonCode: 'MODEL_OMITTED', status: 'omitted_model' };
   }
+  if (isCompoundModelName(model)) {
+    return { kind: 'reason', reasonCode: 'MODEL_AMBIGUOUS', status: 'ambiguous_model' };
+  }
   const normalized = normalizeModelIdentity(model);
-  const implementers = new Set(target.implementerModels.map(normalizeModelIdentity));
-  if (implementers.has(normalized)) {
+  const implementerNorms = target.implementerModels.map(normalizeModelIdentity);
+  const implementers = new Set(implementerNorms);
+  const implementerTails = new Set(implementerNorms.map((item) => item.split('/').at(-1) ?? ''));
+  const bare = !normalized.includes('/');
+  if (implementers.has(normalized) || (bare && implementerTails.has(normalized))) {
     return { kind: 'reason', reasonCode: 'SAME_MODEL', status: 'same_model' };
+  }
+  const catalog = new Map<string, string>();
+  for (const entry of options.availableModels ?? []) {
+    if (typeof entry !== 'string') {
+      continue;
+    }
+    const canonical = entry.trim();
+    if (canonical.length === 0) {
+      continue;
+    }
+    const entryNorm = normalizeModelIdentity(canonical);
+    if (!catalog.has(entryNorm)) {
+      catalog.set(entryNorm, canonical);
+    }
+  }
+  if (catalog.size > 0) {
+    const matches = [...catalog.entries()].filter(
+      ([entryNorm]) =>
+        entryNorm === normalized || (entryNorm.split('/').at(-1) ?? '') === normalized,
+    );
+    if (matches.length === 0) {
+      return { kind: 'reason', reasonCode: 'MODEL_OMITTED', status: 'omitted_model' };
+    }
+    if (matches.length > 1) {
+      return { kind: 'reason', reasonCode: 'MODEL_AMBIGUOUS', status: 'ambiguous_model' };
+    }
+    const [entryNorm, canonical] = matches[0] as [string, string];
+    if (implementers.has(entryNorm)) {
+      return { kind: 'reason', reasonCode: 'SAME_MODEL', status: 'same_model' };
+    }
+    return { kind: 'target', model: canonical };
+  }
+  if (!isQualifiedModel(normalized)) {
+    return { kind: 'reason', reasonCode: 'MODEL_AMBIGUOUS', status: 'ambiguous_model' };
   }
   return { kind: 'target', model: model.trim() };
 }
@@ -233,9 +292,10 @@ function sameChatFallback(target: SealedHandoffTarget, model: string, prompt: st
 export function resolveHandoffTarget(
   input: HandoffResolveInput,
   prefs: HandoffPrefs | null,
+  options: Pick<HandoffOptions, 'availableModels'> = {},
 ): ResolvedHandoffTarget {
   const sealed = buildSealedHandoffTarget(input);
-  const verdict = evaluatePreference(sealed, prefs);
+  const verdict = evaluatePreference(sealed, prefs, options);
   if (verdict.kind === 'reason') {
     return { target: null, reasonCode: verdict.reasonCode, status: verdict.status };
   }
@@ -340,7 +400,7 @@ export async function resolveHandoff(
   });
   const choicesFor = (label: string): UiChoice[] => [{ id: 'c1', label }];
   const loadedPrefs = prefs === null ? await readHandoffPrefs(options.env !== undefined ? { env: options.env } : {}) : prefs;
-  const verdict = evaluatePreference(target, loadedPrefs);
+  const verdict = evaluatePreference(target, loadedPrefs, options);
   if (verdict.kind === 'reason') {
     const askUser = verdict.reasonCode === 'HANDOFF_PREFS_MISSING' ? ASK_ONCE : null;
     const envelopeReason: HandoffEnvelopeReason =

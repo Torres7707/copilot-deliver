@@ -28,7 +28,7 @@ import {
   type UiGatesOptions,
   type UiGatesResult,
 } from './gates.js';
-import type { UiReasonCode } from './protocol.js';
+import { UiProtocolError, type UiReasonCode } from './protocol.js';
 import type { UiFinalizeFinding } from './finalize-results.js';
 
 /** The frozen configuration and the git facts of the delivery commit H. */
@@ -149,7 +149,11 @@ export async function listUiDirtyPaths(
     cwd: path.resolve(cwd),
   });
   if (result.exitCode !== 0) {
-    return [];
+    throw new UiProtocolError(`git status failed with exit code ${result.exitCode}`, {
+      reasonCode: 'PRECONDITION_FAILED',
+      exitCode: 2,
+      details: { exitCode: result.exitCode, stderr: result.stderr.trim() },
+    });
   }
   return result.stdout
     .split('\n')

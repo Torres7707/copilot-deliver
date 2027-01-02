@@ -223,6 +223,62 @@ describe('T14 handoff: omitted, ambiguous, dynamic and same model never produce 
     expect(result.envelope.reasonCode).toBe('SAME_MODEL');
   });
 
+  it.each([
+    'Vendor-B/Model-2, Vendor-C/Model-3',
+    'Vendor-B/Model-2 | Vendor-C/Model-3',
+    'Vendor-B/Model-2; Vendor-C/Model-3',
+  ])('rejects compound multi-model preference %s as MODEL_AMBIGUOUS', async (model) => {
+    const result = await resolveHandoff(sealedInput(), prefsWith(model));
+    expect(result.cardParams).toBeNull();
+    expect(result.fallback).toBeNull();
+    expect(result.nativeCard.status).toBe('ambiguous_model');
+    expect(result.reasonCode).toBe('MODEL_AMBIGUOUS');
+  });
+
+  it('rejects a bare alias matching the implementer tail as SAME_MODEL', async () => {
+    const result = await resolveHandoff(
+      sealedInput({ implementerModels: ['Vendor-A/Model-1'] }),
+      prefsWith('model-1'),
+    );
+    expect(result.reasonCode).toBe('SAME_MODEL');
+    expect(result.nativeCard.status).toBe('same_model');
+    expect(result.cardParams).toBeNull();
+  });
+
+  it('rejects an unresolved bare alias without availableModels as MODEL_AMBIGUOUS', async () => {
+    const result = await resolveHandoff(
+      sealedInput({ implementerModels: ['Vendor-A/Model-1'] }),
+      prefsWith('model-2'),
+    );
+    expect(result.reasonCode).toBe('MODEL_AMBIGUOUS');
+    expect(result.nativeCard.status).toBe('ambiguous_model');
+    expect(result.cardParams).toBeNull();
+    expect(result.fallback).toBeNull();
+  });
+
+  it('resolves a bare alias uniquely through availableModels to the canonical entry', async () => {
+    const result = await resolveHandoff(
+      sealedInput({ implementerModels: ['Vendor-A/Model-1'] }),
+      prefsWith('model-2'),
+      { availableModels: ['Vendor-B/Model-2', 'Vendor-C/Model-3'] },
+    );
+    expect(result.cardParams?.model).toBe('Vendor-B/Model-2');
+    expect(result.reasonCode).toBe('NATIVE_CARD_DISABLED');
+    expect(result.nativeCard.status).toBe('disabled_p1_blocked');
+  });
+
+  it('rejects an alias matching two catalog vendors as MODEL_AMBIGUOUS', async () => {
+    const result = await resolveHandoff(
+      sealedInput({ implementerModels: ['Vendor-A/Model-1'] }),
+      prefsWith('model-2'),
+      { availableModels: ['Vendor-B/Model-2', 'Vendor-C/Model-2'] },
+    );
+    expect(result.reasonCode).toBe('MODEL_AMBIGUOUS');
+    expect(result.nativeCard.status).toBe('ambiguous_model');
+    expect(result.cardParams).toBeNull();
+    expect(result.fallback).toBeNull();
+  });
+
   it('rejects ambiguous alias preferences instead of guessing', async () => {
     const prefs = {
       version: 1,
