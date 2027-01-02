@@ -3,6 +3,7 @@ import type { Stats } from 'node:fs';
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ConfigError } from '../core/errors.js';
+import type { DeliverConfig } from '../core/config.js';
 import { parseAxeAttachmentBody } from '../evidence/playwright-reporter-provenance.js';
 import { getUnitCoverageAdapter, getUnitTestReportAdapter } from '../evidence/unit-adapters.js';
 import { isContainedWithinRoot } from '../evidence/helpers.js';
@@ -36,6 +37,7 @@ export interface IsolateEvidenceInputs {
   runId: string;
   round: number;
   now?: Date;
+  config?: DeliverConfig;
 }
 
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -103,7 +105,25 @@ async function assertSafeDirectory(
   label: string,
   options: { allowMissing: boolean },
 ): Promise<void> {
-  const resolved = await containedPath(realRoot, path.resolve(targetDir), label);
+  const resolved = path.resolve(targetDir);
+  
+  // Allow the root itself to be validated
+  if (path.normalize(resolved) === path.normalize(realRoot)) {
+    const info = await safeLstat(resolved);
+    if (info === null || !info.isDirectory()) {
+      fail(`${label} root is not a valid directory: ${resolved}`);
+    }
+    if (info.isSymbolicLink()) {
+      fail(`${label} root is a symlink: ${resolved}`);
+    }
+    return;
+  }
+  
+  // For non-root paths, validate containment
+  if (!isContainedWithinRoot(realRoot, resolved)) {
+    fail(`${label} escapes the repository root: ${resolved}`);
+  }
+  
   const parts = path.relative(realRoot, resolved).split(path.sep).filter((part) => part.length > 0);
   let current = realRoot;
   for (const part of parts) {
@@ -210,7 +230,7 @@ export async function isolateEvidenceArtifacts(
   const realRoot = await realRootOf(cwd);
   const outputDir = await containedPath(
     realRoot,
-    path.resolve(realRoot, input.outputDir ?? path.join('.copilot-deliver', 'evidence')),
+    path.resolve(realRoot, input.config?.evidence.outputDir ?? input.outputDir ?? path.join('.copilot-deliver', 'evidence')),
     'evidence outputDir',
   );
   const roundDir = await containedPath(
@@ -233,29 +253,55 @@ export async function isolateEvidenceArtifacts(
     source: path.join(outputDir, name),
     name,
   }));
+  
+  // Add configured unit test report path
+  if (input.config?.evidence.unit.reportPath) {
+    const reportPath = path.resolve(realRoot, input.config.evidence.unit.reportPath);
+    candidates.push({ source: reportPath, name: 'unit-report-configured' });
+  }
+  
+  // Add configured coverage report path
+  if (input.config?.evidence.unit.coverageReportPath && input.config.evidence.unit.coverageFormat !== 'none') {
+    const coveragePath = path.resolve(realRoot, input.config.evidence.unit.coverageReportPath);
+    candidates.push({ source: coveragePath, name: 'coverage-report-configured' });
+  }
+  
   candidates.push({ source: path.join(realRoot, 'test-results'), name: 'test-results' });
   candidates.push({ source: roundDir, name: 'round' });
+
+  // Validate archiveDir parent components BEFORE mkdir to reject symlinks in path
+  await assertSafeDirectory(realRoot, path.dirname(archiveDir), 'archive parent directory', { allowMissing: true });
 
   const archived: ArchivedOldArtifact[] = [];
   await mkdir(archiveDir, { recursive: true });
   for (const candidate of candidates) {
-    const info = await safeLstat(candidate.source);
+    const candidatePath = path.resolve(candidate.source);
+    
+    // Validate candidate is within root before lstat
+    if (!isContainedWithinRoot(realRoot, candidatePath)) {
+      continue;
+    }
+    
+    // Validate all path components BEFORE lstat to catch symlinks in parent directories
+    await assertSafeDirectory(realRoot, path.dirname(candidatePath), 'candidate parent directory', { allowMissing: true });
+
+    const info = await safeLstat(candidatePath);
     if (info === null) {
       continue;
     }
     if (info.isSymbolicLink()) {
-      fail(`Refusing to archive a symlink artifact: ${candidate.source}`);
+      fail(`Refusing to archive a symlink artifact: ${candidatePath}`);
     }
     if (!info.isFile() && !info.isDirectory()) {
-      fail(`Unsupported old artifact type at ${candidate.source}`);
+      fail(`Unsupported old artifact type at ${candidatePath}`);
     }
     const to = path.join(archiveDir, candidate.name);
     if ((await safeLstat(to)) !== null) {
       fail(`Archive destination already exists: ${to}`);
     }
-    await rename(candidate.source, to);
+    await rename(candidatePath, to);
     const entry: ArchivedOldArtifact = {
-      from: candidate.source,
+      from: candidatePath,
       to,
       kind: info.isDirectory() ? 'directory' : 'file',
     };
@@ -334,7 +380,7 @@ export async function copyArchivedArtifact(input: {
     fail(`Attachment escapes the repository root: ${resolved}`);
   }
   const relSource = path.relative(realRoot, realTarget).split(path.sep);
-  if (relSource.includes('.copilot-deliver') || relSource[0] === 'test-results' || relSource[0] === 'playwright-report') {
+  if (relSource.includes('.copilot-deliver') || relSource[0] === 'playwright-report') {
     fail(`Attachment source is not an evidence artifact path: ${resolved}`);
   }
   const bytes = await readFile(realTarget);
