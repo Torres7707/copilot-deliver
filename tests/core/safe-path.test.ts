@@ -39,7 +39,7 @@ describe('safe repo relative path', () => {
 
   it('reports why a path is unsafe', () => {
     expect(findRepoRelativePathProblem('')).toBe('empty');
-    expect(findRepoRelativePathProblem('a'.repeat(600))).toBe('too-long');
+    expect(findRepoRelativePathProblem('a'.repeat(1025))).toBe('too-long');
     expect(findRepoRelativePathProblem('docs/specs/a\nb.md')).toBe('unsupported-characters');
     expect(findRepoRelativePathProblem('/abs/spec.md')).toBe('not-relative');
     expect(findRepoRelativePathProblem('docs/../spec.md')).toBe('not-normalized');
