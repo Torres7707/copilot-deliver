@@ -41,60 +41,126 @@ export const STRICT_SPEC = [
   '',
 ].join('\n');
 
-export const STRICT_EXPORT_SOURCE = String.raw`export function summarizeCount(items) {
-  return items.filter((item) => item.visible !== false).length;
+export const STRICT_EXPORT_SOURCE = String.raw`export function summarizeOrders(rows) {
+  const visible = rows.filter((row) => row.visible !== false);
+  return {
+    count: visible.length,
+    total: visible.reduce((sum, row) => sum + row.amount, 0),
+  };
 }
 
-export function renderSummaryHtml(count, viewport = '1440x900') {
+export function exportRowsCsv(rows) {
+  const visible = rows.filter((row) => row.visible !== false);
+  const escape = (value) => {
+    const text = String(value);
+    return /[",\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
+  };
+  return ['id,amount', ...visible.map((row) => escape(row.id) + ',' + escape(row.amount))].join('\n') + '\n';
+}
+
+export function triggerExportDownload(rows) {
+  return { filename: 'rows.csv', mimeType: 'text/csv;charset=utf-8', content: exportRowsCsv(rows) };
+}
+
+function scriptString(value) {
+  return JSON.stringify(value).replaceAll('<', '\\u003c');
+}
+
+export function renderSummaryHtml(rows, viewport = '1440x900') {
+  const list = Array.isArray(rows) ? rows : [];
+  const summary = summarizeOrders(list);
   const layout = viewport === '390x844' ? 'cards' : 'table';
-  const summary = '<p id="summary-count">' + String(count) + '</p>';
-  const table = '<table data-layout="table" data-viewport="' + viewport + '"><caption>Visible orders</caption><thead><tr><th scope="col">Count</th></tr></thead><tbody><tr><td>' + String(count) + '</td></tr></tbody></table>';
-  const cards = '<ul data-layout="cards" data-viewport="' + viewport + '" aria-label="Visible orders"><li>' + String(count) + '</li></ul>';
-  return '<main lang="en" data-layout="' + layout + '" data-viewport="' + viewport + '"><h1>Order Export</h1>' + summary + (layout === 'table' ? table : cards) + '</main>';
+  const csv = exportRowsCsv(list);
+  const button = '<button id="export-csv" type="button" aria-label="Export rows.csv" data-download-filename="rows.csv">Export rows.csv</button>';
+  const script = '<script>(function(){var b=document.getElementById("export-csv");if(!b)return;b.addEventListener("click",function(){var blob=new Blob([' + scriptString(csv) + '],{type:"text/csv;charset=utf-8"});var a=document.createElement("a");a.download="rows.csv";a.href=URL.createObjectURL(blob);a.click();});})();</script>';
+  const table = '<table data-layout="table" data-viewport="' + viewport + '"><caption>Visible orders</caption><thead><tr><th scope="col">Count</th><th scope="col">Total</th></tr></thead><tbody><tr><td>' + String(summary.count) + '</td><td>' + String(summary.total) + '</td></tr></tbody></table>';
+  const cards = '<ul data-layout="cards" data-viewport="' + viewport + '" aria-label="Visible orders"><li>Count ' + String(summary.count) + ', total ' + String(summary.total) + '</li></ul>';
+  return '<main lang="en" data-layout="' + layout + '" data-viewport="' + viewport + '" data-count="' + String(summary.count) + '" data-total="' + String(summary.total) + '"><h1>Order Export</h1><p id="summary-count">' + String(summary.count) + '</p><p id="summary-total">' + String(summary.total) + '</p>' + (layout === 'table' ? table : cards) + button + script + '</main>';
 }
 `;
 
-export const STRICT_EXPORT_BROKEN_SOURCE = String.raw`export function summarizeCount(items) {
-  return 0;
-}
-
-export function renderSummaryHtml(count) {
-  return '<main><h1>Order Export</h1><p id="summary-count">0</p></main>';
-}
-`;
+export const STRICT_EXPORT_BROKEN_SOURCE = STRICT_EXPORT_SOURCE.replace(
+  '    total: visible.reduce((sum, row) => sum + row.amount, 0),',
+  '    total: 0,',
+);
 
 export const STRICT_UNIT_TEST_FILE = String.raw`import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderSummaryHtml, summarizeCount } from '../src/export.mjs';
+import { exportRowsCsv, renderSummaryHtml, summarizeOrders, triggerExportDownload } from '../src/export.mjs';
 
-test('AC-1 summarizeCount counts visible items and renders both viewports', () => {
-  assert.equal(summarizeCount([{ visible: true }, { visible: false }, {}]), 2);
-  const desktop = renderSummaryHtml(2, '1440x900');
-  assert.match(desktop, /<table data-layout="table" data-viewport="1440x900">/);
-  assert.match(desktop, /id="summary-count">2</);
-  const mobile = renderSummaryHtml(2, '390x844');
-  assert.match(mobile, /<ul data-layout="cards" data-viewport="390x844"/);
-  assert.match(mobile, /id="summary-count">2</);
+const ROWS = [
+  { id: 'A-1', amount: 10, visible: true },
+  { id: 'A-2', amount: 20 },
+  { id: 'L-9', amount: 5, visible: true },
+  { id: 'H-0', amount: 99, visible: false },
+];
+
+test('AC-1 summarizeOrders counts visible rows and sums total amount', () => {
+  assert.deepEqual(summarizeOrders(ROWS), { count: 3, total: 35 });
+  assert.equal(exportRowsCsv(ROWS), 'id,amount\nA-1,10\nA-2,20\nL-9,5\n');
+  assert.equal(
+    exportRowsCsv([{ id: 'A,1', amount: 'say "hi"\nnext' }]),
+    'id,amount\n"A,1","say ""hi""\nnext"\n',
+  );
+  assert.deepEqual(triggerExportDownload(ROWS), {
+    filename: 'rows.csv',
+    mimeType: 'text/csv;charset=utf-8',
+    content: 'id,amount\nA-1,10\nA-2,20\nL-9,5\n',
+  });
+  const desktop = renderSummaryHtml(ROWS, '1440x900');
+  assert.ok(desktop.includes('data-count="3"'));
+  assert.ok(desktop.includes('data-total="35"'));
+  assert.ok(desktop.includes('<table data-layout="table" data-viewport="1440x900">'));
+  assert.ok(desktop.includes('id="summary-count">3<'));
+  assert.ok(desktop.includes('id="summary-total">35<'));
+  const mobile = renderSummaryHtml(ROWS, '390x844');
+  assert.ok(mobile.includes('data-count="3"'));
+  assert.ok(mobile.includes('data-total="35"'));
+  assert.ok(mobile.includes('<ul data-layout="cards" data-viewport="390x844"'));
+  assert.ok(mobile.includes('id="summary-count">3<'));
+  assert.ok(mobile.includes('id="summary-total">35<'));
 });
 `;
 
 export const STRICT_UI_TEST_FILE = String.raw`import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderSummaryHtml } from '../src/export.mjs';
+import { exportRowsCsv, renderSummaryHtml, triggerExportDownload } from '../src/export.mjs';
 
 const viewport = process.env.VIEWPORT ?? '';
+const ROWS = [
+  { id: 'A-1', amount: 10, visible: true },
+  { id: 'A-2', amount: 20 },
+  { id: 'L-9', amount: 5, visible: true },
+  { id: 'H-0', amount: 99, visible: false },
+];
 
-test('AC-2 summary renders accessible markup for ' + viewport, () => {
-  const html = renderSummaryHtml(7, viewport);
-  assert.match(html, /<main lang="en"/);
-  assert.ok(html.includes('data-viewport="' + viewport + '"'));
-  if (viewport === '1440x900') {
-    assert.match(html, /<table data-layout="table"/);
+test('AC-2 summary and rows.csv download render for ' + viewport, () => {
+  const descriptor = triggerExportDownload(ROWS);
+  assert.equal(descriptor.filename, 'rows.csv');
+  assert.equal(descriptor.mimeType, 'text/csv;charset=utf-8');
+  assert.equal(descriptor.content, 'id,amount\nA-1,10\nA-2,20\nL-9,5\n');
+  assert.equal(exportRowsCsv(ROWS), 'id,amount\nA-1,10\nA-2,20\nL-9,5\n');
+  for (const target of ['1440x900', '390x844']) {
+    const html = renderSummaryHtml(ROWS, target);
+    assert.match(html, /<main lang="en"/);
+    assert.ok(html.includes('data-viewport="' + target + '"'));
+    assert.ok(html.includes('data-count="3"'));
+    assert.ok(html.includes('data-total="35"'));
+    assert.ok(html.includes('id="summary-count">3<'));
+    assert.ok(html.includes('id="summary-total">35<'));
+    assert.ok(html.includes('<button id="export-csv" type="button" aria-label="Export rows.csv" data-download-filename="rows.csv">Export rows.csv</button>'));
+    assert.ok(html.includes('document.getElementById("export-csv")'));
+    assert.ok(html.includes('addEventListener("click"'));
+    assert.ok(html.includes('new Blob(['));
+    assert.ok(html.includes('a.download="rows.csv"'));
+    assert.ok(html.includes('a.click()'));
+    if (target === '1440x900') {
+      assert.match(html, /<table data-layout="table"/);
+    }
+    if (target === '390x844') {
+      assert.match(html, /<ul data-layout="cards"/);
+    }
   }
-  if (viewport === '390x844') {
-    assert.match(html, /<ul data-layout="cards"/);
-  }
-  assert.match(html, /id="summary-count">7</);
 });
 `;
 
@@ -267,7 +333,7 @@ function makePng(width, height, seed) {
   ]);
 }
 
-function auditHtml(html, viewport, count) {
+function auditHtml(html, viewport, count, total) {
   const violations = [];
   const add = (id, description) => violations.push({
     id,
@@ -280,8 +346,13 @@ function auditHtml(html, viewport, count) {
   if (!/<main\b[^>]*\blang="en"/.test(html)) add('html-has-lang', 'Main landmark must declare lang="en"');
   if (!new RegExp('<main[^>]*data-layout="' + layout + '"').test(html)) add('viewport-layout', 'Main must render ' + layout + ' layout for ' + viewport);
   if (!new RegExp('<main[^>]*data-viewport="' + viewport + '"').test(html)) add('viewport-binding', 'Main must bind viewport ' + viewport);
+  if (!new RegExp('<main[^>]*data-count="' + count + '"').test(html)) add('summary-count-attr', 'Summary count attribute must equal ' + count);
+  if (!new RegExp('<main[^>]*data-total="' + total + '"').test(html)) add('summary-total-attr', 'Summary total attribute must equal ' + total);
   if (!/<h1\b[^>]*>[^<]+<\/h1>/.test(html)) add('heading-one', 'Page must have a non-empty h1 heading');
   if (!new RegExp('id="summary-count">' + count + '<').test(html)) add('summary-count', 'Summary count ' + count + ' must be rendered');
+  if (!new RegExp('id="summary-total">' + total + '<').test(html)) add('summary-total', 'Summary total ' + total + ' must be rendered');
+  if (!/<button id="export-csv" type="button" aria-label="Export rows\.csv" data-download-filename="rows\.csv">Export rows\.csv<\/button>/.test(html)) add('export-control', 'Rows.csv export control must be wired');
+  if (!/<script>[\s\S]*new Blob\([\s\S]*a\.click\(\)/.test(html)) add('download-wiring', 'Rows.csv download handler must be wired');
   if (layout === 'table') {
     if (!/<table\b[^>]*data-layout="table"/.test(html)) add('table-layout', 'Desktop viewport requires table layout');
     if (!/<th\b[^>]*scope="col"/.test(html)) add('table-header', 'Desktop table requires a column header');
@@ -317,6 +388,12 @@ if (unitRun.status !== 0) failed = true;
 mkdirSync('shots', { recursive: true });
 mkdirSync('axe', { recursive: true });
 const projects = [['desktop', '1440x900'], ['mobile', '390x844']];
+const ROWS = [
+  { id: 'A-1', amount: 10, visible: true },
+  { id: 'A-2', amount: 20 },
+  { id: 'L-9', amount: 5, visible: true },
+  { id: 'H-0', amount: 99, visible: false },
+];
 const tests = [];
 for (const [projectName, viewport] of projects) {
   const uiRun = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'tests/export.ui.test.mjs'], {
@@ -325,8 +402,8 @@ for (const [projectName, viewport] of projects) {
   });
   const statuses = tapStatuses((uiRun.stdout ?? '') + '\n' + (uiRun.stderr ?? ''));
   const tapPassed = uiRun.status === 0 && statuses.get('AC-2') === 'passed';
-  const html = renderSummaryHtml(7, viewport);
-  const violations = auditHtml(html, viewport, 7);
+  const html = renderSummaryHtml(ROWS, viewport);
+  const violations = auditHtml(html, viewport, 3, 35);
   const axePath = 'axe/case-ac2-' + projectName + '.json';
   writeFileSync(axePath, JSON.stringify({ viewport, url: 'inline', violations }, null, 2) + '\n');
   const screenshotPath = 'shots/ac2-' + projectName + '.png';

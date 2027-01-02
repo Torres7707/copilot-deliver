@@ -20,11 +20,16 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-12-13.test.ts
   `node:test` and collects real V8 execution coverage of `src/export.mjs` via `node:inspector`
   (`Profiler.startPreciseCoverage`), writing `reports/unit-results.json` and
   `reports/coverage-summary.json` from real outcomes and exiting non-zero on failure.
-  `scripts/produce-report.mjs` spawns `node --test --test-reporter=tap tests/export.ui.test.mjs` separately
-  for `VIEWPORT=1440x900` and `VIEWPORT=390x844`, runs a real programmatic HTML accessibility audit over
-  each rendered viewport and writes fresh `axe/case-ac2-{desktop,mobile}.json`, generates runtime
-  viewport-dimensioned PNGs (`1440x900` vs `390x844`), derives entry statuses from TAP output, and exits
-  non-zero on any failure.
+  `src/export.mjs` implements `summarizeOrders(rows)` returning real `{ count, total }`,
+  `exportRowsCsv(rows)`, `triggerExportDownload(rows)` (`filename: 'rows.csv'`) and
+  `renderSummaryHtml(rows, viewport)` rendering count/total (`data-count`, `data-total`) plus the wired
+  `#export-csv` button and download script. The unit (AC-1) and UI (AC-2) tests assert both count and
+  total, the export control/download descriptor, and exact CSV header/visible row order for both
+  viewports. `scripts/produce-report.mjs` spawns `node --test --test-reporter=tap tests/export.ui.test.mjs`
+  separately for `VIEWPORT=1440x900` and `VIEWPORT=390x844`, runs a real programmatic HTML accessibility
+  audit over each rendered viewport and writes fresh `axe/case-ac2-{desktop,mobile}.json`, generates
+  runtime **dimensioned contract PNG artifacts** (`1440x900` vs `390x844`, offline Node byte artifacts,
+  not browser captures), derives entry statuses from TAP output, and exits non-zero on any failure.
 - `CHANGES_REQUESTED` chat opinion classifies only as `repair_input` → `request_repair` with review
   dimensions pending/missing. `buildRepairInputFromOpinion` returns `repairInputOnly: true`,
   `recommendedStepAction: "request_repair"`, no verdict field.
@@ -36,14 +41,16 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-12-13.test.ts
 - Stale-round opinion is rejected: `buildRepairReverifyReport` throws `INVALID_INPUT` exit 1 when the
   re-verify round is not newer than the recorded round or when the repair's previous round mismatches the
   old round; a valid re-verify report keeps `review` at `NO_RECEIPT_REVIEW_DIMENSIONS`.
-- **Real must-fail before H₂:** after round 1 sealed `pending_verifier`, a pre-fix commit breaks
-  `src/export.mjs`. `runUiGates` returns `ok: false` with a `verify-test` finding; moving state to
-  stage3/round 2 on that commit and calling `finalizeUiRun` returns `phase: "repair"`,
-  `reasonCode: "REPAIR_REQUIRED"`, `packet: undefined`, includes the `verify-test` finding, writes no
-  `round-2/packet.json`, and persists phase `repair` — it cannot produce verified ACs or
-  `pending_verifier`.
-- H₂: the real fix restores `src/export.mjs` in commit H₂ (child of the pre-fix commit); `finalizeUiRun`
-  on H₂ re-invokes gates (wrapper count strictly increases), produces
+- **Real must-fail before H₂ (broken total, count intact):** after round 1 sealed `pending_verifier`, a
+  pre-fix commit breaks only the AC-1 total computation (`summarizeOrders` returns `total: 0` while
+  `count` remains accurate). `runUiGates` returns `ok: false` with a `verify-test` finding and
+  `reports/unit-results.json` records the AC-1 assertion as failed; moving state to stage3/round 2 on
+  that commit and calling `finalizeUiRun` returns `phase: "repair"`, `reasonCode: "REPAIR_REQUIRED"`,
+  `packet: undefined`, includes the `verify-test` finding, writes no `round-2/packet.json`, and persists
+  phase `repair` — it cannot produce verified ACs or `pending_verifier`.
+- H₂: the real fix restores the AC-1 total computation in `src/export.mjs` as commit H₂ (child of the
+  pre-fix commit); `finalizeUiRun` on H₂ re-invokes gates (wrapper count strictly increases),
+  `reports/unit-results.json` records AC-1 passed, produces
   `round-2/{packet.json,report.md,attachments,evidence.json}`, packet/evidence bound to H₂ and round 2,
   all 5 gate entries `ok`, both ACs genuinely verified from real unit/UI evidence, `report.md` cites
   external packet SHA-256, and `round-1/packet.json` bytes are unchanged.

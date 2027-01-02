@@ -252,6 +252,15 @@ describe('Scenario 12 — repair and re-verify', { timeout: 120_000 }, () => {
     );
     expect(brokenGates.ok).toBe(false);
     expect(brokenGates.findings.some((finding) => finding.rule === 'verify-test')).toBe(true);
+    expect(STRICT_EXPORT_BROKEN_SOURCE).toContain('total: 0,');
+    const brokenUnit = await readJsonAt<{
+      testResults: Array<{ assertionResults: Array<{ fullName: string; status: string }> }>;
+    }>(fixture.dir, 'reports/unit-results.json');
+    expect(
+      brokenUnit.testResults
+        .flatMap((entry) => entry.assertionResults)
+        .some((result) => result.fullName.includes('AC-1') && result.status === 'failed'),
+    ).toBe(true);
     const stateAfterRoundOne = await loadStrictState(fixture);
     if (!stateAfterRoundOne) throw new Error('expected sealed state');
     await saveUiRunState({
@@ -325,6 +334,14 @@ describe('Scenario 12 — repair and re-verify', { timeout: 120_000 }, () => {
     }, gateDeps);
     expect(roundTwo.phase).toBe('pending_verifier');
     expect(gateRuns).toBeGreaterThan(gatesAfterRoundOne);
+    const fixedUnit = await readJsonAt<{
+      testResults: Array<{ assertionResults: Array<{ fullName: string; status: string }> }>;
+    }>(fixture.dir, 'reports/unit-results.json');
+    expect(
+      fixedUnit.testResults
+        .flatMap((entry) => entry.assertionResults)
+        .some((result) => result.fullName.includes('AC-1') && result.status === 'passed'),
+    ).toBe(true);
     const packetTwoText = await readFile(path.join(roundTwoDir, 'packet.json'), 'utf8');
     const packetTwo = JSON.parse(packetTwoText) as {
       round: number;

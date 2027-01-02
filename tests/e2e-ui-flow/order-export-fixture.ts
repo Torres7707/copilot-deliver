@@ -33,7 +33,7 @@ Export the currently filtered order list as CSV.
 
 export const ORDER_TEST_FILE = String.raw`import test from 'node:test';
 import assert from 'node:assert/strict';
-import { exportCsv, renderOrderPage, renderPanel, summarizeOrders } from '../src/order-export.mjs';
+import { exportCsv, renderOrderPage, renderPanel, summarizeOrders, triggerOrderExportDownload } from '../src/order-export.mjs';
 
 const VIEWPORT = process.env.VIEWPORT ?? '';
 const ORDERS = [
@@ -58,10 +58,49 @@ function assertViewportLayout(html, expectExport = true) {
     assert.match(html, /<li\b[^>]*>[^<]+<\/li>/);
   }
   if (expectExport) {
-    assert.match(html, /<button\b[^>]*type="button"[^>]*>Export rows to CSV<\/button>/);
+    assert.match(html, /<button id="export-csv" type="button" aria-label="Export rows\.csv" data-download-filename="rows\.csv">Export rows\.csv<\/button>/);
   } else {
     assert.doesNotMatch(html, /<button\b/);
   }
+}
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[index + 1] === '"') {
+          field += '"';
+          index += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch !== '\r') {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
 }
 
 test('AC-1 summary counts visible orders including local additions and total', () => {
@@ -74,13 +113,23 @@ test('AC-1 summary counts visible orders including local additions and total', (
 
 test('AC-2 export downloads rows.csv with header and visible row order', () => {
   assert.equal(exportCsv(ORDERS, 'paid'), 'id,amount\nA-2,20\nL-9,5\n');
+  const descriptor = triggerOrderExportDownload(ORDERS, 'paid');
+  assert.equal(descriptor.filename, 'rows.csv');
+  assert.equal(descriptor.mimeType, 'text/csv;charset=utf-8');
+  assert.equal(descriptor.content, 'id,amount\nA-2,20\nL-9,5\n');
   const html = renderOrderPage(ORDERS, { filter: 'paid', state: 'loaded', viewport: VIEWPORT });
+  assert.ok(html.includes('id="export-csv"'));
+  assert.ok(html.includes('data-download-filename="rows.csv"'));
+  assert.ok(html.includes('new Blob(["id,amount\\nA-2,20\\nL-9,5\\n"],{type:"text/csv;charset=utf-8"})'));
+  assert.ok(html.includes('a.download="rows.csv"'));
+  assert.ok(html.includes('a.click()'));
   assertViewportLayout(html);
 });
 
 test('AC-3 CSV escapes commas, quotes and embedded newlines', () => {
   const csv = exportCsv([{ id: 'A,1', status: 'open', amount: 'say "hi"\nnext', local: false }], 'open');
   assert.equal(csv, 'id,amount\n"A,1","say ""hi""\nnext"\n');
+  assert.deepEqual(parseCsv(csv), [['id', 'amount'], ['A,1', 'say "hi"\nnext']]);
   const html = renderOrderPage(ORDERS, { filter: 'all', state: 'loaded', viewport: VIEWPORT });
   assertViewportLayout(html);
 });
@@ -99,7 +148,7 @@ test('AC-4 empty loading 403 and 500 states render without export', () => {
 
 export const ORDER_UNIT_TEST_FILE = String.raw`import test from 'node:test';
 import assert from 'node:assert/strict';
-import { exportCsv, renderOrderPage, renderPanel, summarizeOrders } from '../src/order-export.mjs';
+import { exportCsv, renderOrderPage, renderPanel, summarizeOrders, triggerOrderExportDownload } from '../src/order-export.mjs';
 
 const ORDERS = [
   { id: 'A-1', status: 'open', amount: 10, local: false },
@@ -110,6 +159,11 @@ const ORDERS = [
 test('order export implements visible rows, CSV, panels and viewport markup', () => {
   assert.deepEqual(summarizeOrders(ORDERS, 'open'), { count: 2, total: 15 });
   assert.equal(exportCsv(ORDERS, 'paid'), 'id,amount\nA-2,20\nL-9,5\n');
+  assert.deepEqual(triggerOrderExportDownload(ORDERS, 'paid'), {
+    filename: 'rows.csv',
+    mimeType: 'text/csv;charset=utf-8',
+    content: 'id,amount\nA-2,20\nL-9,5\n',
+  });
   assert.equal(
     exportCsv([{ id: 'A,1', status: 'open', amount: 'say "hi"\nnext', local: false }], 'open'),
     'id,amount\n"A,1","say ""hi""\nnext"\n',
@@ -136,6 +190,10 @@ export function exportCsv(orders, filter = 'all') {
 
 export function renderPanel() {
   return { text: '', canExport: true };
+}
+
+export function triggerOrderExportDownload(orders, filter = 'all') {
+  return { filename: 'export.csv', mimeType: 'text/plain', content: exportCsv(orders, filter) };
 }
 
 export function renderOrderPage(orders, options = {}) {
@@ -176,6 +234,14 @@ export function exportCsv(orders, filter = 'all') {
   return lines.join('\n') + '\n';
 }
 
+export function triggerOrderExportDownload(orders, filter = 'all') {
+  return { filename: 'rows.csv', mimeType: 'text/csv;charset=utf-8', content: exportCsv(orders, filter) };
+}
+
+function scriptString(value) {
+  return JSON.stringify(value).replaceAll('<', '\\u003c');
+}
+
 const PANEL_STATES = {
   empty: { text: 'No orders', canExport: false },
   loading: { text: 'Loading orders…', canExport: false },
@@ -202,13 +268,21 @@ export function renderOrderPage(orders, options = {}) {
   const listMarkup = '<ul data-layout="cards" data-viewport="' + escapeHtml(viewport) + '" aria-label="Visible orders">' + cards + '</ul>';
   const panel = renderPanel(state);
   const stateText = state === 'loaded' ? 'Loaded' : escapeHtml(panel.text);
-  const exportButton = state === 'loaded' ? '<button type="button" aria-label="Export rows to CSV">Export rows to CSV</button>' : '';
+  const descriptor = triggerOrderExportDownload(list, filter);
+  const exportButton = state === 'loaded'
+    ? '<button id="export-csv" type="button" aria-label="Export rows.csv" data-download-filename="rows.csv">Export rows.csv</button>'
+    : '';
+  const downloadScript = state === 'loaded'
+    ? '<script>(function(){var b=document.getElementById("export-csv");if(!b)return;b.addEventListener("click",function(){var blob=new Blob([' +
+      scriptString(descriptor.content) + '],{type:"' + descriptor.mimeType + '"});var a=document.createElement("a");a.download="' +
+      descriptor.filename + '";a.href=URL.createObjectURL(blob);a.click();});})();</script>'
+    : '';
   return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Order Export</title></head><body>' +
     '<main lang="en" data-layout="' + layout + '" data-viewport="' + escapeHtml(viewport) + '">' +
     '<h1>Order Export</h1>' +
     '<section aria-labelledby="summary-heading"><h2 id="summary-heading">Summary</h2>' +
     '<p id="summary-count">' + String(summary.count) + '</p><p id="summary-total">Total ' + String(summary.total) + '</p></section>' +
-    '<p id="state-panel">' + stateText + '</p>' + (layout === 'table' ? table : listMarkup) + exportButton +
+    '<p id="state-panel">' + stateText + '</p>' + (layout === 'table' ? table : listMarkup) + exportButton + downloadScript +
     '</main></body></html>';
 }
 `;
@@ -317,7 +391,8 @@ function auditHtml(html, viewport, ac, expectedCount, expectExport, expectedText
     if (!/<li\b[^>]*>[^<]+<\/li>/.test(html)) add('list-item', 'Mobile cards require list items');
   }
   if (expectExport) {
-    if (!/<button\b[^>]*type="button"[^>]*>Export rows to CSV<\/button>/.test(html)) add('button-name', 'Loaded page requires an accessible export button');
+    if (!/<button id="export-csv" type="button" aria-label="Export rows\.csv" data-download-filename="rows\.csv">Export rows\.csv<\/button>/.test(html)) add('button-name', 'Loaded page requires the wired export control');
+    if (!/<script>[\s\S]*new Blob\([\s\S]*a\.click\(\)/.test(html)) add('download-wiring', 'Loaded page requires a wired rows.csv download handler');
   } else if (/<button\b/.test(html)) {
     add('export-state', 'Non-loaded state must not render an export control for ' + ac);
   }

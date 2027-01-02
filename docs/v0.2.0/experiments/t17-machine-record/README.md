@@ -56,13 +56,13 @@ pnpm build            # tsc -p tsconfig.build.json -> exit 0; dist/bin/copilot-d
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/
 # Test Files  6 passed (6)
 #      Tests  27 passed (27)
-#   Start at  21:41:51
-#   Duration  94.74s
+#   Start at  21:57:39
+#   Duration  95.34s
 pnpm exec vitest run --config tests/e2e-ui-flow/e2e-playwright.vitest.config.ts
 # Test Files  1 passed (1)
 #      Tests  1 passed (1)
-#   Start at  21:43:26
-#   Duration  17.35s
+#   Start at  21:59:14
+#   Duration  17.36s
 pnpm test             # full repository suite; see "Final verification" below (0 failed, 0 skipped)
 ```
 
@@ -86,18 +86,18 @@ pnpm build -> exit 0 (tsc -p tsconfig.build.json; dist/bin/copilot-deliver.js bu
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/ ->
   Test Files  6 passed (6)
        Tests  27 passed (27)
-    Start at  21:41:51
-    Duration  94.74s
+    Start at  21:57:39
+    Duration  95.34s
 pnpm exec vitest run --config tests/e2e-ui-flow/e2e-playwright.vitest.config.ts ->
   Test Files  1 passed (1)
        Tests  1 passed (1)
-    Start at  21:43:26
-    Duration  17.35s
+    Start at  21:59:14
+    Duration  17.36s
 pnpm test ->
   Test Files  114 passed (114)
        Tests  1166 passed (1166)
-    Start at  21:43:43
-    Duration  87.26s
+    Start at  21:59:32
+    Duration  87.75s
   (0 failed, 0 skipped)
 ```
 
@@ -109,16 +109,21 @@ pnpm test ->
   repair breaker, and legacy command dispatch.
 - **Scenario 3 has two honest automated layers:** the default headless Node dual-viewport contract fixture
   (`order-export-fixture.ts` + `scenarios-01-03.test.ts`, CI-runnable, zero browser deps: separate
-  per-viewport TAP runs, HTML accessibility audit, runtime PNGs, partial-mobile must-fail and distinct
-  sealed screenshot hashes) and the local real Chromium + Playwright + axe-core E2E
-  (`scenario-03-playwright.e2e.ts`, explicit config only: 8 Chromium cases fail red, 8 pass green, 8 real
-  screenshots and 8 real axe JSON attachments in sealed round-1). Neither proves live VS Code host
-  capability.
+  per-viewport TAP runs, HTML accessibility audit, runtime dimensioned contract PNG artifacts, partial-mobile
+  must-fail and distinct sealed contract-PNG hashes; AC-2 wires `#export-csv` to a Blob/`download="rows.csv"`
+  click handler and validates `triggerOrderExportDownload`, while AC-3 round-trips comma/quote/newline
+  fields through an independent RFC-4180 `parseCsv()`) and the local real Chromium + Playwright + axe-core
+  E2E (`scenario-03-playwright.e2e.ts`, explicit config only: 8 Chromium cases fail red, 8 pass green,
+  AC-2/AC-3 actually click `#export-csv`, await real `rows.csv` downloads and parse downloaded bytes,
+  with 8 real `page.screenshot()` captures and 8 real axe JSON attachments in sealed round-1). Neither
+  proves live VS Code host capability.
 - **Shared strict fixtures are real:** `strict-fixture.ts` executes real `node:test` unit/UI tests, collects
-  V8 inspector coverage and real TAP statuses, audits each viewport's rendered HTML, and writes runtime
-  viewport-dimensioned PNGs and axe JSON. Scenario 12 proves a pre-fix commit with broken `src/export.mjs`
-  fails `runUiGates` and `finalizeUiRun` (phase `repair`, no packet, no verified ACs), while the real H₂
-  fix passes all 5 gates and both ACs and seals round 2.
+  V8 inspector coverage and real TAP statuses, audits each viewport's rendered HTML, renders real summary
+  count+total (`data-count`, `data-total`) and wired `#export-csv` download control, and writes runtime
+  dimensioned contract PNG artifacts (not browser captures) and axe JSON. Scenario 12 proves a pre-fix
+  commit that breaks only the AC-1 total (`count` intact, `total: 0`) fails `runUiGates` (`verify-test`,
+  AC-1 failed) and `finalizeUiRun` (phase `repair`, no packet, no verified ACs), while the real H₂ fix
+  restores the total, passes all 5 gates and both ACs, and seals round 2.
 - **`V` (all rows BLOCKED / NOT_RUN)** proves **nothing** about host capability. Simulated fixtures are not
   live VS Code 1.151.x execution. No native card was rendered or confirmed, no host event provenance was
   observed, no real model identity/receipt was captured, and no real read-only tool configuration was
