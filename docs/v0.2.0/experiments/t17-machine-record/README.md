@@ -157,4 +157,4 @@ be re-proven on the tested machine/version combination before any capability cla
 - [`10-no-second-model.md`](./10-no-second-model.md)
 - [`11-identity.md`](./11-identity.md)
 - [`12-repair.md`](./12-repair.md)
-- [`13-compat-other-projects.md`](./13-compat-other-projects.md)
+- [`13-compatibility.md`](./13-compatibility.md)
