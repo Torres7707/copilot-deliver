@@ -9,12 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **P0–P3 feasibility records (Batch A):** recorded honest, non-fabricated decisions in `docs/v0.2.0/experiments/{p0-approval,p1-handoff,p2-identity,p3-evidence}.md` — P0 `FAIL`, P1 `BLOCKED`, P2 `BLOCKED`, P3 `FAIL`; no gate is `PASS`, so every unproven capability stays closed with the documented downgrade.
+- **`ui-v1` protocol and CLI (Batches B, F):** added the `copilot-deliver ui {draft,next,step,report}` command group with a versioned `ui-v1` JSON envelope, fixed phases/actions/reason codes, `rev` compare-and-swap, op journal idempotency, and exit codes `0`/`1`/`2`/`3`; no public approve command exists and forbidden self-approval/override flags exit `2`.
+- **`/grill-spec` draft-only interview (Batch B):** optional skill plus `ui draft --prepare-input` and `ui draft --target <path> --action <create|adopt> [--input -]` validate templates, freeze bytes, and write ignored drafts only — never `docs/specs/**` and never an approval.
+- **§5.2 three-state external trust policy (Batch C):** root-owned `/etc/copilot-deliver/trust.json` (macOS canonical `/private/etc/copilot-deliver/trust.json`) validated per component via `lstat` (uid 0, `(mode & 0o022) === 0`, `nlink === 1`, no symlink), with State A read-only `verified_registry` adopt, State B fail-closed refusal (exit `2`), and State C explicit `legacy_unverified` (`approvalSource: "none"`); drafts never convert to approvals.
+- **Resolution, branching, scope, and fixed worktree lock (Batches B, C):** project-scoped `worktreeKey`, branch/generation `scope`, `resolve`/`next`/one-time branch binding, multi-project and cross-branch isolation, and the fixed exclusive writer lock at `<realGitDir>/copilot-deliver/ui-v1/worktree.lock`.
+- **Stage 0, Stage 1 red→green, repair breaker, and gates (Batches C, D):** clarification/`BLOCKED.md` handling, per-AC red/green bindings, `verifySliceGreen` per-binding fix (exact viewport/project matching and bound non-passing-case precedence), repair fingerprint/total budget breaker, frozen gates, and spec-audit.
+- **Strict v2 evidence binding, archival, and freshness (Batches B, C):** exact `specPath` + `specSha256`, file/case/testId/viewport/state provenance, pre-mutation archival/isolation, dual viewports plus axe for `ui` ACs, fresh unit/coverage reports for `logic` ACs, and legacy manifests without digest/binding degraded to unverified.
+- **`ui-policy` pre-tool route and `watch` lock-skip (Batch D):** narrow UI hook route rejecting self-approval, compound commands, and prefixed shell wrappers; legacy hook payloads stay unchanged; its `UI_ALLOWED_FLAGS` allowlist omits `--cwd` and `--redeliver` so those direct-CLI flags are denied fail-closed inside IDE agent tool calls; the old Runner `watch` skips a UI-locked worktree for the whole cycle.
+- **P1/P2 handoff and review policy (Batch D):** native handoff card stays disabled (`cardShown: false`); manual fresh chat with `deliver-verifier` on a distinct concrete local model is the default with the verifier's read-only role instructed only — host-level read-only tool enforcement remains unverified while P1 is `BLOCKED` and P2 records `readOnly: "unknown"`; persisted state stays `pending_verifier` with `unknown`/`missing` review dimensions, kept `pending_verifier`/`stale` writes limited to `finalize` or locked `next`/`step`, and `ui report` is pure read-only.
+- **Immutable sealed round packets (Batch E):** finalize writes immutable `round-<n>/{packet.json,report.md,attachments/,evidence.json}`; the SHA-256 of `packet.json` is computed over the final sealed bytes and recorded outside `packet.json` (report facts and run metadata), with handoff parameters generated transiently from local model-only preferences and never stored in the packet.
+- **`init --upgrade` and `--rollback` (Batch G):** non-destructive v0.1.2 → v0.2.0 upgrade with preview, idempotent second run, custom skill/settings preservation, and blocking hazard refusal even with `--yes` (zero writes) for overbroad terminal auto-approve, a legacy `deliver` agent containing any `handoffs:` list item or any `send: false` / `send: true` line (even if the handoff already names a `model:`), pinned agent models, an unsupported `hooks.json` version, or half-migrated mixed assets; rollback from `.copilot-deliver/upgrade-rollback.json` checks schema, managed-path containment, and on-disk bytes.
+- **T17 13-scenario acceptance record (Batch H):** all 13 `A` automated rows pass on isolated fixtures (`27` default Vitest tests across `6` files plus `1` gated local Chromium/Playwright/`axe-core` E2E for Scenario 3), while all 13 `V` live VS Code 1.151.x target-machine manual UI rows remain honestly `BLOCKED` / `NOT_RUN` in `docs/v0.2.0/experiments/t17-machine-record/README.md`.
+- **T18 v0.2.0 documentation (Batch I):** aligned English and Simplified Chinese READMEs with the support matrix and conservative downgrade paths, added `docs/trust-boundaries.md` v0.2.0 boundary sections, and documented the real CLI surface (`doctor`, `init`, `ui` subcommands, legacy Runner).
+
 ### Changed
+
+- READMEs now document the v0.2.0 `/grill-spec` draft-only interview, `/deliver` State A/State C flow with resumption, and sealed per-round packets.
+- `copilot-deliver doctor` reports `vscode-ui` readiness inside `modes`; no separate mode flag exists.
+- `copilot-deliver init` gained `--upgrade`, `--rollback`, `--force`, and `--contract` alongside `--cwd`, `--yes`, `--dry-run`, and `--json`.
+- `ui next` accepts `--spec`, `--run`, and `--redeliver`; `ui step` uses `--run`, `--rev`, `--action`, `--op`, and `--input -`; `ui report` accepts `--run`; `ui draft` accepts `--prepare-input`, `--target`, `--action`, and `--input -`.
+- Legacy CLI and Local Auto-Runner behavior is preserved for `run`, `watch`, the `mock` driver, `--resume`, `--answer`, `evidence`, `audit`, `verify`, `logs`, `checkpoint`, `hook-pre-tool`, and `hook-stop`, with the single intentional exception that `watch` skips a UI-locked worktree for the whole cycle.
 
 ### Fixed
 
+- `verifySliceGreen` now binds each AC case by exact file/case/testId/viewport/project instead of trusting the first passed case, and bound non-passing cases take precedence over command-level fallback.
+- Legacy evidence manifests that lack `specSha256`/binding degrade to unverified and can no longer pass a `ui` release gate.
+- Upgrade rollback validates manifest schema and managed-path containment and distinguishes `create` entries (exact `Buffer` byte equality against recorded `afterContent` plus `afterSha256` verification before removal) from `update` entries (UTF-8-decoded `toString('utf8')` string comparison against `afterContent`, where `afterSha256` is optional, skipping files modified after upgrade); it does not cryptographically authenticate the manifest or `beforeContent` against tampering.
+
 ### Notes
 
+- `package.json` stays at `0.1.2`; all v0.2.0 work is unreleased and no `0.2.0` tag or release exists yet.
+- P0 `FAIL` and P3 `FAIL` keep creation and the legacy evidence chain closed; P1 `BLOCKED` and P2 `BLOCKED` keep the native card off and `independent_pass`/`reviewed_unverified` unreachable.
+- T17 automated fixtures never prove live VS Code 1.151.x host capability; the release gate stays closed until target-machine `V` records exist, so the ideal 3-step UX remains a documented gap.
 - Restructured the English and Simplified Chinese READMEs with an npm/npx quickstart, a concise CLI reference, and detailed trust-boundary documentation in `docs/trust-boundaries.md`.
 - Quickstart now shows initializing in place from the project directory; `--cwd` defaults to the current directory.
 
