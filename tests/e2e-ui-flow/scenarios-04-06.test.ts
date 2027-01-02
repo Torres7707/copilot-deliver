@@ -21,24 +21,26 @@ import {
   REPO_ROOT,
   SPEC_PATH,
   STATE_DIR,
-  STRICT_SPEC,
   cleanupTempDirs,
   commitAll,
-  createStrictProject,
   expectUiError,
   git,
   gitHead,
-  loadStrictState,
   makePolicyDependencies,
   makeTempDir,
   makeUiRepo,
   pathExists,
   readyPreflight,
-  sealStrictProject,
-  seedStrictRun,
   snapshotFiles,
   writeFileAt,
 } from './helpers.js';
+import {
+  STRICT_SPEC,
+  createStrictProject,
+  loadStrictState,
+  sealStrictProject,
+  seedStrictRun,
+} from './strict-fixture.js';
 
 afterEach(cleanupTempDirs);
 

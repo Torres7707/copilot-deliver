@@ -20,17 +20,9 @@ import { promisify } from 'node:util';
 import { expect } from 'vitest';
 import { createDefaultConfig, type DeliverConfigInput } from '../../src/core/config.js';
 import { resolveUiApproval, type UiApprovalDependencies } from '../../src/ui/approval.js';
-import { LEGACY_POLICY_DIGEST } from '../../src/ui/approval-policy.js';
-import { finalizeUiRun, type UiFinalizeOutcome } from '../../src/ui/finalize.js';
 import { UiProtocolError } from '../../src/ui/protocol.js';
 import type { UiApprovalResolver, UiPreflightRunner } from '../../src/ui/resolve-types.js';
 import { resolveWorktreeScope } from '../../src/ui/scope.js';
-import {
-  createUiRunState,
-  loadUiRunState,
-  type CreateUiRunStateInput,
-  type UiRunState,
-} from '../../src/ui/store.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -333,7 +325,7 @@ export function makePolicyResolver(options: PolicyResolverOptions = {}): UiAppro
 export const DEFAULT_UI_CONFIG = {
   version: 1,
   mode: 'enforce',
-  commands: { test: "node -e \"console.log('Tests  1 passed (1)')\"" },
+  commands: { test: 'node --test tests/smoke.test.mjs' },
   evidence: {
     outputDir: EVIDENCE_DIR,
     viewports: ['1440x900', '390x844'],
@@ -376,6 +368,11 @@ export async function makeUiRepo(options: UiRepoOptions = {}): Promise<UiRepoFix
     `${JSON.stringify(options.config ?? DEFAULT_UI_CONFIG, null, 2)}\n`,
   );
   await writeFileAt(dir, specPath, specBody);
+  await writeFileAt(
+    dir,
+    'tests/smoke.test.mjs',
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('smoke fixture', () => { assert.equal(1, 1); });\n",
+  );
   if (options.withAssets !== false) {
     const agent = '---\nname: deliver\ndescription: Deliver\n---\n\nAgent.\n';
     for (const rel of ['.github/agents/deliver.agent.md', '.github/agents/deliver-verifier.agent.md']) {
@@ -431,268 +428,6 @@ export async function makeUiRepo(options: UiRepoOptions = {}): Promise<UiRepoFix
     scope: scopeInfo.scope,
     branchRef: scopeInfo.branchRef,
   };
-}
-
-export const STRICT_SPEC = [
-  '# Order Export',
-  '',
-  '## Contract',
-  '',
-  'Deterministic visible-row export.',
-  '',
-  '## Acceptance Criteria',
-  '',
-  '- **AC-1** [logic] [sources: src/export.ts]: Summary bar shows visible row count and total amount.',
-  '- **AC-2** [ui]: Export control downloads rows.csv in visible row order.',
-  '',
-  '## Out of Scope',
-  '',
-  '- Server-side export scheduling.',
-  '',
-].join('\n');
-
-export const STRICT_UNIT_REPORT = JSON.stringify({
-  testResults: [
-    {
-      name: 'tests/export.test.ts',
-      assertionResults: [{ fullName: 'summary renders count AC-1', status: 'passed' }],
-    },
-  ],
-});
-
-export const STRICT_COVERAGE_REPORT = JSON.stringify({
-  total: {
-    lines: { total: 10, covered: 10, pct: 100 },
-    branches: { total: 4, covered: 4, pct: 100 },
-  },
-  'src/export.ts': {
-    lines: { total: 10, covered: 10, pct: 100 },
-    branches: { total: 4, covered: 4, pct: 100 },
-  },
-});
-
-/** Trusted evidence command producing this round's v2 report bound via the execution context env. */
-export const STRICT_REPORT_PRODUCER = [
-  "import { mkdirSync, writeFileSync } from 'node:fs';",
-  "const ctx = JSON.parse(process.env.COPILOT_DELIVER_UI_EXECUTION_JSON ?? '{}');",
-  'const now = new Date().toISOString();',
-  'const entry = (projectName, viewport, shot, axeFile, line) => ({',
-  "  title: 'AC-2 summary bar ' + projectName,",
-  "  fullTitle: 'Order Export > AC-2 summary bar ' + projectName,",
-  "  status: 'passed',",
-  '  durationMs: 20,',
-  "  acIds: ['AC-2'],",
-  "  images: [{ path: shot, name: projectName + '-shot', contentType: 'image/png' }],",
-  "  axe: [{ path: axeFile, name: projectName + '-axe', contentType: 'application/json' }],",
-  "  state: 'loaded',",
-  "  testId: 'case-ac2-' + projectName,",
-  "  file: 'tests/e2e/order-export.spec.ts',",
-  '  location: { line, column: 3 },',
-  '  projectName,',
-  "  mode: 'ui',",
-  '  viewport,',
-  "  viewportSource: 'project_config',",
-  '  annotations: [',
-  "    { type: 'ac', description: 'AC-2' },",
-  "    { type: 'spec', description: ctx.specPath },",
-  "    { type: 'spec-sha256', description: ctx.specSha256 },",
-  "    { type: 'state', description: 'loaded' },",
-  '  ],',
-  '  failures: [],',
-  '  startedAt: now,',
-  '});',
-  'const report = {',
-  '  version: 1,',
-  '  schemaVersion: 2,',
-  '  generatedAt: now,',
-  '  startedAt: now,',
-  '  finishedAt: now,',
-  '  runId: ctx.runId,',
-  '  round: ctx.round,',
-  '  commitSha: ctx.commitSha,',
-  '  baseSha: ctx.baseSha,',
-  '  treeSha: ctx.treeSha,',
-  '  specPath: ctx.specPath,',
-  '  specSha256: ctx.specSha256,',
-  '  configSha256: ctx.configSha256,',
-  '  tests: [',
-  "    entry('desktop', '1440x900', 'shots/ac2-desktop.png', 'axe/case-ac2-desktop.json', 12),",
-  "    entry('mobile', '390x844', 'shots/ac2-mobile.png', 'axe/case-ac2-mobile.json', 24),",
-  '  ],',
-  '};',
-  "mkdirSync('reports', { recursive: true });",
-  "writeFileSync('reports/playwright-report.json', JSON.stringify(report, null, 2) + '\\n');",
-  "writeFileSync('reports/unit-results.json', JSON.stringify({ testResults: [{ name: 'tests/export.test.ts', assertionResults: [{ fullName: 'summary renders count AC-1', status: 'passed' }] }] }));",
-  "writeFileSync('reports/coverage-summary.json', JSON.stringify({ total: { lines: { total: 10, covered: 10, pct: 100 }, branches: { total: 4, covered: 4, pct: 100 } }, 'src/export.ts': { lines: { total: 10, covered: 10, pct: 100 }, branches: { total: 4, covered: 4, pct: 100 } } }));",
-].join('\n');
-
-export function strictConfig(reportCommand = 'node scripts/produce-report.mjs'): Record<string, unknown> {
-  return {
-    version: 1,
-    mode: 'enforce',
-    commands: {
-      test: "node -e \"console.log('Tests  1 passed (1)')\"",
-      e2e: reportCommand,
-    },
-    evidence: {
-      outputDir: EVIDENCE_DIR,
-      viewports: ['1440x900', '390x844'],
-      requireAxe: true,
-      playwrightReportPath: 'reports/playwright-report.json',
-      unit: {
-        runner: 'vitest',
-        reportFormat: 'jest-json',
-        coverageFormat: 'istanbul-json-summary',
-        reportPath: 'reports/unit-results.json',
-        coverageReportPath: 'reports/coverage-summary.json',
-        coverageThresholds: { lines: 80, branches: 75 },
-      },
-    },
-  };
-}
-
-export interface StrictFixture {
-  dir: string;
-  baseSha: string;
-  commitSha: string;
-  treeSha: string;
-  specPath: string;
-  specSha256: string;
-  worktreeKey: string;
-  scope: string;
-  runId: string;
-}
-
-export const STRICT_RUN_ID = 'run-01J-e2e-strict';
-
-/** Real Git fixture with a strict v2 report producer, dual viewport attachments and H. */
-export async function createStrictProject(
-  options: { reportCommand?: string } = {},
-): Promise<StrictFixture> {
-  const dir = await makeTempDir('copilot-deliver-e2e-strict-');
-  await writeFileAt(dir, '.gitignore', '.copilot-deliver/\n');
-  await writeFileAt(
-    dir,
-    '.copilot-deliver.json',
-    `${JSON.stringify(strictConfig(options.reportCommand), null, 2)}\n`,
-  );
-  await writeFileAt(dir, SPEC_PATH, STRICT_SPEC);
-  await writeFileAt(dir, 'src/export.ts', 'export const ok = true;\n');
-  await writeFileAt(dir, 'reports/unit-results.json', STRICT_UNIT_REPORT);
-  await writeFileAt(dir, 'reports/coverage-summary.json', STRICT_COVERAGE_REPORT);
-  await writeFileAt(dir, 'scripts/produce-report.mjs', STRICT_REPORT_PRODUCER);
-  await initGitRepo(dir);
-  const baseSha = await gitHead(dir);
-  await git(dir, ['checkout', '-q', '-b', 'deliver/order-export']);
-  await writeFileAt(dir, 'src/feature.ts', 'export const feature = 1;\n');
-  const commitSha = await commitAll(dir, 'delivery commit');
-  const treeSha = await gitHead(dir, 'HEAD^{tree}');
-  await mkdir(path.join(dir, 'shots'), { recursive: true });
-  await copyFile(FIXTURE_PNG, path.join(dir, 'shots', 'ac2-desktop.png'));
-  await copyFile(FIXTURE_PNG, path.join(dir, 'shots', 'ac2-mobile.png'));
-  await writeFileAt(dir, 'axe/case-ac2-desktop.json', '{"violations":[]}');
-  await writeFileAt(dir, 'axe/case-ac2-mobile.json', '{"violations":[]}');
-  const scopeInfo = await resolveWorktreeScope({ cwd: dir });
-  return {
-    dir,
-    baseSha,
-    commitSha,
-    treeSha,
-    specPath: SPEC_PATH,
-    specSha256: sha256(STRICT_SPEC),
-    worktreeKey: scopeInfo.worktreeKey,
-    scope: scopeInfo.scope,
-    runId: STRICT_RUN_ID,
-  };
-}
-
-export function strictRunSeed(
-  fixture: StrictFixture,
-  overrides: Partial<CreateUiRunStateInput> = {},
-): CreateUiRunStateInput {
-  return {
-    runId: fixture.runId,
-    slug: 'order-export',
-    input: fixture.specPath,
-    origin: 'legacy_explicit',
-    specDigest: { path: fixture.specPath, sha256: fixture.specSha256, action: 'adopt' },
-    specPath: fixture.specPath,
-    phase: 'stage3',
-    status: 'running',
-    stage: 'stage-3-verify',
-    baseSha: fixture.baseSha,
-    policyDigest: LEGACY_POLICY_DIGEST,
-    startHead: fixture.commitSha,
-    expectedHead: fixture.commitSha,
-    tree: fixture.treeSha,
-    branch: 'deliver/order-export',
-    round: 1,
-    now: '2027-01-01T00:00:00.000Z',
-    ...overrides,
-  };
-}
-
-export async function seedStrictRun(
-  fixture: StrictFixture,
-  overrides: Partial<CreateUiRunStateInput> = {},
-): Promise<UiRunState> {
-  return createUiRunState({
-    repoRoot: fixture.dir,
-    stateDir: STATE_DIR,
-    scope: fixture.scope,
-    seed: strictRunSeed(fixture, overrides),
-  });
-}
-
-export interface SealedStrictFixture {
-  fixture: StrictFixture;
-  outcome: UiFinalizeOutcome;
-  packetPath: string;
-  packetText: string;
-  packetSha256: string;
-  reviewReportPath: string;
-  reportText: string;
-}
-
-export async function sealStrictProject(): Promise<SealedStrictFixture> {
-  const fixture = await createStrictProject();
-  await seedStrictRun(fixture);
-  const outcome = await finalizeUiRun({
-    repoRoot: fixture.dir,
-    runId: fixture.runId,
-    scope: fixture.scope,
-    stateDir: STATE_DIR,
-    commitSha: fixture.commitSha,
-    round: 1,
-    now: '2027-01-01T00:01:00.000Z',
-  });
-  expect(outcome.phase).toBe('pending_verifier');
-  const roundDir = path.join(fixture.dir, EVIDENCE_DIR, 'ui-v1', fixture.scope, fixture.runId, 'round-1');
-  const packetPath = path.join(roundDir, 'packet.json');
-  const packetText = await readFile(packetPath, 'utf8');
-  const reviewReportPath = path.join(roundDir, 'report.md');
-  const reportText = await readFile(reviewReportPath, 'utf8');
-  return {
-    fixture,
-    outcome,
-    packetPath,
-    packetText,
-    packetSha256: sha256(packetText),
-    reviewReportPath,
-    reportText,
-  };
-}
-
-export async function loadStrictState(
-  fixture: StrictFixture,
-  runId = fixture.runId,
-): Promise<UiRunState | null> {
-  return loadUiRunState({
-    repoRoot: fixture.dir,
-    stateDir: STATE_DIR,
-    scope: fixture.scope,
-    runId,
-  });
 }
 
 export async function writeHandoffHomePrefs(

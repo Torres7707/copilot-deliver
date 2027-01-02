@@ -22,11 +22,9 @@ import {
   STATE_DIR,
   cleanupTempDirs,
   commitAll,
-  createStrictProject,
   expectUiError,
   git,
   gitHead,
-  loadStrictState,
   makeTempDir,
   makeUiRepo,
   pathExists,
@@ -34,11 +32,17 @@ import {
   readJsonAt,
   readyPreflight,
   runCliProcess,
-  sealStrictProject,
-  seedStrictRun,
   sha256,
   writeFileAt,
 } from './helpers.js';
+import {
+  STRICT_EXPORT_BROKEN_SOURCE,
+  STRICT_EXPORT_SOURCE,
+  createStrictProject,
+  loadStrictState,
+  sealStrictProject,
+  seedStrictRun,
+} from './strict-fixture.js';
 import {
   BASELINE_CSV,
   GREEN_CSV,
@@ -232,28 +236,82 @@ describe('Scenario 12 — repair and re-verify', { timeout: 120_000 }, () => {
     const packetOne = await readFile(path.join(roundOneDir, 'packet.json'), 'utf8');
     const gatesAfterRoundOne = gateRuns;
 
-    await writeFileAt(fixture.dir, 'src/repair-fix.ts', 'export const repairFix = 2;\n');
-    const h2 = await commitAll(fixture.dir, 'repair fix H2');
-    expect(h2).not.toBe(fixture.commitSha);
-    expect((await git(fixture.dir, ['rev-parse', `${h2}^`])).trim()).toBe(fixture.commitSha);
-    const tree2 = await gitHead(fixture.dir, 'HEAD^{tree}');
-    const state1 = await loadStrictState(fixture);
-    if (!state1) throw new Error('expected sealed state');
+    // Pre-fix commit: break src/export.mjs and prove strict gates and finalizeUiRun actually fail.
+    await writeFileAt(fixture.dir, 'src/export.mjs', STRICT_EXPORT_BROKEN_SOURCE);
+    const preFix = await commitAll(fixture.dir, 'break export implementation before real fix');
+    expect(preFix).not.toBe(fixture.commitSha);
+    expect((await git(fixture.dir, ['rev-parse', `${preFix}^`])).trim()).toBe(fixture.commitSha);
+    const brokenGates = await runUiGates(
+      {
+        cwd: fixture.dir,
+        worktreeKey: fixture.worktreeKey,
+        specPath: fixture.specPath,
+        finalCommit: preFix,
+      },
+      { policyReader: async () => null },
+    );
+    expect(brokenGates.ok).toBe(false);
+    expect(brokenGates.findings.some((finding) => finding.rule === 'verify-test')).toBe(true);
+    const stateAfterRoundOne = await loadStrictState(fixture);
+    if (!stateAfterRoundOne) throw new Error('expected sealed state');
     await saveUiRunState({
       repoRoot: fixture.dir,
       stateDir: STATE_DIR,
       scope: fixture.scope,
       runId: fixture.runId,
-      expectedRev: state1.rev,
+      expectedRev: stateAfterRoundOne.rev,
       state: {
-        ...state1,
+        ...stateAfterRoundOne,
+        phase: 'stage3',
+        status: 'running',
+        stage: 'stage-3-verify',
+        expectedHead: preFix,
+        tree: await gitHead(fixture.dir, 'HEAD^{tree}'),
+        round: 2,
+        updatedAt: '2027-01-01T01:00:00.000Z',
+      },
+    });
+    const roundTwoDir = path.join(fixture.dir, EVIDENCE_DIR, 'ui-v1', fixture.scope, fixture.runId, 'round-2');
+    const roundTwoBroken = await finalizeUiRun({
+      repoRoot: fixture.dir,
+      runId: fixture.runId,
+      scope: fixture.scope,
+      stateDir: STATE_DIR,
+      commitSha: preFix,
+      round: 2,
+      now: '2027-01-01T01:00:30.000Z',
+    }, gateDeps);
+    expect(roundTwoBroken.phase).toBe('repair');
+    expect(roundTwoBroken.phase).not.toBe('pending_verifier');
+    expect(roundTwoBroken.packet).toBeUndefined();
+    expect(roundTwoBroken.reasonCode).toBe('REPAIR_REQUIRED');
+    expect(roundTwoBroken.findings.some((finding) => finding.rule === 'verify-test')).toBe(true);
+    expect(await pathExists(path.join(roundTwoDir, 'packet.json'))).toBe(false);
+    const brokenState = await loadStrictState(fixture);
+    expect(brokenState?.phase).toBe('repair');
+    if (!brokenState) throw new Error('expected repair state after failed finalize');
+
+    // Real fix in src/export.mjs as H2: all 5 gates and both ACs genuinely pass and seal round 2.
+    await writeFileAt(fixture.dir, 'src/export.mjs', STRICT_EXPORT_SOURCE);
+    const h2 = await commitAll(fixture.dir, 'fix export implementation H2');
+    expect(h2).not.toBe(preFix);
+    expect((await git(fixture.dir, ['rev-parse', `${h2}^`])).trim()).toBe(preFix);
+    const tree2 = await gitHead(fixture.dir, 'HEAD^{tree}');
+    await saveUiRunState({
+      repoRoot: fixture.dir,
+      stateDir: STATE_DIR,
+      scope: fixture.scope,
+      runId: fixture.runId,
+      expectedRev: brokenState.rev,
+      state: {
+        ...brokenState,
         phase: 'stage3',
         status: 'running',
         stage: 'stage-3-verify',
         expectedHead: h2,
         tree: tree2,
         round: 2,
-        updatedAt: '2027-01-01T01:00:00.000Z',
+        updatedAt: '2027-01-01T01:01:00.000Z',
       },
     });
     const roundTwo = await finalizeUiRun({
@@ -263,11 +321,10 @@ describe('Scenario 12 — repair and re-verify', { timeout: 120_000 }, () => {
       stateDir: STATE_DIR,
       commitSha: h2,
       round: 2,
-      now: '2027-01-01T01:01:00.000Z',
+      now: '2027-01-01T01:02:00.000Z',
     }, gateDeps);
     expect(roundTwo.phase).toBe('pending_verifier');
     expect(gateRuns).toBeGreaterThan(gatesAfterRoundOne);
-    const roundTwoDir = path.join(fixture.dir, EVIDENCE_DIR, 'ui-v1', fixture.scope, fixture.runId, 'round-2');
     const packetTwoText = await readFile(path.join(roundTwoDir, 'packet.json'), 'utf8');
     const packetTwo = JSON.parse(packetTwoText) as {
       round: number;
@@ -437,7 +494,7 @@ describe('Scenario 13 — compatibility and other projects', { timeout: 120_000 
     const ac1 = manifest.entries.find((entry) => entry.id === 'AC-1');
     const ac2 = manifest.entries.find((entry) => entry.id === 'AC-2');
     expect(ac1).toMatchObject({ evidenceMode: 'logic', status: 'verified' });
-    expect(ac1?.coverage?.sourceFiles).toEqual(expect.arrayContaining(['src/export.ts']));
+    expect(ac1?.coverage?.sourceFiles).toEqual(expect.arrayContaining(['src/export.mjs']));
     expect(ac1?.coverage?.linesPct).toBe(100);
     expect(ac2).toMatchObject({ evidenceMode: 'ui', status: 'verified' });
     expect(ac2?.viewports).toEqual(expect.arrayContaining(['1440x900', '390x844']));

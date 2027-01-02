@@ -278,6 +278,113 @@ describe('Scenario 7 — no/multiple specs, branch, scope and lock', { timeout: 
     expect((await git(repo.root, ['branch', '--list', 'deliver/*'])).trim().split('\n')).toHaveLength(1);
   });
 
+  it('isolates one worktree across a branch switch: changed scope, no run reuse, refused step and shared lock', async () => {
+    const repo = await makeUiRepo();
+    const deps = makePolicyDependencies({ state: 'C' });
+    const nextMain = await runUiCommand('next', {
+      cwd: repo.root,
+      spec: SPEC_PATH,
+      preflight: readyPreflight(),
+      approvalDependencies: deps,
+    });
+    const runIdMain = nextMain.runId;
+    if (runIdMain === null) throw new Error('expected main run');
+    const worktreeKeyMain = repo.worktreeKey;
+    const scopeMain = repo.scope;
+    const mainClear = await runUiCommand('step', {
+      cwd: repo.root,
+      run: runIdMain,
+      rev: nextMain.rev,
+      action: 'stage0_verdict',
+      op: 'op-cross-main-clear',
+      input: JSON.stringify({ status: 'clear', summary: 'main clear' }),
+      preflight: readyPreflight(),
+      approvalDependencies: deps,
+    });
+    expect(mainClear.phase).toBe('stage1');
+    const stateFileMain = path.join('.copilot-deliver/state/ui-v1', scopeMain, `${runIdMain}.json`);
+    const mainStateBefore = await readFileAt(repo.root, stateFileMain);
+
+    // Same Git worktree, different branch: worktreeKey stays, scope changes with branchRef.
+    await git(repo.root, ['checkout', '-q', '-b', 'feature/other']);
+    const scopeOther = await resolveWorktreeScope({ cwd: repo.root });
+    expect(scopeOther.worktreeKey).toBe(worktreeKeyMain);
+    expect(scopeOther.branchRef).not.toBe(repo.branchRef);
+    expect(scopeOther.scope).not.toBe(scopeMain);
+
+    // No run exists in the feature scope; report without --run must not reuse main's run.
+    await expectUiError(runUiCommand('report', { cwd: repo.root }), 'NO_CANDIDATE', 2);
+
+    // A step referencing main's run is refused at branch binding and mutates no main state.
+    await expectUiError(
+      runUiCommand('step', {
+        cwd: repo.root,
+        run: runIdMain,
+        rev: mainClear.rev,
+        action: 'prepare_tests',
+        op: 'op-cross-prepare',
+        input: JSON.stringify({ acIds: ['AC-1'] }),
+        preflight: readyPreflight(),
+        approvalDependencies: deps,
+      }),
+      'SCOPE_MISMATCH',
+      2,
+    );
+    expect(await readFileAt(repo.root, stateFileMain)).toBe(mainStateBefore);
+
+    // The fixed gitDir worktree lock acquired from main still blocks next on feature/other.
+    const gitDir = await resolveCanonicalGitDir(repo.root);
+    const lockPath = path.join(gitDir, 'copilot-deliver', 'ui-v1', 'worktree.lock');
+    expect(uiLockPath(gitDir)).toBe(lockPath);
+    const lock = await acquireWorktreeLock({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      worktreeKey: worktreeKeyMain,
+      scope: scopeMain,
+    });
+    try {
+      expect(await pathExists(lockPath)).toBe(true);
+      await expectUiError(
+        runUiCommand('next', {
+          cwd: repo.root,
+          spec: SPEC_PATH,
+          preflight: readyPreflight(),
+          approvalDependencies: deps,
+        }),
+        'LOCK_CONFLICT',
+        2,
+      );
+    } finally {
+      await releaseWorktreeLock({
+        repoRoot: repo.root,
+        stateDir: STATE_DIR,
+        worktreeKey: worktreeKeyMain,
+        instance: lock.record.instance,
+      });
+    }
+
+    const nextOther = await runUiCommand('next', {
+      cwd: repo.root,
+      spec: SPEC_PATH,
+      preflight: readyPreflight(),
+      approvalDependencies: deps,
+    });
+    expect(nextOther.scope).toBe(scopeOther.scope);
+    expect(nextOther.runId).not.toBe(runIdMain);
+    const reportOther = await runUiCommand('report', { cwd: repo.root });
+    expect(reportOther.scope).toBe(scopeOther.scope);
+    expect(reportOther.runId).toBe(nextOther.runId);
+    expect(reportOther.runId).not.toBe(runIdMain);
+
+    // Switching back restores the main-branch scope and run without corruption.
+    await git(repo.root, ['checkout', '-q', 'main']);
+    const mainReport = await runUiCommand('report', { cwd: repo.root, run: runIdMain });
+    expect(mainReport.runId).toBe(runIdMain);
+    expect(mainReport.scope).toBe(scopeMain);
+    expect(mainReport.phase).toBe('stage1');
+    expect(await readFileAt(repo.root, stateFileMain)).toBe(mainStateBefore);
+  });
+
   it('shares the fixed gitDir lock across projects in one worktree, keeps scopes/runs isolated, and watch skips UI-locked worktrees', async () => {
     const repo = await makeUiRepo({
       registry: false,

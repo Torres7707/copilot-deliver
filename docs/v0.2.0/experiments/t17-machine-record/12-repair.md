@@ -16,6 +16,15 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-12-13.test.ts
 
 ## Automated evidence
 
+- Strict fixture is genuine: `scripts/run-unit-tests.mjs` executes `tests/export.unit.test.mjs` with
+  `node:test` and collects real V8 execution coverage of `src/export.mjs` via `node:inspector`
+  (`Profiler.startPreciseCoverage`), writing `reports/unit-results.json` and
+  `reports/coverage-summary.json` from real outcomes and exiting non-zero on failure.
+  `scripts/produce-report.mjs` spawns `node --test --test-reporter=tap tests/export.ui.test.mjs` separately
+  for `VIEWPORT=1440x900` and `VIEWPORT=390x844`, runs a real programmatic HTML accessibility audit over
+  each rendered viewport and writes fresh `axe/case-ac2-{desktop,mobile}.json`, generates runtime
+  viewport-dimensioned PNGs (`1440x900` vs `390x844`), derives entry statuses from TAP output, and exits
+  non-zero on any failure.
 - `CHANGES_REQUESTED` chat opinion classifies only as `repair_input` → `request_repair` with review
   dimensions pending/missing. `buildRepairInputFromOpinion` returns `repairInputOnly: true`,
   `recommendedStepAction: "request_repair"`, no verdict field.
@@ -27,11 +36,17 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-12-13.test.ts
 - Stale-round opinion is rejected: `buildRepairReverifyReport` throws `INVALID_INPUT` exit 1 when the
   re-verify round is not newer than the recorded round or when the repair's previous round mismatches the
   old round; a valid re-verify report keeps `review` at `NO_RECEIPT_REVIEW_DIMENSIONS`.
-- H₂: after round 1 sealed `pending_verifier`, a new commit H₂ (child of H₁) with `src/repair-fix.ts` and
-  state moved to stage3/round 2; `finalizeUiRun` re-invokes gates (wrapper count strictly increases),
-  produces `round-2/{packet.json,report.md,attachments,evidence.json}`, packet/evidence bound to H₂ and
-  round 2, all 5 gate entries `ok`, all ACs verified, `report.md` cites external packet SHA-256, and
-  `round-1/packet.json` bytes are unchanged.
+- **Real must-fail before H₂:** after round 1 sealed `pending_verifier`, a pre-fix commit breaks
+  `src/export.mjs`. `runUiGates` returns `ok: false` with a `verify-test` finding; moving state to
+  stage3/round 2 on that commit and calling `finalizeUiRun` returns `phase: "repair"`,
+  `reasonCode: "REPAIR_REQUIRED"`, `packet: undefined`, includes the `verify-test` finding, writes no
+  `round-2/packet.json`, and persists phase `repair` — it cannot produce verified ACs or
+  `pending_verifier`.
+- H₂: the real fix restores `src/export.mjs` in commit H₂ (child of the pre-fix commit); `finalizeUiRun`
+  on H₂ re-invokes gates (wrapper count strictly increases), produces
+  `round-2/{packet.json,report.md,attachments,evidence.json}`, packet/evidence bound to H₂ and round 2,
+  all 5 gate entries `ok`, both ACs genuinely verified from real unit/UI evidence, `report.md` cites
+  external packet SHA-256, and `round-1/packet.json` bytes are unchanged.
 - Breakers: three identical errors trip `same_fingerprint` (`CIRCUIT_BREAKER_TRIPPED`, exit 3); three
   alternating errors trip `total_budget` (`REPAIR_BUDGET_EXHAUSTED`, exit 3); both write `BLOCKED.md`
   containing `max-repair-rounds`. Afterwards `next`, `next --spec`, and explicit `--redeliver` all refuse

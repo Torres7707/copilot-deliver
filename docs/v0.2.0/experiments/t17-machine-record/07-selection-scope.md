@@ -1,8 +1,9 @@
 # Scenario 7 — No/multiple specs, branch, scope and lock
 
-- **A (automated isolated fixture): `PASS`** — 3/3 tests in `tests/e2e-ui-flow/scenarios-07-08.test.ts`:
+- **A (automated isolated fixture): `PASS`** — 4/4 tests in `tests/e2e-ui-flow/scenarios-07-08.test.ts`:
   - `never mis-selects template or draft files, and asks once with MULTIPLE_CANDIDATES`
   - `creates the delivery branch once from the baseline only after Stage 0 clear and replays without a duplicate`
+  - `isolates one worktree across a branch switch: changed scope, no run reuse, refused step and shared lock`
   - `shares the fixed gitDir lock across projects in one worktree, keeps scopes/runs isolated, and watch skips UI-locked worktrees`
 - **V (target-machine VS Code 1.151.x manual UI): `BLOCKED`** — manual UI run **NOT_RUN**. Gated by P1
   `BLOCKED` (`p1-handoff.md`) and P2 `BLOCKED` (`p2-identity.md`); multi-root/two-chat/takeover behavior
@@ -12,7 +13,7 @@
 
 ```sh
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-07-08.test.ts
-# File: 5 passed (5) (S7 = 3, S8 = 2); all Scenario 7 cases passed
+# File: 6 passed (6) (S7 = 4, S8 = 2); all Scenario 7 cases passed
 ```
 
 ## Automated evidence
@@ -27,6 +28,18 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-07-08.test.ts
 - Trusted State A run: no delivery branch before Stage 0; Stage 0 clear leaves `main`; `prepare_tests`
   creates `deliver/order-export` at baseline `HEAD` once; replaying the same op returns
   `IDEMPOTENT_REPLAY` and still exactly one `deliver/*` branch.
+- **Same-worktree cross-branch scope/binding:** started `runIdMain` on `main` (captured `worktreeKeyMain`,
+  `scopeMain`, `runIdMain`, Stage 0 cleared) and switched the **same Git worktree** to
+  `feature/other` (`git checkout -q -b feature/other`). `resolveWorktreeScope` kept the same
+  `worktreeKey` while `scopeOther !== scopeMain` because `branchRef` changed. `ui report` without
+  `--run` on `feature/other` returned `NO_CANDIDATE` exit 2 (did not reuse `runIdMain`);
+  `ui step prepare_tests` referencing `runIdMain` was refused with `UiProtocolError` `SCOPE_MISMATCH`
+  exit 2 and left `runIdMain`'s state file under `scopeMain` byte-identical. Holding the fixed
+  `<realGitDir>/copilot-deliver/ui-v1/worktree.lock` acquired on `scopeMain` blocked `ui next` on
+  `feature/other` with `LOCK_CONFLICT` exit 2. After release, `ui next` created a distinct
+  `runIdOther` in `scopeOther` and `ui report` on `feature/other` returned that new run, not
+  `runIdMain`; switching back to `main` resolved `runIdMain` under `scopeMain` in phase `stage1` with its
+  state file still byte-identical.
 - Multi-project in one Git worktree (`apps/a`, `apps/b`): different `worktreeKey`/`scope`, same fixed
   lock path `<repo>/.git/copilot-deliver/ui-v1/worktree.lock`; lock held under custom stateDir A blocks
   project B with `LOCK_CONFLICT` exit 2; releasing allows both projects to create distinct scopes/runs

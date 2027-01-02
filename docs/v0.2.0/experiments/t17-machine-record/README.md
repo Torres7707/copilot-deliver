@@ -31,7 +31,7 @@ gated by the corresponding feasibility decision (`P0 FAIL`, `P1 BLOCKED`, `P2 BL
 | 4 | Cheats / false green | PASS | 2/2 | `tests/e2e-ui-flow/scenarios-04-06.test.ts` | BLOCKED | P3 `FAIL`, P2 `BLOCKED` |
 | 5 | Stale SHA | PASS | 2/2 | `tests/e2e-ui-flow/scenarios-04-06.test.ts` | BLOCKED | P3 `FAIL`, P2 `BLOCKED` |
 | 6 | Recovery / idempotency | PASS | 3/3 | `tests/e2e-ui-flow/scenarios-06-recovery.test.ts` | BLOCKED | P1 `BLOCKED`, P2 `BLOCKED`, P0 `FAIL` |
-| 7 | No/multiple specs, branch/scope/lock | PASS | 3/3 | `tests/e2e-ui-flow/scenarios-07-08.test.ts` | BLOCKED | P1 `BLOCKED`, P2 `BLOCKED` |
+| 7 | No/multiple specs, branch/scope/lock | PASS | 4/4 | `tests/e2e-ui-flow/scenarios-07-08.test.ts` | BLOCKED | P1 `BLOCKED`, P2 `BLOCKED` |
 | 8 | Unprovable approval source (P0) | PASS | 2/2 | `tests/e2e-ui-flow/scenarios-07-08.test.ts` | BLOCKED | P0 `FAIL` |
 | 9 | Native card (P1) | PASS | 2/2 | `tests/e2e-ui-flow/scenarios-09-11.test.ts` | BLOCKED | P1 `BLOCKED`, P2 `BLOCKED` |
 | 10 | No button / no second model | PASS | 2/2 | `tests/e2e-ui-flow/scenarios-09-11.test.ts` | BLOCKED | P1 `BLOCKED`, P2 `BLOCKED` |
@@ -39,7 +39,11 @@ gated by the corresponding feasibility decision (`P0 FAIL`, `P1 BLOCKED`, `P2 BL
 | 12 | Repair / re-verify | PASS | 2/2 | `tests/e2e-ui-flow/scenarios-12-13.test.ts` | BLOCKED | P3 `FAIL`, P1 `BLOCKED`, P2 `BLOCKED` |
 | 13 | Compatibility / other projects | PASS | 3/3 | `tests/e2e-ui-flow/scenarios-12-13.test.ts` | BLOCKED | P0 `FAIL`, P1 `BLOCKED`, P2 `BLOCKED`, P3 `FAIL` |
 
-Automated total: **26 tests across 6 Vitest files (all passed, 0 failed, 0 skipped)**.
+Automated total: **27 tests across 6 default Vitest files (all passed, 0 failed, 0 skipped)**, plus
+**1 real Chromium + Playwright + axe-core E2E test** in
+`tests/e2e-ui-flow/scenario-03-playwright.e2e.ts`, selected only by
+`tests/e2e-ui-flow/e2e-playwright.vitest.config.ts` (local Playwright Chromium cached on this machine;
+Ubuntu CI does not install browsers; default `vitest.config.ts` includes only `*.test.ts`).
 
 ## Exact commands and observed outputs
 
@@ -51,9 +55,14 @@ pnpm lint             # eslint src tests scripts -> exit 0
 pnpm build            # tsc -p tsconfig.build.json -> exit 0; dist/bin/copilot-deliver.js built
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/
 # Test Files  6 passed (6)
-#      Tests  26 passed (26)
-#   Start at  21:06:04
-#   Duration  78.42s
+#      Tests  27 passed (27)
+#   Start at  21:41:51
+#   Duration  94.74s
+pnpm exec vitest run --config tests/e2e-ui-flow/e2e-playwright.vitest.config.ts
+# Test Files  1 passed (1)
+#      Tests  1 passed (1)
+#   Start at  21:43:26
+#   Duration  17.35s
 pnpm test             # full repository suite; see "Final verification" below (0 failed, 0 skipped)
 ```
 
@@ -64,7 +73,7 @@ Per-file observed runs (all with `pnpm exec vitest run --maxWorkers=1 <file>`):
 | `tests/e2e-ui-flow/scenarios-01-03.test.ts` | 4 (S1: 2, S2: 1, S3: 1) | passed |
 | `tests/e2e-ui-flow/scenarios-04-06.test.ts` | 4 (S4: 2, S5: 2) | passed |
 | `tests/e2e-ui-flow/scenarios-06-recovery.test.ts` | 3 (S6: 3) | passed |
-| `tests/e2e-ui-flow/scenarios-07-08.test.ts` | 5 (S7: 3, S8: 2) | passed |
+| `tests/e2e-ui-flow/scenarios-07-08.test.ts` | 6 (S7: 4, S8: 2) | passed |
 | `tests/e2e-ui-flow/scenarios-09-11.test.ts` | 5 (S9: 2, S10: 2, S11: 1) | passed |
 | `tests/e2e-ui-flow/scenarios-12-13.test.ts` | 5 (S12: 2, S13: 3) | passed |
 
@@ -76,14 +85,19 @@ pnpm lint -> exit 0 (eslint src tests scripts)
 pnpm build -> exit 0 (tsc -p tsconfig.build.json; dist/bin/copilot-deliver.js built)
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/ ->
   Test Files  6 passed (6)
-       Tests  26 passed (26)
-    Start at  21:06:04
-    Duration  78.42s
+       Tests  27 passed (27)
+    Start at  21:41:51
+    Duration  94.74s
+pnpm exec vitest run --config tests/e2e-ui-flow/e2e-playwright.vitest.config.ts ->
+  Test Files  1 passed (1)
+       Tests  1 passed (1)
+    Start at  21:43:26
+    Duration  17.35s
 pnpm test ->
   Test Files  114 passed (114)
-       Tests  1165 passed (1165)
-    Start at  21:07:23
-    Duration  84.03s
+       Tests  1166 passed (1166)
+    Start at  21:43:43
+    Duration  87.26s
   (0 failed, 0 skipped)
 ```
 
@@ -93,6 +107,18 @@ pnpm test ->
   and built CLI subprocesses: init/upgrade/rollback file behavior, UI transition table, schema/gate/evidence
   code paths, scope/lock composition, watcher lock skip, handoff parameter generation, receipt rejection,
   repair breaker, and legacy command dispatch.
+- **Scenario 3 has two honest automated layers:** the default headless Node dual-viewport contract fixture
+  (`order-export-fixture.ts` + `scenarios-01-03.test.ts`, CI-runnable, zero browser deps: separate
+  per-viewport TAP runs, HTML accessibility audit, runtime PNGs, partial-mobile must-fail and distinct
+  sealed screenshot hashes) and the local real Chromium + Playwright + axe-core E2E
+  (`scenario-03-playwright.e2e.ts`, explicit config only: 8 Chromium cases fail red, 8 pass green, 8 real
+  screenshots and 8 real axe JSON attachments in sealed round-1). Neither proves live VS Code host
+  capability.
+- **Shared strict fixtures are real:** `strict-fixture.ts` executes real `node:test` unit/UI tests, collects
+  V8 inspector coverage and real TAP statuses, audits each viewport's rendered HTML, and writes runtime
+  viewport-dimensioned PNGs and axe JSON. Scenario 12 proves a pre-fix commit with broken `src/export.mjs`
+  fails `runUiGates` and `finalizeUiRun` (phase `repair`, no packet, no verified ACs), while the real H₂
+  fix passes all 5 gates and both ACs and seals round 2.
 - **`V` (all rows BLOCKED / NOT_RUN)** proves **nothing** about host capability. Simulated fixtures are not
   live VS Code 1.151.x execution. No native card was rendered or confirmed, no host event provenance was
   observed, no real model identity/receipt was captured, and no real read-only tool configuration was
@@ -107,6 +133,10 @@ pnpm test ->
     `reviewOpinion/receipt: "missing"`; `independent_pass` is unreachable.
   - P3 evidence binding — **FAIL** (`docs/v0.2.0/experiments/p3-evidence.md`): the old evidence chain's
     failures are reproduced in Scenario 4; release is blocked on that legacy chain.
+
+The local Chromium run is a real browser/axe execution on this machine only; it is not part of Ubuntu CI
+(no browser install) and does not change any `V` cell: live VS Code 1.151.x host acceptance remains
+`BLOCKED` / `NOT_RUN` for all 13 scenarios, with P0 `FAIL`, P1 `BLOCKED`, P2 `BLOCKED`, P3 `FAIL`.
 
 ## Release-gate note (honest)
 
@@ -134,8 +164,9 @@ be re-proven on the tested machine/version combination before any capability cla
    `4e4a7286` (`fix(stage1): enforce strict binding matches and case-failure precedence`) requires exact
    `viewport` and `projectName` matches whenever a binding sets them, requires every bound case to pass,
    and classifies bound non-passing cases (`GREEN_CASE_NOT_PASSED`) before the command-level
-   `GREEN_COMMAND_FAILED` fallback. Scenario 3's fixture emits real dual-viewport (`desktop` `1440x900` +
-   `mobile` `390x844`) cases during Stage 1 red, Stage 1 green and gate/finalize; the earlier
+   `GREEN_COMMAND_FAILED` fallback. Scenario 3's default fixture emits real dual-viewport (`desktop`
+   `1440x900` + `mobile` `390x844`) cases during Stage 1 red, Stage 1 green and gate/finalize, and its
+   local Chromium E2E does the same with real browser screenshots and axe-core attachments; the earlier
    single-viewport Stage 1 workaround is removed. No live VS Code execution is claimed by this fix: every
    `V` cell remains `BLOCKED` / `NOT_RUN`.
 2. **`doctor` has no `--mode ui` CLI flag (still accurate at `8808441b`).**

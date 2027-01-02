@@ -30,17 +30,19 @@ import { runUiCommand } from '../../src/ui/transition.js';
 import {
   STATE_DIR,
   cleanupTempDirs,
-  createStrictProject,
   expectUiError,
-  loadStrictState,
   makePolicyDependencies,
   makeTempDir,
   makeUiRepo,
   pathExists,
-  sealStrictProject,
   writeFileAt,
   writeHandoffHomePrefs,
 } from './helpers.js';
+import {
+  createStrictProject,
+  loadStrictState,
+  sealStrictProject,
+} from './strict-fixture.js';
 
 afterEach(cleanupTempDirs);
 

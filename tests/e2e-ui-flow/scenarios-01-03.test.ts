@@ -27,7 +27,9 @@ import {
   writeFileAt,
 } from './helpers.js';
 import {
+  ORDER_BASELINE_SRC,
   ORDER_GREEN_SRC,
+  ORDER_MOBILE_BROKEN_SRC,
   ORDER_TEST_FILE,
   createOrderExportFixture,
 } from './order-export-fixture.js';
@@ -567,6 +569,42 @@ describe('Scenario 3 — demo order export snapshot', { timeout: 120_000 }, () =
       new Set(['desktop', 'mobile']),
     );
 
+    // Partial-viewport must-fail: mobile layout is broken while desktop passes; implement_slice
+    // refuses green and reports the bound non-passing case.
+    await writeFileAt(dir, 'src/order-export.mjs', ORDER_MOBILE_BROKEN_SRC);
+    const partial = await step('implement_slice', {});
+    expect(partial.phase).toBe('repair');
+    expect(partial.nextAction).toBe('prepare_tests');
+    expect(partial.reasonCode).toBe('PRECONDITION_FAILED');
+    expect(partial.facts).toMatchObject({ status: 'GREEN_CASE_NOT_PASSED', exitCode: 1 });
+    const partialReport = await readJsonAt<{
+      tests: Array<{ projectName: string; status: string; viewport: string }>;
+    }>(dir, 'reports/playwright-report.json');
+    expect(partialReport.tests).toHaveLength(8);
+    const desktopPartial = partialReport.tests.filter((entry) => entry.projectName === 'desktop');
+    const mobilePartial = partialReport.tests.filter((entry) => entry.projectName === 'mobile');
+    expect(desktopPartial).toHaveLength(4);
+    expect(mobilePartial).toHaveLength(4);
+    expect(desktopPartial.every((entry) => entry.status === 'passed')).toBe(true);
+    expect(mobilePartial.every((entry) => entry.status === 'failed')).toBe(true);
+
+    // Revert production to the baseline, re-record red, then apply the genuine dual-viewport fix.
+    await writeFileAt(dir, 'src/order-export.mjs', ORDER_BASELINE_SRC);
+    const reprepared = await step('prepare_tests', { acIds: ['AC-1', 'AC-2', 'AC-3', 'AC-4'] });
+    expect(reprepared.phase).toBe('stage1');
+    expect(reprepared.nextAction).toBe('record_red');
+    await writeFileAt(dir, testRel, ORDER_TEST_FILE);
+    const reRed = await step('record_red', {
+      cases: [
+        { acId: 'AC-1', testFile: testRel, caseName: 'AC-1 summary counts visible orders', expectedFailure: 'summary count/total' },
+        { acId: 'AC-2', testFile: testRel, caseName: 'AC-2 export downloads rows.csv', expectedFailure: 'header/order' },
+        { acId: 'AC-3', testFile: testRel, caseName: 'AC-3 CSV escapes fields', expectedFailure: 'CSV quoting' },
+        { acId: 'AC-4', testFile: testRel, caseName: 'AC-4 states render', expectedFailure: 'state panel' },
+      ],
+    });
+    expect(reRed.phase).toBe('stage2');
+    expect(reRed.facts.status).toBe('real_red');
+
     await writeFileAt(dir, 'src/order-export.mjs', ORDER_GREEN_SRC);
     const implemented = await step('implement_slice', {});
     expect(implemented.facts.status).toBe('slice_implemented');
@@ -688,7 +726,22 @@ describe('Scenario 3 — demo order export snapshot', { timeout: 120_000 }, () =
     for (const attachment of packet.attachments) {
       expect(await fileSha256(path.join(roundDir, attachment.path))).toBe(attachment.sha256);
     }
-
+    const screenshotAttachments = packet.attachments.filter((item) => item.path.endsWith('.png'));
+    expect(screenshotAttachments).toHaveLength(8);
+    const desktopShots = screenshotAttachments.filter((item) => item.path.includes('-desktop.'));
+    const mobileShots = screenshotAttachments.filter((item) => item.path.includes('-mobile.'));
+    expect([desktopShots.length, mobileShots.length]).toEqual([4, 4]);
+    for (const shot of screenshotAttachments) {
+      const bytes = await readFile(path.join(roundDir, shot.path));
+      const desktop = shot.path.includes('-desktop.');
+      expect(bytes.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      expect(bytes.readUInt32BE(16)).toBe(desktop ? 1440 : 390);
+      expect(bytes.readUInt32BE(20)).toBe(desktop ? 900 : 844);
+    }
+    const desktopHashes = new Set(desktopShots.map((item) => item.sha256));
+    const mobileHashes = new Set(mobileShots.map((item) => item.sha256));
+    expect([desktopHashes.size, mobileHashes.size]).toEqual([4, 4]);
+    expect([...desktopHashes].some((hash) => mobileHashes.has(hash))).toBe(false);
     // External final-byte SHA-256 matches the bytes on disk and is never embedded in the packet.
     expect(packetText).not.toContain(packetSha);
     expect(JSON.parse(packetText)).not.toHaveProperty('sha256');

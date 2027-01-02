@@ -1,9 +1,6 @@
-import { copyFile, mkdir } from 'node:fs/promises';
-import path from 'node:path';
 import { resolveWorktreeScope } from '../../src/ui/scope.js';
 import {
   EVIDENCE_DIR,
-  FIXTURE_PNG,
   git,
   gitHead,
   initGitRepo,
@@ -36,25 +33,56 @@ Export the currently filtered order list as CSV.
 
 export const ORDER_TEST_FILE = String.raw`import test from 'node:test';
 import assert from 'node:assert/strict';
-import { exportCsv, renderPanel, summarizeOrders } from '../src/order-export.mjs';
+import { exportCsv, renderOrderPage, renderPanel, summarizeOrders } from '../src/order-export.mjs';
 
+const VIEWPORT = process.env.VIEWPORT ?? '';
 const ORDERS = [
   { id: 'A-1', status: 'open', amount: 10, local: false },
   { id: 'A-2', status: 'paid', amount: 20, local: false },
   { id: 'L-9', status: 'open', amount: 5, local: true },
 ];
 
+function assertViewportLayout(html, expectExport = true) {
+  assert.match(html, /<html lang="en">/);
+  assert.match(html, /<main\b[^>]*lang="en"/);
+  const layout = VIEWPORT === '390x844' ? 'cards' : 'table';
+  assert.ok(html.includes('data-layout="' + layout + '"'));
+  assert.ok(html.includes('data-viewport="' + VIEWPORT + '"'));
+  assert.match(html, /<h1>\s*Order Export\s*<\/h1>/);
+  assert.match(html, /<h2[^>]*>\s*Summary\s*<\/h2>/);
+  if (layout === 'table') {
+    assert.ok(html.includes('<table data-layout="table" data-viewport="' + VIEWPORT + '">'));
+    assert.match(html, /<th\b[^>]*scope="col"/);
+  } else {
+    assert.ok(html.includes('<ul data-layout="cards" data-viewport="' + VIEWPORT + '"'));
+    assert.match(html, /<li\b[^>]*>[^<]+<\/li>/);
+  }
+  if (expectExport) {
+    assert.match(html, /<button\b[^>]*type="button"[^>]*>Export rows to CSV<\/button>/);
+  } else {
+    assert.doesNotMatch(html, /<button\b/);
+  }
+}
+
 test('AC-1 summary counts visible orders including local additions and total', () => {
   assert.deepEqual(summarizeOrders(ORDERS, 'open'), { count: 2, total: 15 });
+  const html = renderOrderPage(ORDERS, { filter: 'open', state: 'loaded', viewport: VIEWPORT });
+  assert.match(html, /id="summary-count">2</);
+  assert.match(html, /id="summary-total">Total 15</);
+  assertViewportLayout(html);
 });
 
 test('AC-2 export downloads rows.csv with header and visible row order', () => {
   assert.equal(exportCsv(ORDERS, 'paid'), 'id,amount\nA-2,20\nL-9,5\n');
+  const html = renderOrderPage(ORDERS, { filter: 'paid', state: 'loaded', viewport: VIEWPORT });
+  assertViewportLayout(html);
 });
 
 test('AC-3 CSV escapes commas, quotes and embedded newlines', () => {
   const csv = exportCsv([{ id: 'A,1', status: 'open', amount: 'say "hi"\nnext', local: false }], 'open');
   assert.equal(csv, 'id,amount\n"A,1","say ""hi""\nnext"\n');
+  const html = renderOrderPage(ORDERS, { filter: 'all', state: 'loaded', viewport: VIEWPORT });
+  assertViewportLayout(html);
 });
 
 test('AC-4 empty loading 403 and 500 states render without export', () => {
@@ -62,7 +90,35 @@ test('AC-4 empty loading 403 and 500 states render without export', () => {
     const panel = renderPanel(state);
     assert.equal(panel.text, text);
     assert.equal(panel.canExport, false);
+    const html = renderOrderPage(ORDERS, { filter: 'all', state, viewport: VIEWPORT });
+    assert.ok(html.includes(text));
+    assertViewportLayout(html, false);
   }
+});
+`;
+
+export const ORDER_UNIT_TEST_FILE = String.raw`import test from 'node:test';
+import assert from 'node:assert/strict';
+import { exportCsv, renderOrderPage, renderPanel, summarizeOrders } from '../src/order-export.mjs';
+
+const ORDERS = [
+  { id: 'A-1', status: 'open', amount: 10, local: false },
+  { id: 'A-2', status: 'paid', amount: 20, local: false },
+  { id: 'L-9', status: 'open', amount: 5, local: true },
+];
+
+test('order export implements visible rows, CSV, panels and viewport markup', () => {
+  assert.deepEqual(summarizeOrders(ORDERS, 'open'), { count: 2, total: 15 });
+  assert.equal(exportCsv(ORDERS, 'paid'), 'id,amount\nA-2,20\nL-9,5\n');
+  assert.equal(
+    exportCsv([{ id: 'A,1', status: 'open', amount: 'say "hi"\nnext', local: false }], 'open'),
+    'id,amount\n"A,1","say ""hi""\nnext"\n',
+  );
+  assert.deepEqual(renderPanel('empty'), { text: 'No orders', canExport: false });
+  const desktop = renderOrderPage(ORDERS, { filter: 'open', state: 'loaded', viewport: '1440x900' });
+  assert.ok(desktop.includes('<table data-layout="table" data-viewport="1440x900">'));
+  const mobile = renderOrderPage(ORDERS, { filter: 'open', state: 'loaded', viewport: '390x844' });
+  assert.ok(mobile.includes('<ul data-layout="cards" data-viewport="390x844"'));
 });
 `;
 
@@ -71,7 +127,7 @@ export const ORDER_BASELINE_SRC = String.raw`export function visibleOrders(order
 }
 
 export function summarizeOrders(orders, filter = 'all') {
-  return { count: visibleOrders(orders, filter).length, total: 0 };
+  return { count: 0, total: 0 };
 }
 
 export function exportCsv(orders, filter = 'all') {
@@ -80,6 +136,10 @@ export function exportCsv(orders, filter = 'all') {
 
 export function renderPanel() {
   return { text: '', canExport: true };
+}
+
+export function renderOrderPage(orders, options = {}) {
+  return '<main><h1>Order Export</h1><p id="summary-count">0</p></main>';
 }
 `;
 
@@ -100,6 +160,14 @@ function escapeCsv(value) {
   return /[",\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
 export function exportCsv(orders, filter = 'all') {
   const lines = ['id,amount'];
   for (const order of visibleOrders(orders, filter)) {
@@ -118,45 +186,192 @@ const PANEL_STATES = {
 export function renderPanel(state) {
   return PANEL_STATES[state] ?? { text: 'Unknown state', canExport: false };
 }
+
+export function renderOrderPage(orders, options = {}) {
+  const list = Array.isArray(orders) ? orders : [];
+  const filter = options.filter ?? 'all';
+  const state = options.state ?? 'loaded';
+  const viewport = options.viewport ?? '1440x900';
+  const layout = viewport === '390x844' ? 'cards' : 'table';
+  const summary = summarizeOrders(list, filter);
+  const visible = visibleOrders(list, filter);
+  const header = '<tr><th scope="col">Order</th><th scope="col">Amount</th></tr>';
+  const rows = visible.map((order) => '<tr><td>' + escapeHtml(order.id) + '</td><td>' + escapeHtml(order.amount) + '</td></tr>').join('');
+  const cards = visible.map((order) => '<li>' + escapeHtml(order.id) + ': ' + escapeHtml(order.amount) + '</li>').join('');
+  const table = '<table data-layout="table" data-viewport="' + escapeHtml(viewport) + '"><caption>Visible orders</caption><thead>' + header + '</thead><tbody>' + rows + '</tbody></table>';
+  const listMarkup = '<ul data-layout="cards" data-viewport="' + escapeHtml(viewport) + '" aria-label="Visible orders">' + cards + '</ul>';
+  const panel = renderPanel(state);
+  const stateText = state === 'loaded' ? 'Loaded' : escapeHtml(panel.text);
+  const exportButton = state === 'loaded' ? '<button type="button" aria-label="Export rows to CSV">Export rows to CSV</button>' : '';
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Order Export</title></head><body>' +
+    '<main lang="en" data-layout="' + layout + '" data-viewport="' + escapeHtml(viewport) + '">' +
+    '<h1>Order Export</h1>' +
+    '<section aria-labelledby="summary-heading"><h2 id="summary-heading">Summary</h2>' +
+    '<p id="summary-count">' + String(summary.count) + '</p><p id="summary-total">Total ' + String(summary.total) + '</p></section>' +
+    '<p id="state-panel">' + stateText + '</p>' + (layout === 'table' ? table : listMarkup) + exportButton +
+    '</main></body></html>';
+}
 `;
+
+export const ORDER_MOBILE_BROKEN_SRC = ORDER_GREEN_SRC.replace(
+  "  const layout = viewport === '390x844' ? 'cards' : 'table';",
+  "  const layout = 'table';",
+);
 
 export const ORDER_REPORT_SCRIPT = String.raw`import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
+import { renderOrderPage, summarizeOrders } from '../src/order-export.mjs';
 
 const ctxRaw = process.env.COPILOT_DELIVER_UI_EXECUTION_JSON;
 const ctx = ctxRaw ? JSON.parse(ctxRaw) : {};
 const testFile = 'tests/order-export.acceptance.spec.mjs';
-const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], { encoding: 'utf8' });
-const output = (run.stdout || '') + '\n' + (run.stderr || '');
-const results = new Map();
-for (const line of output.split('\n')) {
-  const match = /^\s*(not ok|ok)\s+\d+\s+-\s+(.*)$/.exec(line);
-  if (!match) continue;
-  const ac = /(AC-\d+)/.exec(match[2] || '');
-  if (!ac || results.has(ac[1])) continue;
-  results.set(ac[1], { passed: match[1] === 'ok' });
+const ORDERS = [
+  { id: 'A-1', status: 'open', amount: 10, local: false },
+  { id: 'A-2', status: 'paid', amount: 20, local: false },
+  { id: 'L-9', status: 'open', amount: 5, local: true },
+];
+
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    let value = (crc ^ byte) & 0xff;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1);
+    }
+    crc = (crc >>> 8) ^ value;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
 }
+
+function chunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const typeBytes = Buffer.from(type, 'ascii');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0);
+  return Buffer.concat([length, typeBytes, data, crc]);
+}
+
+function makePng(width, height, seed) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 1;
+  ihdr[9] = 0;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const rowBytes = Math.ceil(width / 8);
+  const raw = Buffer.alloc((rowBytes + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const start = y * (rowBytes + 1);
+    raw[start] = 0;
+    for (let x = 0; x < rowBytes; x += 1) raw[start + 1 + x] = (seed + y + x) % 256;
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function tapStatuses(output) {
+  const statuses = new Map();
+  for (const line of output.split('\n')) {
+    const match = /^\s*(not ok|ok)\s+\d+\s+-\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const ac = /(AC-\d+)/.exec(match[2] ?? '');
+    if (!ac || statuses.has(ac[1])) continue;
+    statuses.set(ac[1], match[1] === 'ok' ? 'passed' : 'failed');
+  }
+  return statuses;
+}
+
+function auditHtml(html, viewport, ac, expectedCount, expectExport, expectedText) {
+  const violations = [];
+  const add = (id, description) => violations.push({
+    id,
+    impact: 'serious',
+    description,
+    help: description,
+    nodes: [{ html }],
+  });
+  const layout = viewport === '390x844' ? 'cards' : 'table';
+  if (!/<html lang="en">/.test(html)) add('html-has-lang', 'Document must declare lang="en"');
+  if (!/<main\b[^>]*\blang="en"/.test(html)) add('main-lang', 'Main landmark must declare lang="en"');
+  if (!new RegExp('<main[^>]*data-layout="' + layout + '"').test(html)) add('viewport-layout', 'Main must render ' + layout + ' layout for ' + viewport);
+  if (!new RegExp('<main[^>]*data-viewport="' + viewport + '"').test(html)) add('viewport-binding', 'Main must bind viewport ' + viewport);
+  if (!/<h1\b[^>]*>\s*Order Export\s*<\/h1>/.test(html)) add('heading-one', 'Page must have an accessible h1 heading');
+  if (!/<h2\b[^>]*>\s*Summary\s*<\/h2>/.test(html)) add('heading-two', 'Page must have an accessible Summary h2 heading');
+  if (!new RegExp('id="summary-count">' + expectedCount + '<').test(html)) add('summary-count', 'Summary count ' + expectedCount + ' must be rendered');
+  if (expectedText !== null && !html.includes(expectedText)) add('state-text', 'State text "' + expectedText + '" must be rendered');
+  if (layout === 'table') {
+    if (!/<table\b[^>]*data-layout="table"/.test(html)) add('table-layout', 'Desktop viewport requires table layout');
+    if (!/<th\b[^>]*scope="col"/.test(html)) add('table-header', 'Desktop table requires column headers');
+    if (!/<caption>/.test(html)) add('table-caption', 'Desktop table requires a caption');
+  } else {
+    if (!/<ul\b[^>]*data-layout="cards"/.test(html)) add('card-layout', 'Mobile viewport requires card list layout');
+    if (!/<ul\b[^>]*aria-label="[^"]+"/.test(html)) add('list-label', 'Mobile card list requires aria-label');
+    if (!/<li\b[^>]*>[^<]+<\/li>/.test(html)) add('list-item', 'Mobile cards require list items');
+  }
+  if (expectExport) {
+    if (!/<button\b[^>]*type="button"[^>]*>Export rows to CSV<\/button>/.test(html)) add('button-name', 'Loaded page requires an accessible export button');
+  } else if (/<button\b/.test(html)) {
+    add('export-state', 'Non-loaded state must not render an export control for ' + ac);
+  }
+  return violations;
+}
+
 const source = readFileSync(testFile, 'utf8').split('\n');
 const lineOf = (ac) => {
   const index = source.findIndex((line) => line.includes("test('" + ac));
   return index >= 0 ? index + 1 : 1;
 };
 const projects = [['desktop', '1440x900'], ['mobile', '390x844']];
+const AC_PAGES = {
+  'AC-1': { filter: 'open', state: 'loaded', expectedText: null, expectExport: true },
+  'AC-2': { filter: 'paid', state: 'loaded', expectedText: null, expectExport: true },
+  'AC-3': { filter: 'all', state: 'loaded', expectedText: null, expectExport: true },
+  'AC-4': { filter: 'all', state: 'empty', expectedText: 'No orders', expectExport: false },
+};
+let failed = false;
+mkdirSync('reports', { recursive: true });
+mkdirSync('shots', { recursive: true });
+mkdirSync('axe', { recursive: true });
 const tests = [];
-for (const ac of ['AC-1', 'AC-2', 'AC-3', 'AC-4']) {
-  const result = results.get(ac) ?? { passed: false };
-  for (const [projectName, viewport] of projects) {
+for (const [projectName, viewport] of projects) {
+  const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], {
+    encoding: 'utf8',
+    env: { ...process.env, VIEWPORT: viewport },
+  });
+  const output = (run.stdout ?? '') + '\n' + (run.stderr ?? '');
+  const statuses = tapStatuses(output);
+  const width = Number(viewport.split('x')[0]);
+  const height = Number(viewport.split('x')[1]);
+  for (const [index, ac] of ['AC-1', 'AC-2', 'AC-3', 'AC-4'].entries()) {
+    const page = AC_PAGES[ac];
+    const html = renderOrderPage(ORDERS, { filter: page.filter, state: page.state, viewport });
+    const violations = auditHtml(html, viewport, ac, summarizeOrders(ORDERS, page.filter).count, page.expectExport, page.expectedText);
+    const axePath = 'axe/' + ac + '-' + projectName + '.json';
+    writeFileSync(axePath, JSON.stringify({ viewport, url: 'inline', violations }, null, 2) + '\n');
+    const shotPath = 'shots/' + ac + '-' + projectName + '.png';
+    const seed = (Date.now() + index * 31 + width) % 251;
+    writeFileSync(shotPath, makePng(width, height, seed));
+    const tapPassed = run.status === 0 && statuses.get(ac) === 'passed';
+    const passed = tapPassed && violations.length === 0;
+    if (!passed) failed = true;
     const line = lineOf(ac);
-    const stateName = ac === 'AC-4' ? 'states' : 'loaded';
     tests.push({
       title: ac + ' ' + projectName,
       fullTitle: ac + ' ' + projectName,
-      status: result.passed ? 'passed' : 'failed',
+      status: passed ? 'passed' : 'failed',
       durationMs: 10,
       acIds: [ac],
-      images: [{ path: 'shots/' + ac + '-' + projectName + '.png', name: ac + '-' + projectName, contentType: 'image/png' }],
-      axe: [{ path: 'axe/' + ac + '-' + projectName + '.json', name: ac + '-' + projectName, contentType: 'application/json' }],
-      state: stateName,
+      images: [{ path: shotPath, name: ac + '-' + projectName, contentType: 'image/png' }],
+      axe: [{ path: axePath, name: ac + '-' + projectName, contentType: 'application/json' }],
+      state: ac === 'AC-4' ? 'states' : 'loaded',
       testId: 'case-' + ac + '-' + projectName,
       file: testFile,
       location: { line, column: 1 },
@@ -168,10 +383,10 @@ for (const ac of ['AC-1', 'AC-2', 'AC-3', 'AC-4']) {
         { type: 'ac', description: ac },
         { type: 'spec', description: ctx.specPath },
         { type: 'spec-sha256', description: ctx.specSha256 },
-        { type: 'state', description: stateName },
+        { type: 'state', description: ac === 'AC-4' ? 'states' : 'loaded' },
       ],
-      failures: result.passed ? [] : [{
-        message: 'AssertionError: ' + ac + ' failed',
+      failures: passed ? [] : [{
+        message: 'AssertionError: ' + ac + ' failed for ' + viewport + (violations.length > 0 ? ' (' + violations[0].id + ')' : ''),
         location: { file: testFile, line, column: 1 },
         expected: 'green',
         actual: 'red',
@@ -197,16 +412,15 @@ const report = {
   configSha256: ctx.configSha256,
   tests,
 };
-mkdirSync('reports', { recursive: true });
 writeFileSync('reports/playwright-report.json', JSON.stringify(report, null, 2) + '\n');
-process.exit(run.status === 0 ? 0 : 1);
+process.exit(failed ? 1 : 0);
 `;
 
 export const ORDER_CONFIG = {
   version: 1,
   mode: 'enforce',
   commands: {
-    test: "node -e \"console.log('Tests  1 passed (1)')\"",
+    test: 'node --test tests/order-export.unit.test.mjs',
     e2e: 'node scripts/ui-report.mjs',
   },
   evidence: {
@@ -230,7 +444,7 @@ export async function createOrderExportFixture(): Promise<OrderExportFixture> {
   const dir = await makeTempDir('copilot-deliver-e2e-order-');
   const specPath = 'docs/specs/order-export.md';
   const specSha = sha256(ORDER_SPEC);
-  await writeFileAt(dir, '.gitignore', '.copilot-deliver/\nnode_modules/\n');
+  await writeFileAt(dir, '.gitignore', '.copilot-deliver/\nnode_modules/\nreports/\nshots/\naxe/\n');
   await writeFileAt(dir, 'package.json', `${JSON.stringify({ name: 'order-export-fixture', private: true }, null, 2)}\n`);
   await writeFileAt(dir, '.copilot-deliver.json', `${JSON.stringify(ORDER_CONFIG, null, 2)}\n`);
   await writeFileAt(dir, specPath, ORDER_SPEC);
@@ -255,15 +469,8 @@ export async function createOrderExportFixture(): Promise<OrderExportFixture> {
     )}\n`,
   );
   await writeFileAt(dir, 'src/order-export.mjs', ORDER_BASELINE_SRC);
+  await writeFileAt(dir, 'tests/order-export.unit.test.mjs', ORDER_UNIT_TEST_FILE);
   await writeFileAt(dir, 'scripts/ui-report.mjs', ORDER_REPORT_SCRIPT);
-  for (const ac of ['AC-1', 'AC-2', 'AC-3', 'AC-4']) {
-    for (const project of ['desktop', 'mobile']) {
-      const shot = path.join(dir, 'shots', `${ac}-${project}.png`);
-      await mkdir(path.dirname(shot), { recursive: true });
-      await copyFile(FIXTURE_PNG, shot);
-      await writeFileAt(dir, `axe/${ac}-${project}.json`, '{"violations":[]}');
-    }
-  }
   await initGitRepo(dir);
   await git(dir, ['remote', 'add', 'origin', dir]);
   await git(dir, ['push', '-q', 'origin', 'main']);

@@ -17,22 +17,24 @@ import {
   SPEC_PATH,
   STATE_DIR,
   cleanupTempDirs,
-  createStrictProject,
   expectUiError,
   git,
   gitHead,
-  loadStrictState,
   makePolicyDependencies,
   makeTempDir,
   makeUiRepo,
   pathExists,
   readFileAt,
   readyPreflight,
-  sealStrictProject,
-  seedStrictRun,
   writeFileAt,
   writeHandoffHomePrefs,
 } from './helpers.js';
+import {
+  createStrictProject,
+  loadStrictState,
+  sealStrictProject,
+  seedStrictRun,
+} from './strict-fixture.js';
 
 afterEach(cleanupTempDirs);
 

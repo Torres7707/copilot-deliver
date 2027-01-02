@@ -22,8 +22,10 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-12-13.test.ts
   `writeMode: "none"`, `facts.origin: "legacy_explicit"` and no `approvalRef`.
 - Pure logic project: single `[logic] [sources: src/csv.ts]` AC runs `next` → Stage 0 clear →
   `prepare_tests` → real red → green implementation → `run_gates` reaching `pending_commit`/`commit`.
-- Mixed UI+logic fixture: strict manifest verifies `AC-1` logic (sources `src/export.ts`, coverage
-  `linesPct: 100`) and `AC-2` UI (both `1440x900` and `390x844` viewports) in the same sealed packet/round.
+- Mixed UI+logic fixture: strict manifest verifies `AC-1` logic (real `src/export.mjs`, coverage
+  `linesPct: 100` from real V8 inspector coverage) and `AC-2` UI (both `1440x900` and `390x844` viewports
+  from real per-viewport TAP runs + rendered HTML audit + runtime PNG/axe artifacts) in the same sealed
+  packet/round.
 - Old standalone v1 manifest lacking spec digest/binding: `verifyStrictEvidenceRound` returns `ok: false`,
   `degraded: true`, `reasonCodes` includes `LEGACY_MANIFEST` — never a pass.
 - Legacy CLI subprocess checks against the built `dist/bin/copilot-deliver.js`:
