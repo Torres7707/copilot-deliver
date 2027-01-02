@@ -20,6 +20,7 @@ import {
 import {
   readSealedUiPacket,
   sealUiPacket,
+  verifyUiPacketAttachments,
   writeUiCurrentPointer,
   writeUiRoundReport,
   type UiPacketDocument,
@@ -85,22 +86,51 @@ interface PacketRef {
   round: number;
 }
 
-function findPacketRef(receiptRefs: readonly unknown[]): PacketRef | undefined {
+function findPacketRef(
+  receiptRefs: readonly unknown[],
+  round: number,
+): PacketRef | undefined {
+  let matched: PacketRef | undefined;
   for (const entry of receiptRefs) {
     if (typeof entry !== 'object' || entry === null) {
       continue;
     }
-    const candidate = entry as { kind?: unknown; path?: unknown; sha256?: unknown; round?: unknown };
+    if (!('kind' in entry) || entry.kind !== 'ui_packet') {
+      continue;
+    }
     if (
-      candidate.kind === 'ui_packet' &&
-      typeof candidate.path === 'string' &&
-      typeof candidate.sha256 === 'string' &&
-      typeof candidate.round === 'number'
+      'path' in entry &&
+      typeof entry.path === 'string' &&
+      'sha256' in entry &&
+      typeof entry.sha256 === 'string' &&
+      'round' in entry &&
+      typeof entry.round === 'number' &&
+      entry.round === round
     ) {
-      return { path: candidate.path, sha256: candidate.sha256, round: candidate.round };
+      matched = { path: entry.path, sha256: entry.sha256, round: entry.round };
     }
   }
-  return undefined;
+  return matched;
+}
+
+async function persistStaleAndThrow(
+  storeOptions: UiFinalizeStoreOptions,
+  run: UiRunState,
+  request: UiFinalizeRequest,
+  reasons: readonly string[],
+): Promise<never> {
+  const persisted = await persistFinalizeStale(storeOptions, run, reasons);
+  throw new UiProtocolError(`Finalize refused: ${reasons.join('; ')}`, {
+    reasonCode: 'STALE',
+    exitCode: 2,
+    details: {
+      runId: request.runId,
+      phase: 'stale',
+      persisted: true,
+      rev: persisted.rev,
+      invalidation: [...reasons],
+    },
+  });
 }
 
 function specActionOf(run: UiRunState): 'create' | 'adopt' {
@@ -173,9 +203,23 @@ export async function finalizeUiRun(
     await deps.prepare();
   }
 
-  // Replay: the packet is already sealed and its external digest still matches.
+  // Drift is permanently recorded by finalize (the locked writer) before any replay is considered.
+  const drift = await (deps.detectDrift ?? detectUiFinalizeDrift)({
+    cwd,
+    expectedCommit: commitSha,
+    ...(run.tree !== undefined ? { expectedTree: run.tree } : {}),
+    ...(specSha256 !== undefined ? { expectedSpecSha256: specSha256 } : {}),
+    ...(specPath !== undefined ? { specPath } : {}),
+    commandRunner: runner,
+  });
+  if (!drift.fresh) {
+    return persistStaleAndThrow(storeOptions, run, request, drift.reasons);
+  }
+
+  // Replay: the packet is already sealed and its external digest still matches, and the
+  // sealed round still matches the recorded commit, spec and attachment bytes.
   if (run.phase === 'pending_verifier') {
-    const ref = findPacketRef(run.receiptRefs);
+    const ref = findPacketRef(run.receiptRefs, round);
     if (ref !== undefined) {
       const sealed = await readSealedUiPacket({
         repoRoot: request.repoRoot,
@@ -186,6 +230,36 @@ export async function finalizeUiRun(
         expectedSha256: ref.sha256,
       });
       if (sealed !== null) {
+        const replayReasons: string[] = [];
+        if (sealed.document.commitSha !== commitSha) {
+          replayReasons.push(
+            `commit drift: the sealed packet records ${sealed.document.commitSha}, not ${commitSha}`,
+          );
+        }
+        if (specSha256 !== undefined && sealed.document.spec.sha256 !== specSha256) {
+          replayReasons.push(
+            'spec drift: the sealed packet does not match the recorded specification digest',
+          );
+        }
+        const attachments = await verifyUiPacketAttachments({
+          repoRoot: request.repoRoot,
+          evidenceOutputDir,
+          scope,
+          runId: request.runId,
+          round: ref.round,
+          attachments: sealed.document.attachments,
+        });
+        if (attachments.missing.length > 0) {
+          replayReasons.push(`attachment drift: missing ${attachments.missing.join(', ')}`);
+        }
+        if (attachments.mismatched.length > 0) {
+          replayReasons.push(
+            `attachment drift: mismatched ${attachments.mismatched.join(', ')}`,
+          );
+        }
+        if (replayReasons.length > 0) {
+          return persistStaleAndThrow(storeOptions, run, request, replayReasons);
+        }
         return buildFinalizeReplayOutcome({
           run,
           scope,
@@ -195,33 +269,6 @@ export async function finalizeUiRun(
         });
       }
     }
-  }
-
-  // Drift is permanently recorded by finalize (the locked writer).
-  const drift = await (deps.detectDrift ?? detectUiFinalizeDrift)({
-    cwd,
-    expectedCommit: commitSha,
-    ...(run.tree !== undefined ? { expectedTree: run.tree } : {}),
-    ...(specSha256 !== undefined ? { expectedSpecSha256: specSha256 } : {}),
-    ...(specPath !== undefined ? { specPath } : {}),
-    commandRunner: runner,
-  });
-  if (!drift.fresh) {
-    const persisted = await persistFinalizeStale(storeOptions, run, drift.reasons);
-    throw new UiProtocolError(
-      `Finalize refused: ${drift.reasons.join('; ')}`,
-      {
-        reasonCode: 'STALE',
-        exitCode: 2,
-        details: {
-          runId: request.runId,
-          phase: 'stale',
-          persisted: true,
-          rev: persisted.rev,
-          invalidation: [...drift.reasons],
-        },
-      },
-    );
   }
 
   const checks = await runUiFinalizeChecks(

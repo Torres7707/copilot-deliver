@@ -6,6 +6,9 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 
 import { finalizeUiRun } from '../../src/ui/finalize.js';
+import { runUiFinalizeChecks } from '../../src/ui/finalize-gates.js';
+import type { StrictEvidenceManifest } from '../../src/ui/evidence-manifest.js';
+import type { UiGatesResult } from '../../src/ui/gates.js';
 import { buildSealedHandoffTarget } from '../../src/ui/handoff.js';
 import { createUiRunState, loadUiRunState } from '../../src/ui/store.js';
 import {
@@ -522,5 +525,96 @@ describe('T13 finalize-gate default path over a real clean H', { timeout: 120_00
       rawReport: { sha256: string };
     };
     expect(manifest.rawReport.sha256).toBe(sha256(originalBytes));
+  });
+
+  it('reports EVIDENCE_STALE when the production round leaves an AC unverified', async () => {
+    const fixture = await createRealProject();
+    await createRun(fixture);
+    const manifest = {
+      schemaVersion: 2,
+      specPath: SPEC_PATH,
+      specSha256: fixture.specSha256,
+      runId: RUN_ID,
+      round: 1,
+      commitSha: fixture.commitSha,
+      roundStartedAt: '2027-01-01T00:00:00.000Z',
+      generatedAt: '2027-01-01T00:01:00.000Z',
+      viewports: ['1440x900'],
+      requireAxe: true,
+      rawReport: {
+        path: 'playwright-raw.json',
+        sha256: 'b'.repeat(64),
+        format: 'playwright',
+        schemaVersion: 2,
+      },
+      binding: { owned: true, degraded: false, reasonCodes: [] },
+      entries: [
+        {
+          id: 'AC-1',
+          description: 'Summary bar shows the visible row count.',
+          evidenceMode: 'ui',
+          status: 'verified',
+          reasonCodes: [],
+          notes: [],
+          screenshots: [
+            {
+              path: 'attachments/missing.png',
+              sha256: 'd'.repeat(64),
+              viewport: '1440x900',
+              state: 'ready',
+              testId: 'summary shows rows',
+            },
+          ],
+          viewports: ['1440x900'],
+          axeViolations: 0,
+          axeVerified: true,
+        },
+      ],
+      summary: { total: 1, verified: 1, failed: 0, unverified: 0 },
+    } as unknown as StrictEvidenceManifest;
+    const gatesOk = { ok: true, reasonCode: 'OK', findings: [] } as unknown as UiGatesResult;
+
+    const result = await runUiFinalizeChecks(
+      {
+        cwd: fixture.dir,
+        worktreeKey: fixture.worktreeKey,
+        runId: RUN_ID,
+        scope: SCOPE,
+        round: 1,
+        finalCommit: fixture.commitSha,
+        baseSha: fixture.baseSha,
+        specPath: SPEC_PATH,
+        specSha256: fixture.specSha256,
+        treeSha: fixture.treeSha,
+        outputDir: EVIDENCE_DIR,
+      },
+      {
+        runGates: async () => gatesOk,
+        archiveEvidence: async () => ({
+          ok: true,
+          degraded: false,
+          reasonCodes: [],
+          manifestPath: path.join(roundDir(fixture.dir, 1), 'evidence.json'),
+          manifest,
+          rawReportSha256: 'b'.repeat(64),
+          roundDir: roundDir(fixture.dir, 1),
+        }),
+        verifyEvidence: async (input) => ({
+          ok: true,
+          degraded: false,
+          reasonCodes: [],
+          mismatches: [],
+          manifestPath: input.manifestPath,
+          commitMatches: true,
+          specMatches: true,
+          rawReportMatches: true,
+        }),
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.gatesOk).toBe(true);
+    expect(result.unverified).toEqual(['AC-1: unverified']);
+    expect(result.reasonCode).toBe('EVIDENCE_STALE');
   });
 });

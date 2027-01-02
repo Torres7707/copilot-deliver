@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { commitUiRun } from '../../src/ui/commit.js';
+import { assertSafeWhitelistPath, commitUiRun, createUiCommitIo } from '../../src/ui/commit.js';
 import { createUiRunState } from '../../src/ui/store.js';
 
 const execFileAsync = promisify(execFile);
@@ -214,6 +214,52 @@ describe('T13 whitelist commit', { timeout: 30_000 }, () => {
         parentSha: 'b'.repeat(40),
       }),
     ).rejects.toMatchObject({ reasonCode: 'COMMIT_REFUSED', exitCode: 2 });
+    expect((await git(fixture.root, ['rev-parse', 'HEAD'])).trim()).toBe(fixture.baseSha);
+  });
+
+  it('rejects tree-root whitelist paths without staging anything', async () => {
+    const fixture = await createCommitFixture();
+    await writeRepoFile(fixture.root, 'src/a.ts', 'export const a = 2;\n');
+    await writeRepoFile(fixture.root, 'src/unrelated.ts', 'export const u = 1;\n');
+
+    for (const candidate of ['.', './']) {
+      expect(() => assertSafeWhitelistPath(candidate)).toThrowError(
+        `Unsafe commit whitelist path: "${candidate}"`,
+      );
+      await expect(
+        commitUiRun({
+          repoRoot: fixture.root,
+          runId: fixture.runId,
+          scope: fixture.scope,
+          stateDir: fixture.stateDir,
+          whitelist: [candidate],
+          message: MESSAGE,
+        }),
+      ).rejects.toMatchObject({ reasonCode: 'UNSAFE_PATH', exitCode: 2 });
+    }
+
+    expect((await git(fixture.root, ['diff', '--cached', '--name-only'])).trim()).toBe('');
+    expect((await git(fixture.root, ['rev-parse', 'HEAD'])).trim()).toBe(fixture.baseSha);
+  });
+
+  it('fails closed when git add rejects a path', async () => {
+    const fixture = await createCommitFixture();
+
+    await expect(
+      createUiCommitIo().addPaths(fixture.root, ['src/missing.ts']),
+    ).rejects.toMatchObject({ reasonCode: 'COMMIT_REFUSED', exitCode: 2 });
+
+    await expect(
+      commitUiRun({
+        repoRoot: fixture.root,
+        runId: fixture.runId,
+        scope: fixture.scope,
+        stateDir: fixture.stateDir,
+        whitelist: ['src/missing.ts'],
+        message: MESSAGE,
+      }),
+    ).rejects.toMatchObject({ reasonCode: 'COMMIT_REFUSED', exitCode: 2 });
+
     expect((await git(fixture.root, ['rev-parse', 'HEAD'])).trim()).toBe(fixture.baseSha);
   });
 

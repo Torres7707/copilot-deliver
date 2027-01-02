@@ -1,4 +1,5 @@
 import { NodeCommandRunner, type CommandRunner } from '../core/exec.js';
+import { UiProtocolError } from './protocol.js';
 
 /**
  * The narrow git surface T13 needs. Every call is a fixed argv (never a shell string),
@@ -42,7 +43,17 @@ export function createUiCommitIo(runner?: CommandRunner): UiCommitIo {
       if (paths.length === 0) {
         return;
       }
-      await run(cwd, ['add', '--', ...paths]);
+      const result = await run(cwd, ['add', '--', ...paths]);
+      if (!result.ok) {
+        throw new UiProtocolError(
+          `Refusing to stage: git add failed (${result.stderr.trim() || 'unknown error'})`,
+          {
+            reasonCode: 'COMMIT_REFUSED',
+            exitCode: 2,
+            details: { paths: [...paths], stderr: result.stderr.trim() },
+          },
+        );
+      }
     },
     async writeTree(cwd) {
       const result = await run(cwd, ['write-tree']);

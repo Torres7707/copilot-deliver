@@ -152,9 +152,16 @@ async function runProductionChecks(
   const gatesOk = round.gates?.ok === true;
   const findings = [...round.findings, ...derived.findings];
   const ok = round.ok && gatesOk && derived.unverified.length === 0;
+  const reasonCode: UiReasonCode = ok
+    ? 'OK'
+    : !gatesOk
+      ? 'GATES_FAILED'
+      : derived.unverified.length > 0 || round.reasonCode === 'OK'
+        ? 'EVIDENCE_STALE'
+        : round.reasonCode;
   return {
     ok,
-    reasonCode: ok ? 'OK' : !gatesOk ? 'GATES_FAILED' : round.reasonCode,
+    reasonCode,
     gatesOk,
     evidenceOk: round.ok,
     gates: round.gates !== undefined ? uiGateEntries(round.gates) : [],

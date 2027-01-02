@@ -8,8 +8,14 @@ const SAFE_WHITELIST_PATH = /^[A-Za-z0-9._][A-Za-z0-9._/-]*$/;
  */
 export function assertSafeWhitelistPath(candidate: string): string {
   const value = candidate.replaceAll('\\', '/').trim();
+  // `.`, `./` and equivalent dot/slash-only forms name the whole tree, not a file:
+  // `git add -- .` would stage foreign files before the whitelist check runs.
+  const namesTreeRoot = value
+    .split('/')
+    .every((segment) => segment === '' || segment === '.');
   if (
     value.length === 0 ||
+    namesTreeRoot ||
     value.startsWith('/') ||
     /^[A-Za-z]:/.test(value) ||
     value.includes('..') ||

@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -13,7 +13,7 @@ import {
 } from './approval-helpers.js';
 import { finalizeUiRun, type UiFinalizeDependencies } from '../../src/ui/finalize.js';
 import type { StrictEvidenceManifest } from '../../src/ui/evidence-manifest.js';
-import { createUiRunState, loadUiRunState } from '../../src/ui/store.js';
+import { createUiRunState, loadUiRunState, saveUiRunState } from '../../src/ui/store.js';
 
 const SCOPE = 's-0123456789abcdef';
 const RUN_ID = 'run-01J-t13-finalize';
@@ -121,6 +121,65 @@ async function createFinalizeFixture(options?: { phase?: 'stage3' | 'stage2' }):
     },
   });
   return { fixture, treeSha };
+}
+
+async function finalizeRoundOneWithAttachment(): Promise<{
+  fixture: ApprovalFixture;
+  digest: string;
+  deps: UiFinalizeDependencies;
+  request: {
+    repoRoot: string;
+    runId: string;
+    scope: string;
+    stateDir: string;
+    commitSha: string;
+    round: number;
+    reportPath: string;
+  };
+}> {
+  const { fixture } = await createFinalizeFixture();
+  const content = 'screenshot-bytes';
+  const digest = sha256(content);
+  const attachmentsDir = path.join(roundDir(fixture.root, 1), 'attachments');
+  await mkdir(attachmentsDir, { recursive: true });
+  await writeFile(path.join(attachmentsDir, 'shot.png'), content, 'utf8');
+  const deps = baseDependencies(
+    fakeManifest({ screenshotPath: 'attachments/shot.png', screenshotSha256: digest }),
+  );
+  const request = {
+    repoRoot: fixture.root,
+    runId: RUN_ID,
+    scope: SCOPE,
+    stateDir: STATE_DIR,
+    commitSha: fixture.headSha,
+    round: 1,
+    reportPath: 'playwright-report.json',
+  };
+  const outcome = await finalizeUiRun(request, deps);
+  expect(outcome.phase).toBe('pending_verifier');
+  return { fixture, digest, deps, request };
+}
+
+function invalidationText(run: { invalidation: ReadonlyArray<unknown> } | null): string {
+  if (run === null) {
+    return '';
+  }
+  return run.invalidation
+    .map((entry) => {
+      if (typeof entry === 'string') {
+        return entry;
+      }
+      if (
+        typeof entry === 'object' &&
+        entry !== null &&
+        'reason' in entry &&
+        typeof entry.reason === 'string'
+      ) {
+        return entry.reason;
+      }
+      return '';
+    })
+    .join('; ');
 }
 
 function baseDependencies(
@@ -357,6 +416,128 @@ describe('T13 finalize and sealed packet', { timeout: 60_000 }, () => {
     expect(await readFile(path.join(roundDir(fixture.root, 1), 'packet.json'), 'utf8')).toBe(
       packetBytes,
     );
+  });
+
+  it('persists stale instead of replaying when the spec drifts after sealing', async () => {
+    const { fixture, deps, request } = await finalizeRoundOneWithAttachment();
+    await writeFile(
+      path.join(fixture.root, SPEC_REL_PATH),
+      '# Changed after sealing\n',
+      'utf8',
+    );
+
+    await expect(finalizeUiRun(request, deps)).rejects.toMatchObject({
+      reasonCode: 'STALE',
+      exitCode: 2,
+    });
+
+    const state = await loadUiRunState({
+      repoRoot: fixture.root,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+    });
+    expect(state?.phase).toBe('stale');
+  });
+
+  it('persists stale instead of replaying when the delivery HEAD advances after sealing', async () => {
+    const { fixture, deps, request } = await finalizeRoundOneWithAttachment();
+    await git(fixture.root, ['commit', '--allow-empty', '-q', '-m', 'advance after seal']);
+
+    await expect(finalizeUiRun(request, deps)).rejects.toMatchObject({
+      reasonCode: 'STALE',
+      exitCode: 2,
+    });
+
+    const state = await loadUiRunState({
+      repoRoot: fixture.root,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+    });
+    expect(state?.phase).toBe('stale');
+    expect(invalidationText(state)).toContain('commit drift');
+  });
+
+  it('persists stale instead of replaying when a sealed attachment is corrupted', async () => {
+    const { fixture, deps, request } = await finalizeRoundOneWithAttachment();
+    await writeFile(
+      path.join(roundDir(fixture.root, 1), 'attachments', 'shot.png'),
+      'tampered-bytes',
+      'utf8',
+    );
+
+    await expect(finalizeUiRun(request, deps)).rejects.toMatchObject({
+      reasonCode: 'STALE',
+      exitCode: 2,
+    });
+
+    const state = await loadUiRunState({
+      repoRoot: fixture.root,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+    });
+    expect(state?.phase).toBe('stale');
+    expect(invalidationText(state)).toContain('attachment drift');
+  });
+
+  it('persists stale instead of replaying when a sealed attachment is removed', async () => {
+    const { fixture, deps, request } = await finalizeRoundOneWithAttachment();
+    await rm(path.join(roundDir(fixture.root, 1), 'attachments', 'shot.png'), { force: true });
+
+    await expect(finalizeUiRun(request, deps)).rejects.toMatchObject({
+      reasonCode: 'STALE',
+      exitCode: 2,
+    });
+
+    const state = await loadUiRunState({
+      repoRoot: fixture.root,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+    });
+    expect(state?.phase).toBe('stale');
+    expect(invalidationText(state)).toContain('attachment drift');
+  });
+
+  it('replays the packet of the requested round when receiptRefs carry several rounds', async () => {
+    const { fixture, digest, deps, request } = await finalizeRoundOneWithAttachment();
+    const secondAttachments = path.join(roundDir(fixture.root, 2), 'attachments');
+    await mkdir(secondAttachments, { recursive: true });
+    await writeFile(path.join(secondAttachments, 'shot.png'), 'screenshot-bytes', 'utf8');
+
+    const first = await finalizeUiRun(request, deps);
+    const sealedRun = await loadUiRunState({
+      repoRoot: fixture.root,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+    });
+    if (sealedRun === null) {
+      throw new Error('round 1 run state was not persisted');
+    }
+    await saveUiRunState({
+      repoRoot: fixture.root,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+      state: { ...sealedRun, phase: 'stage3' },
+      expectedRev: sealedRun.rev,
+      now: '2027-01-01T00:01:00.000Z',
+    });
+
+    const second = await finalizeUiRun({ ...request, round: 2 }, deps);
+    expect(second.phase).toBe('pending_verifier');
+    expect(second.packet?.sha256).not.toBe(first.packet?.sha256);
+    expect(second.packet?.document.round).toBe(2);
+
+    const replay = await finalizeUiRun({ ...request, round: 2 }, deps);
+    expect(replay.replayed).toBe(true);
+    expect(replay.target?.round).toBe(2);
+    expect(replay.packet?.sha256).toBe(second.packet?.sha256);
+    expect(replay.packet?.sha256).not.toBe(first.packet?.sha256);
+    expect(replay.packet?.document.attachments[0]?.sha256).toBe(digest);
   });
 
   it('re-verifies a sealed manifest with the real T08 integrity check', async () => {
