@@ -106,6 +106,11 @@ export function uiRunQuarantineMarkerPath(
   );
 }
 
+function encodeMarkerComponent(value: string): string {
+  // Length-prefix each component so boundary-delimited tokens can never alias.
+  return `${value.length}_${value}`;
+}
+
 export function uiOpQuarantineMarkerPath(
   repoRoot: string,
   stateDir: string,
@@ -113,9 +118,11 @@ export function uiOpQuarantineMarkerPath(
   runId: string,
   opId: string,
 ): string {
+  const safeRunId = assertSafeUiToken(runId, 'runId');
+  const safeOpId = assertSafeUiToken(opId, 'opId');
   return path.join(
     uiQuarantineDir(repoRoot, stateDir, scope),
-    `op--${assertSafeUiToken(runId, 'runId')}--${assertSafeUiToken(opId, 'opId')}.marker.json`,
+    `op--${encodeMarkerComponent(safeRunId)}-${encodeMarkerComponent(safeOpId)}.marker.json`,
   );
 }
 

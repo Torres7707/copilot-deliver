@@ -1,4 +1,5 @@
 import { parseSpecMarkdown, type AcceptanceCriterion } from '../core/spec-parser.js';
+import { blankHtmlComments, structuralLines } from './spec-validate-comments.js';
 
 export interface SpecValidationIssue {
   code: string;
@@ -335,7 +336,7 @@ const OUT_OF_SCOPE_HEADINGS: ReadonlySet<string> = new Set([
 ]);
 const FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
 const LIST_ITEM_PATTERN = /^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$/;
-const VISIBLE_TEXT_PATTERN = /[A-Za-z0-9\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const VISIBLE_TEXT_PATTERN = /[\p{L}\p{N}]/u;
 
 function normalizeUiHeading(heading: string): string {
   return heading
@@ -381,9 +382,8 @@ function extractUiSections(lines: string[]): UiSection[] {
 }
 
 function visibleBodyLines(body: string[]): string[] {
-  return body
+  return blankHtmlComments(body)
     .join('\n')
-    .replace(/<!--[\s\S]*?-->/g, '')
     .split('\n')
     .map((line) => {
       const trimmed = line.trim();
@@ -431,11 +431,12 @@ export function validateSpecDraft(
     };
   }
 
-  const lines = withoutBom.split(/\r?\n/);
+  const lines = blankHtmlComments(withoutBom.split(/\r?\n/));
   const issues: SpecValidationIssue[] = [];
 
-  const parsed = parseSpecMarkdown(withoutBom, options.sourcePath);
-  const hasTitle = lines.some((line) => {
+  const declarationLines = structuralLines(lines);
+  const parsed = parseSpecMarkdown(declarationLines.join('\n'), options.sourcePath);
+  const hasTitle = declarationLines.some((line) => {
     const match = HEADING_PATTERN.exec(line);
     return match !== null && (match[1] ?? '').length === 1 && (match[2] ?? '').trim().length > 0;
   });
@@ -443,8 +444,8 @@ export function validateSpecDraft(
     issues.push({ code: 'MISSING_TITLE', message: 'Spec must start with a non-empty H1 title.' });
   }
 
-  const declaredEmptyIds = collectAcDeclarationIssues(lines, issues);
-  collectModeIssues(lines, issues);
+  const declaredEmptyIds = collectAcDeclarationIssues(declarationLines, issues);
+  collectModeIssues(declarationLines, issues);
   collectCriteriaIssues(parsed.acceptanceCriteria, issues, declaredEmptyIds);
 
   const uiSections = extractUiSections(lines);

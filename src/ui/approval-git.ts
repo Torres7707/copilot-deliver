@@ -14,6 +14,7 @@ export interface GitBlob {
 
 export interface ApprovalGitClient {
   getWorktreeRoot(): Promise<string>;
+  getProjectPrefix?(): Promise<string>;
   resolveRef(ref: string): Promise<string | null>;
   refExists(ref: string): Promise<boolean>;
   resolveHead(): Promise<string>;
@@ -69,20 +70,25 @@ function assertSafeGitRef(ref: string): string {
 }
 
 export class SafeApprovalGitClient implements ApprovalGitClient {
-  private readonly root: string;
+  readonly #launchRoot: string;
+  #worktreeRoot: string | null;
+  #projectPrefix: string;
 
-  constructor(root: string) {
-    this.root = root;
+  constructor(cwd: string) {
+    this.#launchRoot = cwd;
+    this.#worktreeRoot = null;
+    this.#projectPrefix = '';
   }
 
-  private async runGit(
+  private async runGitRaw(
+    cwd: string,
     args: string[],
     allowNonZero = false,
   ): Promise<{ exitCode: number; stdout: string; stdoutBuffer: Buffer; stderr: string }> {
     try {
       const result = await execFileAsync(
         'git',
-        ['--no-replace-objects', '-C', this.root, '-c', 'core.hooksPath=/dev/null', ...args],
+        ['--no-replace-objects', '-C', cwd, '-c', 'core.hooksPath=/dev/null', ...args],
         {
           encoding: 'buffer',
           env: sanitizedEnv(),
@@ -113,8 +119,73 @@ export class SafeApprovalGitClient implements ApprovalGitClient {
     }
   }
 
+  private async runGit(
+    args: string[],
+    allowNonZero = false,
+  ): Promise<{ exitCode: number; stdout: string; stdoutBuffer: Buffer; stderr: string }> {
+    const cwd = await this.#gitCwd();
+    return this.runGitRaw(cwd, args, allowNonZero);
+  }
+
+  async #gitCwd(): Promise<string> {
+    await this.ensureProjectAnchors();
+    return this.#projectRootUsedForGit();
+  }
+
+  private async ensureProjectAnchors(): Promise<{ worktreeRoot: string; prefix: string }> {
+    if (this.#worktreeRoot !== null) {
+      return { worktreeRoot: this.#worktreeRoot, prefix: this.#projectPrefix };
+    }
+    const result = await this.runGitRaw(this.#launchRoot, ['rev-parse', '--show-toplevel']);
+    const top = result.stdout.trim();
+    if (top.length === 0) {
+      throw new UiProtocolError('Unable to resolve canonical worktree root', {
+        reasonCode: 'UNSAFE_PATH',
+        exitCode: 2,
+      });
+    }
+    const prefixResult = await this.runGitRaw(this.#launchRoot, ['rev-parse', '--show-prefix']);
+    const prefix = prefixResult.stdout.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+    if (
+      prefix.length > 0 &&
+      (prefix.startsWith('/') ||
+        prefix.includes('\\') ||
+        prefix.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))
+    ) {
+      throw new UiProtocolError(`Unsafe project prefix inside Git worktree: ${prefix}`, {
+        reasonCode: 'UNSAFE_PATH',
+        exitCode: 2,
+      });
+    }
+    this.#worktreeRoot = top;
+    this.#projectPrefix = prefix;
+    return { worktreeRoot: top, prefix };
+  }
+
+  /** Canonical project root relative to the Git worktree root ('' for the worktree itself). */
+  async getProjectPrefix(): Promise<string> {
+    return (await this.ensureProjectAnchors()).prefix;
+  }
+
+  /** Root the Git commands execute in; Git resolves repo-relative paths from here. */
+  async getLaunchRoot(): Promise<string> {
+    await this.ensureProjectAnchors();
+    return this.#projectRootUsedForGit();
+  }
+
+  #projectRootUsedForGit(): string {
+    const worktreeRoot = this.#worktreeRoot;
+    if (worktreeRoot === null) {
+      return this.#launchRoot;
+    }
+    if (this.#projectPrefix.length === 0) {
+      return worktreeRoot;
+    }
+    return `${worktreeRoot}/${this.#projectPrefix}`;
+  }
+
   async getWorktreeRoot(): Promise<string> {
-    const result = await this.runGit(['rev-parse', '--show-toplevel']);
+    const result = await this.runGitRaw(this.#launchRoot, ['rev-parse', '--show-toplevel']);
     const top = result.stdout.trim();
     if (top.length === 0) {
       throw new UiProtocolError('Unable to resolve canonical worktree root', {
@@ -193,7 +264,13 @@ export class SafeApprovalGitClient implements ApprovalGitClient {
         exitCode: 2,
       });
     }
-    const tree = await this.runGit(['ls-tree', '--full-tree', '-z', commitSha, '--', relPath]);
+    await this.ensureProjectAnchors();
+    const prefix = this.#projectPrefix;
+    const fullPath = prefix.length > 0 ? `${prefix}/${relPath}` : relPath;
+    // `ls-tree` interprets pathspecs relative to the launch directory even with `--full-tree`,
+    // so run it from the worktree root and match the full repo-relative path explicitly.
+    const gitCwd = this.#worktreeRoot ?? this.#launchRoot;
+    const tree = await this.runGitRaw(gitCwd, ['ls-tree', '--full-tree', '-z', commitSha, '--', fullPath]);
     const entry = tree.stdout.split('\0').find((line) => line.length > 0);
     if (entry === undefined) {
       return null;
@@ -205,7 +282,7 @@ export class SafeApprovalGitClient implements ApprovalGitClient {
     const mode = parts[0] ?? '';
     const type = parts[1] ?? '';
     const blobSha = parts[2] ?? '';
-    if (filePath !== relPath || !SHA_PATTERN.test(blobSha)) {
+    if (filePath !== fullPath || !SHA_PATTERN.test(blobSha)) {
       throw new UiProtocolError(`Unexpected tree entry for ${relPath}`, {
         reasonCode: 'UNSAFE_PATH',
         exitCode: 2,
@@ -218,7 +295,7 @@ export class SafeApprovalGitClient implements ApprovalGitClient {
         details: { relPath, mode, type },
       });
     }
-    const blob = await this.runGit(['cat-file', 'blob', blobSha]);
+    const blob = await this.runGitRaw(gitCwd, ['cat-file', 'blob', blobSha]);
     return { bytes: blob.stdoutBuffer, mode, blobSha };
   }
 }

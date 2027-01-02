@@ -19,7 +19,11 @@ import {
   makeUiResult,
   type UiEnvelope,
 } from '../../src/ui/protocol.js';
-import { uiOpFilePath, uiQuarantineDir } from '../../src/ui/scope.js';
+import {
+  uiOpFilePath,
+  uiOpQuarantineMarkerPath,
+  uiQuarantineDir,
+} from '../../src/ui/scope.js';
 import {
   UiOpRecordSchema,
   beginUiOp,
@@ -636,5 +640,122 @@ describe('ui op directory safety, links, and permissions', () => {
       expect((await loadUiRunState(ctx))?.rev).toBe(1);
     }
     expect((await loadUiOpRecord({ ...ctx, opId: 'op-1' }))?.status).toBe('pending');
+  });
+
+  it('rejects completeUiOp results with wrong identity or rev', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const ctx = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' };
+    await beginUiOp({ ...ctx, opId: 'op-1', action: 'stage0_verdict', inputHash, expectedRev: 1 });
+    const badResults = [
+      stepEnvelope(2, { opId: 'op-1', runId: 'run-99K' }),
+      stepEnvelope(2, { opId: 'op-1', scope: 's-ffffffffffffffff' }),
+      stepEnvelope(2, { opId: 'op-other' }),
+      stepEnvelope(3, { opId: 'op-1' }),
+    ];
+    for (const result of badResults) {
+      await expectUiError(
+        completeUiOp({ ...ctx, opId: 'op-1', inputHash, result, revAfter: 2 }),
+        'INVALID_STATE',
+        1,
+      );
+      expect((await loadUiOpRecord({ ...ctx, opId: 'op-1' }))?.status).toBe('pending');
+    }
+    await expectUiError(
+      reconcileUiOp({
+        ...ctx,
+        opId: 'op-1',
+        inputHash,
+        reconcile: async () => ({
+          outcome: 'applied',
+          result: stepEnvelope(3, { opId: 'op-1' }),
+          revAfter: 2,
+        }),
+      }),
+      'INVALID_STATE',
+      1,
+    );
+    expect((await loadUiOpRecord({ ...ctx, opId: 'op-1' }))?.status).toBe('pending');
+  });
+
+  it('rejects completed op records with mismatched result identity or rev on load and replay', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({ repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, seed: seed() });
+    const ctx = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-01J' };
+    await beginUiOp({ ...ctx, opId: 'op-1', action: 'stage0_verdict', inputHash, expectedRev: 1 });
+    const opPath = uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1');
+    const pending = JSON.parse(await readFile(opPath, 'utf8')) as Record<string, unknown>;
+    const badResults = [
+      stepEnvelope(2, { opId: 'op-1', runId: 'run-99K' }),
+      stepEnvelope(2, { opId: 'op-1', scope: 's-ffffffffffffffff' }),
+      stepEnvelope(2, { opId: 'op-other' }),
+      stepEnvelope(3, { opId: 'op-1' }),
+    ];
+    const markerPath = uiOpQuarantineMarkerPath(repo, STATE_DIR, SCOPE, 'run-01J', 'op-1');
+    for (const result of badResults) {
+      await writeFile(
+        opPath,
+        JSON.stringify({
+          ...pending,
+          status: 'completed',
+          result,
+          revAfter: 2,
+          updatedAt: '2027-01-01T00:00:20.000Z',
+        }),
+        'utf8',
+      );
+      await expectUiError(loadUiOpRecord({ ...ctx, opId: 'op-1' }), 'CORRUPT_RECORD', 1);
+      await expectUiError(loadUiOpRecord({ ...ctx, opId: 'op-1' }), 'QUARANTINED_RECORD', 1);
+      await expectUiError(
+        beginUiOp({ ...ctx, opId: 'op-1', action: 'stage0_verdict', inputHash, expectedRev: 2 }),
+        'QUARANTINED_RECORD',
+        1,
+      );
+      await rm(markerPath, { force: true });
+    }
+  });
+
+  it('keeps quarantine markers distinct for colliding run and op names', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed({ runId: 'run-a' }),
+    });
+    const runPath = uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-a', 'op-b--op-c');
+    const otherPath = uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-a--op-b', 'op-c');
+    await mkdir(path.dirname(runPath), { recursive: true });
+    await mkdir(path.dirname(otherPath), { recursive: true });
+    await writeFile(runPath, '{first broken', 'utf8');
+    await writeFile(otherPath, '{second broken', 'utf8');
+    await expectUiError(
+      loadUiOpRecord({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        scope: SCOPE,
+        runId: 'run-a',
+        opId: 'op-b--op-c',
+      }),
+      'CORRUPT_RECORD',
+      1,
+    );
+    const markerOne = uiOpQuarantineMarkerPath(repo, STATE_DIR, SCOPE, 'run-a', 'op-b--op-c');
+    const markerTwo = uiOpQuarantineMarkerPath(repo, STATE_DIR, SCOPE, 'run-a--op-b', 'op-c');
+    expect(markerOne).not.toBe(markerTwo);
+    await expectUiError(
+      loadUiOpRecord({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        scope: SCOPE,
+        runId: 'run-a--op-b',
+        opId: 'op-c',
+      }),
+      'CORRUPT_RECORD',
+      1,
+    );
+    const quarantine = await readdir(uiQuarantineDir(repo, STATE_DIR, SCOPE));
+    const markers = quarantine.filter((name) => name.endsWith('.marker.json'));
+    expect(markers.length).toBeGreaterThanOrEqual(2);
   });
 });

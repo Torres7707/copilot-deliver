@@ -105,6 +105,21 @@ export interface CandidateContext {
   expectedSpecPath: string | undefined;
   mappingIndex: MappingIndex;
   ac: EvidenceSpecAc;
+  groupDeclaresAc?: boolean;
+}
+
+export interface AttemptIdentityGroup {
+  key: string;
+  identityKey?: string;
+  entries: PlaywrightReporterTestEntry[];
+  mapping?: EvidenceTestBindingMetadata;
+  mappingConflictAcIds?: string[];
+}
+
+export interface AttemptGrouping {
+  groups: AttemptIdentityGroup[];
+  mappingConflicts: Map<string, Set<string>>;
+  ambiguousKeys: Set<string>;
 }
 
 export interface MappingIndex {

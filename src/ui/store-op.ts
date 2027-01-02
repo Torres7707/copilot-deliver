@@ -1,4 +1,5 @@
 import { readdir } from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   UI_PROTOCOL_VERSION,
@@ -11,6 +12,7 @@ import {
 import {
   assertSafeUiToken,
   uiOpFilePath,
+  uiQuarantineDir,
   uiRunOpsDir,
 } from './scope.js';
 import {
@@ -19,6 +21,7 @@ import {
   removeFileIfExists,
   resolveSafeDirPath,
 } from './store-atomic.js';
+import { listQuarantineMarkers } from './store-quarantine.js';
 import {
   UiOpRecordSchema,
   loadUiOpRecord,
@@ -50,6 +53,38 @@ export type UiOpReconcileResult =
   | { kind: 'replay'; record: UiOpRecord }
   | { kind: 'recovered'; record: UiOpRecord }
   | { kind: 'not_applied' };
+
+function validateOpResultEnvelope(record: UiOpRecord, candidate: UiEnvelope): UiEnvelope {
+  const parsedResult = UiEnvelopeSchema.safeParse(candidate);
+  if (!parsedResult.success) {
+    throw new UiProtocolError('Invalid op result envelope', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: { issues: parsedResult.error.issues },
+    });
+  }
+  const result = parsedResult.data;
+  if (
+    result.runId !== record.runId ||
+    result.scope !== record.scope ||
+    result.opId !== record.opId ||
+    result.rev !== record.revBefore + 1
+  ) {
+    throw new UiProtocolError('Op result envelope does not match op identity or rev', {
+      reasonCode: 'INVALID_STATE',
+      exitCode: 1,
+      details: {
+        opId: record.opId,
+        expectedRev: record.revBefore + 1,
+        resultRunId: result.runId,
+        resultScope: result.scope,
+        resultOpId: result.opId,
+        resultRev: result.rev,
+      },
+    });
+  }
+  return result;
+}
 
 export async function beginUiOp(
   options: UiOpFileOptions & {
@@ -164,19 +199,12 @@ export async function completeUiOp(
   if (existing.status === 'completed') {
     return existing;
   }
-  const parsedResult = UiEnvelopeSchema.safeParse(options.result);
-  if (!parsedResult.success) {
-    throw new UiProtocolError('Invalid op result envelope', {
-      reasonCode: 'INVALID_STATE',
-      exitCode: 1,
-      details: { issues: parsedResult.error.issues },
-    });
-  }
+  const validatedResult = validateOpResultEnvelope(existing, options.result);
   const now = options.now ?? new Date().toISOString();
   const candidate = {
     ...existing,
     status: 'completed' as const,
-    result: parsedResult.data,
+    result: validatedResult,
     ...(options.revAfter !== undefined ? { revAfter: options.revAfter } : {}),
     updatedAt: now,
   };
@@ -248,34 +276,7 @@ export async function commitUiOpState(
     }
     return { state: run, record: existing };
   }
-  const parsedResult = UiEnvelopeSchema.safeParse(options.result);
-  if (!parsedResult.success) {
-    throw new UiProtocolError('Invalid op result envelope', {
-      reasonCode: 'INVALID_STATE',
-      exitCode: 1,
-      details: { issues: parsedResult.error.issues },
-    });
-  }
-  const result = parsedResult.data;
-  if (
-    result.runId !== options.runId ||
-    result.scope !== options.scope ||
-    result.opId !== options.opId ||
-    result.rev !== options.expectedRev + 1
-  ) {
-    throw new UiProtocolError('Op result envelope does not match op identity or rev', {
-      reasonCode: 'INVALID_STATE',
-      exitCode: 1,
-      details: {
-        opId: options.opId,
-        expectedRev: options.expectedRev + 1,
-        resultRunId: result.runId,
-        resultScope: result.scope,
-        resultOpId: result.opId,
-        resultRev: result.rev,
-      },
-    });
-  }
+  validateOpResultEnvelope(existing, options.result);
   const state = await saveUiRunState({
     ...options,
     state: options.nextState,
@@ -354,7 +355,29 @@ export async function reconcileUiOp(
   return { kind: 'recovered', record };
 }
 
+async function assertNoQuarantinedOps(options: UiOpStoreOptions): Promise<void> {
+  const quarantineDir = uiQuarantineDir(options.repoRoot, options.stateDir, options.scope);
+  const markers = await listQuarantineMarkers(quarantineDir, { rootDir: options.repoRoot });
+  const prefix = `op--${options.runId.length}_${options.runId}-`;
+  const runMarkers = markers.filter((marker) => {
+    const name = path.basename(marker.markerPath);
+    return name.startsWith(prefix);
+  });
+  if (runMarkers.length > 0) {
+    throw new UiProtocolError(`Run ${options.runId} has quarantined op records`, {
+      reasonCode: 'QUARANTINED_RECORD',
+      exitCode: 1,
+      details: {
+        runId: options.runId,
+        scope: options.scope,
+        markers: runMarkers,
+      },
+    });
+  }
+}
+
 export async function listUiOps(options: UiOpStoreOptions): Promise<UiOpRecord[]> {
+  await assertNoQuarantinedOps(options);
   const opsDir = uiRunOpsDir(
     options.repoRoot,
     options.stateDir,

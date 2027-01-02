@@ -216,7 +216,7 @@ function buildEnvelope(params: {
     choices: [
       {
         id: 'c1',
-        label: `approve spec ${params.challenge} (only via trusted channel if enabled)`,
+        label: `show trusted read-only adopt options for ${params.challenge} (draft cannot become approval)`,
       },
     ],
     facts: {

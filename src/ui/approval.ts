@@ -89,6 +89,11 @@ export async function resolveUiApproval(
       details: { root, canonicalCwd },
     });
   }
+  const projectRoot = await resolveProjectRoot({
+    gitClient,
+    root,
+    canonicalCwd,
+  });
   const headSha = await gitClient.resolveHead();
   const policyReader = deps.policyReader ?? verifyFixedExternalPolicy;
   const verified = await policyReader(options.worktreeKey);
@@ -112,7 +117,7 @@ export async function resolveUiApproval(
     });
     const candidates = await buildTrustedCandidates({
       gitClient,
-      root,
+      projectRoot,
       baseSha,
       specPath: options.specPath,
     });
@@ -120,7 +125,71 @@ export async function resolveUiApproval(
   }
 
   // Only after the fixed policy location is confirmed absent may legacy explicit apply.
-  const { baseSha, config } = await resolveLegacyBaseline({ gitClient, root, headSha });
-  const candidates = await buildLegacyCandidate({ root, specPath: options.specPath });
+  const { baseSha, config } = await resolveLegacyBaseline({
+    gitClient,
+    projectRoot,
+    headSha,
+  });
+  const candidates = await buildLegacyCandidate({ projectRoot, specPath: options.specPath });
   return { baseSha, policyDigest: LEGACY_POLICY_DIGEST, config, candidates };
+}
+
+async function resolveProjectRoot(options: {
+  gitClient: ApprovalGitClient;
+  root: string;
+  canonicalCwd: string;
+}): Promise<string> {
+  let prefix: string | undefined;
+  try {
+    prefix = await options.gitClient.getProjectPrefix?.();
+  } catch {
+    throw new UiProtocolError('Unable to resolve the project root inside the Git worktree', {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+    });
+  }
+  if (typeof prefix !== 'string') {
+    throw new UiProtocolError('Git client cannot resolve a project root prefix', {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+    });
+  }
+  if (
+    prefix.length > 0 &&
+    (prefix.startsWith('/') ||
+      prefix.includes('\\') ||
+      prefix.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))
+  ) {
+    throw new UiProtocolError(`Unsafe project prefix inside Git worktree: ${prefix}`, {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+    });
+  }
+  let projectRoot: string;
+  try {
+    projectRoot = await realpath(path.join(options.root, prefix));
+  } catch (err) {
+    throw new UiProtocolError('Unable to canonicalize the project root', {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      cause: err,
+    });
+  }
+  const fromRoot = path.relative(options.root, projectRoot);
+  if (fromRoot === '..' || fromRoot.startsWith(`..${path.sep}`) || path.isAbsolute(fromRoot)) {
+    throw new UiProtocolError('Project root resolves outside the Git worktree root', {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { root: options.root, projectRoot },
+    });
+  }
+  const fromProject = path.relative(projectRoot, options.canonicalCwd);
+  if (fromProject === '..' || fromProject.startsWith(`..${path.sep}`) || path.isAbsolute(fromProject)) {
+    throw new UiProtocolError('cwd resolves outside the project root inside the Git worktree', {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { projectRoot, canonicalCwd: options.canonicalCwd },
+    });
+  }
+  return projectRoot;
 }

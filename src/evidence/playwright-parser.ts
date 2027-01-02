@@ -127,10 +127,13 @@ export function parsePlaywrightReportDocument(
       typeof configRec?.rootDir === 'string' && configRec.rootDir.length > 0
         ? configRec.rootDir
         : process.cwd();
-    const projectsRaw = Array.isArray(configRec?.projects)
-      ? (configRec.projects as PlaywrightProjectLike[])
+    const projectsRaw: unknown[] = Array.isArray(configRec?.projects)
+      ? configRec.projects
       : [];
-    const projectViewports = buildProjectViewportMap({ rootDir, projects: projectsRaw });
+    const projectViewports = buildProjectViewportMap({
+      rootDir,
+      projects: projectsRaw as PlaywrightProjectLike[],
+    });
     const tests: PlaywrightReporterTestEntry[] = [];
     collectBuiltInSuiteTests(rec.suites, [], undefined, tests, {
       rootDir,

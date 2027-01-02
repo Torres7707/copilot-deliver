@@ -197,6 +197,9 @@ async function writeV2Report(options: ReportOptions): Promise<void> {
         { name: 'mobile', use: { viewport: { width: 390, height: 844 } } },
       ],
     });
+    await mkdir(path.join(cwd, 'axe'), { recursive: true });
+    await writeFile(path.join(cwd, 'axe', 'case-ac2-desktop.json'), '{"violations":[]}', 'utf8');
+    await writeFile(path.join(cwd, 'axe', 'case-ac2-mobile.json'), '{"violations":[]}', 'utf8');
     const specs: Array<{
       projectName: string;
       viewport: string;
@@ -245,11 +248,15 @@ async function writeV2Report(options: ReportOptions): Promise<void> {
         ...(options.includeAxe === false
           ? []
           : [
-              {
-                name: `${spec.projectName}-axe`,
-                contentType: 'application/json',
-                body: Buffer.from(JSON.stringify({ violations: [] }), 'utf8'),
-              },
+              (() => {
+                const axePath = path.join(cwd, 'axe', `${spec.caseId}.json`);
+                return {
+                  name: `${spec.projectName}-axe`,
+                  contentType: 'application/json',
+                  path: path.relative(cwd, axePath),
+                  body: Buffer.from(JSON.stringify({ violations: [] }), 'utf8'),
+                };
+              })(),
             ]),
       ];
       reporter.onTestEnd(
@@ -642,16 +649,17 @@ describe('T08 strict UI evidence and pre-execution isolation', () => {
     const staleFixture = await createProject();
     const staleRound = await isolateAndWrite(staleFixture, {
       reportOverrides: (raw) => {
-        raw.generatedAt = '2027-01-01T09:00:00.000Z';
+        raw.startedAt = '2027-01-01T09:00:00.000Z';
+        raw.generatedAt = '2027-01-01T09:30:00.000Z';
       },
     });
-    const staleBuilt = await archiveStrictEvidenceRound({
-      ...staleFixture.expectation,
-      reportPath: staleRound.reportPath,
-      roundDir: staleRound.isolation.paths.roundDir,
-    });
-    expect(staleBuilt.ok).toBe(false);
-    expect(staleBuilt.reasonCodes).toEqual(expect.arrayContaining(['STALE_REPORT_TIME']));
+    await expect(
+      archiveStrictEvidenceRound({
+        ...staleFixture.expectation,
+        reportPath: staleRound.reportPath,
+        roundDir: staleRound.isolation.paths.roundDir,
+      }),
+    ).rejects.toThrow(/startedAt >= roundStartedAt/i);
 
     const forgedFixture = await createProject();
     const forgedRound = await isolateAndWrite(forgedFixture, {
@@ -674,13 +682,16 @@ describe('T08 strict UI evidence and pre-execution isolation', () => {
         // Axe violations are injected after the v2 report is produced, before sealing.
       },
     });
-    const axeRaw = JSON.parse(await readFile(axeRound.reportPath, 'utf8')) as {
-      tests: Array<{ axe: Array<{ name: string; violationCount: number }> }>;
-    };
-    for (const test of axeRaw.tests) {
-      test.axe = [{ name: 'axe-desktop', violationCount: 1 }];
-    }
-    await writeFile(axeRound.reportPath, `${JSON.stringify(axeRaw, null, 2)}\n`, 'utf8');
+    await writeFile(
+      path.join(axeFixture.dir, 'axe', 'case-ac2-desktop.json'),
+      JSON.stringify({ violations: [{ id: 'color-contrast' }] }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(axeFixture.dir, 'axe', 'case-ac2-mobile.json'),
+      JSON.stringify({ violations: [] }),
+      'utf8',
+    );
     const axeBuilt = await archiveStrictEvidenceRound({
       ...axeFixture.expectation,
       reportPath: axeRound.reportPath,

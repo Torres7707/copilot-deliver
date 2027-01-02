@@ -19,6 +19,8 @@ import { parsePlaywrightReportDocument } from '../evidence/playwright-parser.js'
 import { assertFreshReportPath, deriveRoundDir } from './evidence-archive.js';
 import { bindEvidenceReport, type EvidenceTestBindingMetadata } from './bindings.js';
 import { evaluateStrictEntries } from './evidence-evaluate.js';
+import { failedCheck, stableStringify } from './evidence-check-helpers.js';
+import { sealedAttachmentIndex } from './evidence-index.js';
 
 export interface StrictEvidenceExpectation {
   cwd?: string;
@@ -31,7 +33,8 @@ export interface StrictEvidenceExpectation {
   baseSha?: string;
   treeSha?: string;
   configSha256?: string;
-  roundStartedAt?: string;
+  /** Required by the strict path: the report startedAt must be >= roundStartedAt. */
+  roundStartedAt: string;
   viewports?: readonly string[];
   requireAxe?: boolean;
   bindings?: readonly EvidenceTestBindingMetadata[];
@@ -62,19 +65,6 @@ export interface VerifyStrictEvidenceInput {
   expectedRound?: number;
   expectedSpecSha256?: string;
   git?: GitClient;
-}
-
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
-  }
-  if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, item]) => item !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
 }
 
 async function readCommittedBytes(
@@ -163,6 +153,26 @@ export async function archiveStrictEvidenceRound(
     JSON.parse(rawBytes.toString('utf8')) as unknown,
     reportPath,
   );
+  if (
+    typeof input.roundStartedAt !== 'string' ||
+    !Number.isFinite(Date.parse(input.roundStartedAt))
+  ) {
+    throw new ConfigError('Strict evidence requires a valid roundStartedAt timestamp');
+  }
+  const reportStarted = report.metadata.startedAt;
+  const reportGenerated = report.metadata.generatedAt;
+  if (
+    reportStarted === undefined ||
+    reportGenerated === undefined ||
+    !Number.isFinite(Date.parse(reportStarted)) ||
+    !Number.isFinite(Date.parse(reportGenerated)) ||
+    Date.parse(reportStarted) < Date.parse(input.roundStartedAt) ||
+    Date.parse(reportGenerated) < Date.parse(reportStarted)
+  ) {
+    throw new ConfigError(
+      'Strict evidence requires a fresh report with startedAt >= roundStartedAt and generatedAt >= startedAt',
+    );
+  }
   const viewports = [...(input.viewports ?? config.evidence.viewports)];
   const requireAxe = input.requireAxe ?? config.evidence.requireAxe;
   const binding = bindEvidenceReport({
@@ -177,7 +187,7 @@ export async function archiveStrictEvidenceRound(
       ...(input.baseSha !== undefined ? { baseSha: input.baseSha } : {}),
       ...(input.treeSha !== undefined ? { treeSha: input.treeSha } : {}),
       ...(configSha256 !== undefined ? { configSha256 } : {}),
-      ...(input.roundStartedAt !== undefined ? { roundStartedAt: input.roundStartedAt } : {}),
+      roundStartedAt: input.roundStartedAt,
       requiredViewports: viewports,
       ...(input.bindings !== undefined ? { bindings: input.bindings } : {}),
     },
@@ -215,8 +225,8 @@ export async function archiveStrictEvidenceRound(
     ...(input.baseSha !== undefined ? { baseSha: input.baseSha } : {}),
     ...(input.treeSha !== undefined ? { treeSha: input.treeSha } : {}),
     ...(configSha256 !== undefined ? { configSha256 } : {}),
-    ...(input.roundStartedAt !== undefined ? { roundStartedAt: input.roundStartedAt } : {}),
-    generatedAt: report.metadata.generatedAt ?? new Date().toISOString(),
+    roundStartedAt: input.roundStartedAt,
+    generatedAt: reportGenerated,
     viewports,
     requireAxe,
     rawReport: {
@@ -248,23 +258,6 @@ export async function archiveStrictEvidenceRound(
     manifest,
     rawReportSha256,
     roundDir,
-  };
-}
-
-function failedCheck(
-  manifestPath: string,
-  reasonCodes: StrictEvidenceReasonCode[],
-  mismatches: string[],
-): StrictEvidenceCheckResult {
-  return {
-    ok: false,
-    degraded: reasonCodes.includes('LEGACY_MANIFEST'),
-    reasonCodes,
-    mismatches,
-    manifestPath,
-    commitMatches: false,
-    specMatches: false,
-    rawReportMatches: false,
   };
 }
 
@@ -452,6 +445,10 @@ export async function verifyStrictEvidenceRound(
     reportPath,
     reportDir: path.dirname(reportPath),
     binding,
+    ...(manifest.roundStartedAt !== undefined
+      ? { roundStartedAt: manifest.roundStartedAt }
+      : {}),
+    sealed: sealedAttachmentIndex(manifest.entries),
     config,
     viewports: config.evidence.viewports,
     requireAxe: config.evidence.requireAxe,
