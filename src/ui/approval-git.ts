@@ -6,6 +6,12 @@ const execFileAsync = promisify(execFile);
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REGULAR_BLOB_MODES = new Set(['100644', '100755']);
 
+export interface TreeGitEntry {
+  mode: string;
+  sha: string;
+  path: string;
+}
+
 export interface GitBlob {
   bytes: Buffer;
   mode: string;
@@ -20,6 +26,7 @@ export interface ApprovalGitClient {
   resolveHead(): Promise<string>;
   isAncestor(baseSha: string, headSha: string): Promise<boolean>;
   readBlobAtCommit(commitSha: string, relPath: string): Promise<GitBlob | null>;
+  listTreeAtCommit?(commitSha: string): Promise<TreeGitEntry[]>;
 }
 
 function sanitizedEnv(): NodeJS.ProcessEnv {
@@ -248,6 +255,28 @@ export class SafeApprovalGitClient implements ApprovalGitClient {
       exitCode: 2,
       details: { baseSha, headSha, stderr: result.stderr.trim() },
     });
+  }
+
+  async listTreeAtCommit(commitSha: string): Promise<TreeGitEntry[]> {
+    assertCommitSha(commitSha, 'commitSha');
+    const result = await this.runGit(['ls-tree', '-r', '-z', commitSha]);
+    const entries: TreeGitEntry[] = [];
+    for (const record of result.stdout.split('\0')) {
+      if (record.length === 0) {
+        continue;
+      }
+      const tab = record.indexOf('\t');
+      if (tab < 0) {
+        continue;
+      }
+      const meta = record.slice(0, tab).split(' ');
+      const filePath = record.slice(tab + 1);
+      if (meta.length < 3 || meta[0] === undefined || meta[1] === undefined || meta[2] === undefined || filePath.length === 0) {
+        continue;
+      }
+      entries.push({ mode: meta[0], sha: meta[2], path: filePath });
+    }
+    return entries;
   }
 
   async readBlobAtCommit(commitSha: string, relPath: string): Promise<GitBlob | null> {
