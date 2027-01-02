@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ExecGitClient, type GitClient } from '../core/git.js';
 import { parseSpecMarkdown } from '../core/spec-parser.js';
-import { isContainedWithinRoot } from '../evidence/helpers.js';
 import {
   StrictEvidenceManifestSchema,
   type StrictEvidenceManifest,
@@ -145,123 +143,6 @@ async function readCommittedSpec(
   specPath: string,
 ): Promise<string | null> {
   return git.getFileAtRef(cwd, commit, specPath);
-}
-
-export interface StagedUiReport {
-  /** The report path to archive; the staged copy when attachments were normalized. */
-  reportPath: string;
-  /** Number of attachment entries rewritten to staged copies. */
-  rewritten: number;
-  /** Removes any staging directory; safe to call after the archive has consumed it. */
-  cleanup: () => Promise<void>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-const PLAYWRIGHT_OUTPUT_SEGMENTS = new Set(['test-results', 'playwright-report']);
-const STAGE_PREFIX = '.copilot-deliver-attachment-stage-';
-
-async function resolvePlaywrightOutputSource(
-  rawPath: string,
-  cwd: string,
-  reportPath: string,
-  realRoot: string,
-): Promise<string | undefined> {
-  const candidates = path.isAbsolute(rawPath)
-    ? [rawPath]
-    : [path.resolve(cwd, rawPath), path.resolve(path.dirname(reportPath), rawPath)];
-  for (const candidate of candidates) {
-    if (!isContainedWithinRoot(realRoot, candidate)) continue;
-    const info = await lstat(candidate).catch(() => null);
-    if (info === null || !info.isFile() || info.isSymbolicLink()) continue;
-    const realTarget = await realpath(candidate).catch(() => null);
-    if (realTarget === null || !isContainedWithinRoot(realRoot, realTarget)) continue;
-    const relative = path.relative(realRoot, realTarget).split(path.sep);
-    if (relative.length < 2 || !PLAYWRIGHT_OUTPUT_SEGMENTS.has(relative[0] ?? '')) continue;
-    return realTarget;
-  }
-  return undefined;
-}
-
-/**
- * Playwright keeps default attachment copies under `test-results/`, which the strict archive
- * refuses as an attachment source. Before archiving the production round snapshots the fresh
- * output files into a temporary repo-root directory and rewrites a copy of the report to point
- * at them; the trusted command's original report file stays untouched.
- */
-export async function stageUiReportAttachments(input: {
-  cwd: string;
-  reportPath: string;
-}): Promise<StagedUiReport> {
-  const cwd = path.resolve(input.cwd);
-  const realRoot = await realpath(cwd).catch(() => cwd);
-  const noop: StagedUiReport = { reportPath: input.reportPath, rewritten: 0, cleanup: async () => {} };
-  let report: unknown;
-  try {
-    report = JSON.parse(await readFile(input.reportPath, 'utf8')) as unknown;
-  } catch {
-    return noop;
-  }
-  if (!isRecord(report) || !Array.isArray(report.tests)) {
-    return noop;
-  }
-  let stagingDir: string | undefined;
-  const stagedPaths = new Map<string, string>();
-  const stage = async (rawPath: string): Promise<string | undefined> => {
-    const cached = stagedPaths.get(rawPath);
-    if (cached !== undefined) return cached;
-    const source = await resolvePlaywrightOutputSource(rawPath, cwd, input.reportPath, realRoot);
-    if (source === undefined) return undefined;
-    if (stagingDir === undefined) {
-      stagingDir = await mkdtemp(path.join(realRoot, STAGE_PREFIX));
-    }
-    const bytes = await readFile(source);
-    const digest = createHash('sha256').update(bytes).digest('hex');
-    const safeName = path.basename(source).replace(/[^A-Za-z0-9._-]/g, '_');
-    const dest = path.join(stagingDir, `${stagedPaths.size}-${digest.slice(0, 16)}-${safeName}`);
-    await writeFile(dest, bytes, { flag: 'wx' });
-    stagedPaths.set(rawPath, dest);
-    return dest;
-  };
-
-  let rewritten = 0;
-  try {
-    for (const test of report.tests) {
-      if (!isRecord(test)) continue;
-      for (const key of ['images', 'axe'] as const) {
-        const list = test[key];
-        if (!Array.isArray(list)) continue;
-        for (const item of list) {
-          if (!isRecord(item) || typeof item.path !== 'string') continue;
-          const staged = await stage(item.path);
-          if (staged !== undefined) {
-            item.path = staged;
-            rewritten += 1;
-          }
-        }
-      }
-    }
-    if (rewritten === 0 || stagingDir === undefined) {
-      return noop;
-    }
-    const stagedReportPath = path.join(stagingDir, 'playwright-raw.json');
-    await writeFile(stagedReportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
-    const dirToRemove = stagingDir;
-    return {
-      reportPath: stagedReportPath,
-      rewritten,
-      cleanup: async () => {
-        await rm(dirToRemove, { recursive: true, force: true, maxRetries: 2 });
-      },
-    };
-  } catch (err) {
-    if (stagingDir !== undefined) {
-      await rm(stagingDir, { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
-    }
-    throw err;
-  }
 }
 
 export interface UiDerivedResults {

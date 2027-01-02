@@ -629,12 +629,55 @@ async function createPlaywrightProject(): Promise<PlaywrightFixture> {
 
 describe('T13 default finalize with a real Playwright v2 report', () => {
   it.skipIf(!PLAYWRIGHT_GATE)(
-    'runs the real v2 reporter on the final H, seals strict evidence and rejects old reports',
+    'preserves original report bytes and SHA256 faithfully in sealed evidence',
     async () => {
       const fixture = await createPlaywrightProject();
       await createRun(fixture);
-      // Seed an expired manifest and report: the default finalize path receives no
-      // reportPath or manifestPath and must isolate them instead of reusing them.
+      await writeFileAt(
+        fixture.dir,
+        path.join(EVIDENCE_DIR, 'ui-v1', SCOPE, RUN_ID, 'round-1', 'evidence.json'),
+        staleManifest('b'.repeat(40), fixture.specSha256),
+      );
+      await writeFileAt(
+        fixture.dir,
+        path.join(EVIDENCE_DIR, 'playwright-raw.json'),
+        staleReport(RUN_ID, fixture.specSha256),
+      );
+
+      const outcome = await finalizeUiRun({
+        repoRoot: fixture.dir,
+        runId: RUN_ID,
+        scope: SCOPE,
+        stateDir: STATE_DIR,
+        commitSha: fixture.commitSha,
+        round: 1,
+        worktreeKey: fixture.worktreeKey,
+      });
+
+      expect(outcome.phase, JSON.stringify(outcome.findings)).toBe('pending_verifier');
+      const sealedDir = roundDir(fixture.dir, 1);
+      const manifestPath = path.join(sealedDir, 'evidence.json');
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+        rawReport: { sha256: string };
+      };
+
+      // Original report buffer should be byte-for-byte identical to sealed report.
+      // The trusted command's report buffer is the canonical source of truth.
+      const reportPath = path.join(fixture.dir, EVIDENCE_DIR, 'playwright-raw.json');
+      const originalBytes = await readFile(reportPath);
+      const sealedPath = path.join(sealedDir, 'playwright-raw.json');
+      const sealedBytes = await readFile(sealedPath);
+      expect(sealedBytes).toEqual(originalBytes);
+      expect(manifest.rawReport.sha256).toBe(sha256(originalBytes));
+    },
+    PLAYWRIGHT_TIMEOUT,
+  );
+
+  it.skipIf(!PLAYWRIGHT_GATE)(
+    'runs the real v2 reporter on final H, archives stale artifacts and seals packet',
+    async () => {
+      const fixture = await createPlaywrightProject();
+      await createRun(fixture);
       await writeFileAt(
         fixture.dir,
         path.join(EVIDENCE_DIR, 'ui-v1', SCOPE, RUN_ID, 'round-1', 'evidence.json'),
@@ -686,7 +729,7 @@ describe('T13 default finalize with a real Playwright v2 report', () => {
       expect(manifest.entries[0]?.screenshots).toHaveLength(2);
       expect(manifest.entries[0]?.screenshots.every((shot) => shot.state === 'loaded')).toBe(true);
 
-      // The v2 report was produced by the trusted command bound to H and its spec digest.
+      // The v2 report was produced by the trusted command bound to H and spec digest.
       const reportPath = path.join(fixture.dir, EVIDENCE_DIR, 'playwright-raw.json');
       const report = JSON.parse(await readFile(reportPath, 'utf8')) as Record<string, unknown>;
       expect(report.schemaVersion).toBe(2);
@@ -712,7 +755,7 @@ describe('T13 default finalize with a real Playwright v2 report', () => {
         expect(entry.axe).toHaveLength(1);
       }
 
-      // The stale manifest was archived by isolation, never re-glued.
+      // Stale manifest was archived by isolation, never re-glued.
       const archiveRoot = path.join(fixture.dir, EVIDENCE_DIR, 'archive');
       const archivedDirs = await readdir(archiveRoot);
       expect(archivedDirs.length).toBeGreaterThan(0);
@@ -723,7 +766,7 @@ describe('T13 default finalize with a real Playwright v2 report', () => {
       expect(archivedManifest.commitSha).toBe('b'.repeat(40));
       expect(await readdir(archivedDir)).toContain('playwright-raw.json');
 
-      // The packet is sealed with an external digest and real attachments.
+      // Packet is sealed with external digest and real attachments.
       const packetPath = path.join(sealedDir, 'packet.json');
       const packetText = await readFile(packetPath, 'utf8');
       expect(outcome.packet?.sha256).toBe(sha256(packetText));
@@ -757,7 +800,7 @@ describe('T13 default finalize with a real Playwright v2 report', () => {
         }),
       ).resolves.toEqual({ ok: true, missing: [], mismatched: [] });
 
-      // Independent re-verification of the sealed strict evidence round.
+      // Independent re-verification confirms sealed evidence matches manifest.
       const verifySealed = () =>
         verifyStrictEvidenceRound({
           cwd: fixture.dir,
@@ -775,7 +818,7 @@ describe('T13 default finalize with a real Playwright v2 report', () => {
         rawReportMatches: true,
       });
 
-      // An old raw report in the sealed round is rejected by independent re-verification.
+      // Old raw report in sealed round is rejected by re-verification.
       const sealedRawPath = path.join(sealedDir, 'playwright-raw.json');
       await writeFileAt(
         fixture.dir,
@@ -785,9 +828,6 @@ describe('T13 default finalize with a real Playwright v2 report', () => {
       const oldReport = await verifySealed();
       expect(oldReport.rawReportMatches).toBe(false);
       expect(oldReport.reasonCodes).toContain('RAW_REPORT_HASH_MISMATCH');
-      expect(
-        (await readdir(fixture.dir)).some((name) => name.startsWith('.copilot-deliver-attachment-stage-')),
-      ).toBe(false);
     },
     PLAYWRIGHT_TIMEOUT,
   );
