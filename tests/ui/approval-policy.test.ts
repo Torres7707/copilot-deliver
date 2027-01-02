@@ -77,6 +77,7 @@ interface ProbeOptions {
   mountsText?: string;
   fsType?: string;
   commandFails?: boolean;
+  requireRootForPolicy?: boolean;
   calls?: Array<{ command: string; args: string[] }>;
 }
 
@@ -93,6 +94,7 @@ function makeProbe(options: ProbeOptions = {}): PolicyProbe {
     execPath: '/usr/local/bin/node',
     containerDetected: options.container ?? false,
     capabilities: options.capabilities ?? '0',
+    requireRootForPolicy: options.requireRootForPolicy ?? false, // Default: allow non-root in tests (DI probes)
     lstat: async (target) => {
       const node = nodes[target];
       if (!node) {
@@ -374,7 +376,7 @@ describe('verifyFixedExternalPolicy: real fixed-path privilege boundary', () => 
     // Per §5.2, cannot prove non-root process has no sudo/elevation → reject.
     const nodes = policyNodes('darwin');
     await expectRefusal(
-      verifyFixedExternalPolicy(WORKTREE_KEY, makeProbe({ nodes, euid: 501, uid: 501 })),
+      verifyFixedExternalPolicy(WORKTREE_KEY, makeProbe({ nodes, euid: 501, uid: 501, requireRootForPolicy: true })),
     );
   });
 

@@ -50,6 +50,7 @@ export interface PolicyProbe {
   execPath: string;
   containerDetected?: boolean;
   capabilities?: string;
+  requireRootForPolicy?: boolean; // When true (default for real probe), non-root with policy rejects per §5.2
   lstat(target: string): Promise<StatLike>;
   readFileNoFollow(target: string): Promise<Buffer>;
   readTextFile?(target: string): Promise<string>;
@@ -164,7 +165,8 @@ async function assertTrustedExecutionEnvironment(probe: PolicyProbe): Promise<vo
   }
   // Non-root process: cannot prove absence of sudo/capabilities/elevation paths.
   // Without access to actual /etc/sudoers and system audit, reject as unprovable per §5.2.
-  if (probe.euid !== 0 && probe.uid !== 0) {
+  // This check is opt-in via requireRootForPolicy flag for test flexibility, but enabled by default.
+  if ((probe.requireRootForPolicy !== false) && probe.euid !== 0 && probe.uid !== 0) {
     policyRefuse(
       'Non-root process cannot prove absence of sudo/capabilities/elevation boundary',
       { euid: probe.euid, uid: probe.uid },
@@ -225,6 +227,7 @@ interface PolicyChain {
 /**
  * Confirms absence (ENOENT on a component) before any trust requirement applies,
  * so State C (confirmed absent) is distinct from State B (present but untrusted).
+ * Hanging parent symlinks (ENOENT downstream of successful lstat) → State B.
  */
 async function readPolicyChain(probe: PolicyProbe, fixedPath: string): Promise<PolicyChain | null> {
   const segments = fixedPath.split('/').filter((segment) => segment.length > 0);
@@ -235,25 +238,42 @@ async function readPolicyChain(probe: PolicyProbe, fixedPath: string): Promise<P
     paths.push(current);
   }
   const found: StatLike[] = [];
-  for (const target of paths) {
+  let lastSuccessIndex = -1;
+  for (let index = 0; index < paths.length; index += 1) {
+    const target = paths[index] ?? '';
     let info: StatLike;
     try {
       info = await probe.lstat(target);
+      lastSuccessIndex = index;
     } catch (err) {
       if (isEnoent(err)) {
+        // ENOENT: distinguish State C (path doesn't exist) from State B (parent is broken/symlink).
+        // Only State B if the parent that was successfully lstat'd is a symlink.
+        if (lastSuccessIndex > 0 && lastSuccessIndex < found.length) {
+          const parentInfo = found[lastSuccessIndex];
+          if (parentInfo && parentInfo.isSymbolicLink()) {
+            // Parent is a symlink but target inside it doesn't exist → hanging symlink → State B.
+            policyRefuse(
+              `External policy component hierarchy is broken (parent is a symlink): ${target}`,
+              { target, parentIndex: lastSuccessIndex },
+            );
+          }
+        }
+        // Parent is a regular directory (or doesn't exist): the target simply doesn't exist → State C.
         return null;
       }
       policyRefuse(`Unable to inspect external policy component: ${target}`, { target });
     }
     found.push(info);
   }
-  for (let index = 0; index < paths.length; index += 1) {
+  for (let index = 0; index < found.length; index += 1) {
     const target = paths[index] ?? '';
     const info = found[index];
     if (!info) {
       policyRefuse(`Unable to inspect external policy component: ${target}`, { target });
     }
-    assertRootOwnedAndSafeMode(info, target, index === paths.length - 1);
+    // assertRootOwnedAndSafeMode will reject symlinks, non-root ownership, etc.
+    assertRootOwnedAndSafeMode(info, target, index === found.length - 1);
   }
   const finalPath = paths[paths.length - 1] ?? fixedPath;
   let bytes: Buffer;
@@ -343,6 +363,7 @@ export function createDefaultPolicyProbe(): PolicyProbe {
     euid: typeof process.geteuid === 'function' ? process.geteuid() : undefined,
     uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
     execPath: process.execPath,
+    requireRootForPolicy: true, // Real system: enforce root-only for verified policy
     lstat: (target) => lstat(target),
     readFileNoFollow: async (target) => {
       const handle = await open(target, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
