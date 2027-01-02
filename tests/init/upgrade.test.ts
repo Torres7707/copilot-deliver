@@ -554,11 +554,12 @@ describe('T16 rollback safety', () => {
     });
   });
 
-  it('never fills a missing create content from disk (new file is still removed)', async () => {
+  it('fails closed on an incomplete create entry and leaves the file untouched', async () => {
     const cwd = await makeTempDir();
     const createdPath = '.github/skills/grill-spec/SKILL.md';
+    const existing = 'created content\n';
     await mkdir(path.dirname(path.join(cwd, createdPath)), { recursive: true });
-    await writeFile(path.join(cwd, createdPath), 'created content\n', 'utf8');
+    await writeFile(path.join(cwd, createdPath), existing, 'utf8');
     await mkdir(path.join(cwd, '.copilot-deliver'), { recursive: true });
     await writeFile(
       path.join(cwd, '.copilot-deliver', 'upgrade-rollback.json'),
@@ -569,18 +570,17 @@ describe('T16 rollback safety', () => {
       'utf8',
     );
 
-    const manifest = await loadRollbackManifest(cwd);
-    expect(manifest).toEqual([
-      { path: createdPath, action: 'create', reason: 'create' },
-    ]);
-    const outcome = await runRollback(cwd, { entries: manifest ?? [] });
-    expect(outcome).toEqual({
-      ok: true,
-      rolledBack: true,
-      reason: expect.any(String),
-      changedFiles: [createdPath],
+    expect(await loadRollbackManifest(cwd)).toBeNull();
+    const outcome = await runRollback(cwd, {
+      entries: [{ path: createdPath, action: 'create', reason: 'create' }],
     });
-    expect(await readExisting(createdPath, cwd)).toBeNull();
+    expect(outcome).toEqual({
+      ok: false,
+      rolledBack: false,
+      reason: expect.any(String),
+      changedFiles: [],
+    });
+    expect(await readExisting(createdPath, cwd)).toBe(existing);
   });
 
   it('runInit rollback requires confirmation and reports restored/removed paths', async () => {
@@ -658,6 +658,7 @@ describe('T16 rollback safety', () => {
           action: 'create',
           reason: 'forged symlink',
           afterContent: 'outside bytes\n',
+          afterSha256: createHash('sha256').update('outside bytes\n').digest('hex'),
         },
       ],
     });

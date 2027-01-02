@@ -5,25 +5,39 @@ import { detectProject } from './detect.js';
 import {
   isCustomManagedSkill,
   managedRegistryFiles,
-  neutralDetection,
   prepareFileAction,
   readExistingText,
   type FileAction,
 } from './flow-copy.js';
-import { checkUpgradeAssets, type UpgradeAssetIssue } from './flow-hazards.js';
 import {
-  normalizeManagedRelPath,
-  removeSafeFile,
-  resolveSafeTarget,
-  sha256Text,
-  writeSafeFile,
-} from './flow-safety.js';
+  checkUpgradeAssets,
+  isBlockingUpgradeHazard,
+  type UpgradeAssetIssue,
+} from './flow-hazards.js';
+import { resolveSafeTarget, sha256Text, writeSafeFile } from './flow-safety.js';
 import {
   UPGRADE_SOURCES_VERSION,
   VERIFY_SCRIPT_PATH,
   VSCODE_RECOMMENDED_SETTINGS_PATH,
   VSCODE_SETTINGS_PATH,
 } from './templates.js';
+import {
+  ROLLBACK_MANIFEST_REL,
+  loadRollbackManifest,
+  mergeRollbackEntries,
+  runRollback,
+  writeRollbackManifest,
+  type RollbackEntry,
+  type RollbackOutcome,
+} from './upgrade-rollback.js';
+
+export {
+  ROLLBACK_MANIFEST_REL,
+  loadRollbackManifest,
+  runRollback,
+  type RollbackEntry,
+  type RollbackOutcome,
+};
 
 export interface UpgradeOptions {
   cwd: string;
@@ -41,15 +55,8 @@ export interface UpgradePlan {
   actions: FileAction[];
   preservedCustomSkills: string[];
   warnings: string[];
-}
-
-export interface RollbackEntry {
-  path: string;
-  action: 'create' | 'update';
-  reason: string;
-  beforeContent?: string;
-  afterContent?: string;
-  afterSha256?: string;
+  /** Hazards that refuse apply even with `--yes`; empty for a clean plan. */
+  blockingHazards: UpgradeAssetIssue[];
 }
 
 export interface UpgradeResult {
@@ -61,209 +68,11 @@ export interface UpgradeResult {
   rollback: { entries: RollbackEntry[] } | null;
 }
 
-export interface RollbackOutcome {
-  ok: boolean;
-  rolledBack: boolean;
-  reason: string;
-  changedFiles: string[];
-}
-
-const ROLLBACK_MANIFEST_REL = path.join('.copilot-deliver', 'upgrade-rollback.json');
-
-function allowedRollbackPaths(): Set<string> {
-  const allowed = new Set<string>(
-    managedRegistryFiles(neutralDetection()).map((file) => file.path),
-  );
-  allowed.add(VSCODE_RECOMMENDED_SETTINGS_PATH);
-  return allowed;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Validates one manifest entry fail-closed; only managed paths are accepted. */
-function normalizeRollbackEntry(raw: unknown): RollbackEntry | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
-  const relPath = raw.path;
-  if (typeof relPath !== 'string' || normalizeManagedRelPath(relPath) === null) {
-    return null;
-  }
-  if (!allowedRollbackPaths().has(relPath)) {
-    return null;
-  }
-  const action = raw.action;
-  if (action !== 'create' && action !== 'update') {
-    return null;
-  }
-  const beforeContent =
-    typeof raw.beforeContent === 'string'
-      ? raw.beforeContent
-      : action === 'update' && typeof raw.content === 'string'
-        ? raw.content
-        : undefined;
-  const afterContent = typeof raw.afterContent === 'string' ? raw.afterContent : undefined;
-  const afterSha256 = typeof raw.afterSha256 === 'string' ? raw.afterSha256 : undefined;
-  if (action === 'update' && beforeContent === undefined) {
-    return null;
-  }
-  if (afterSha256 !== undefined && (afterContent === undefined || sha256Text(afterContent) !== afterSha256)) {
-    return null;
-  }
-  return {
-    path: relPath,
-    action,
-    reason: typeof raw.reason === 'string' ? raw.reason : '',
-    ...(beforeContent !== undefined ? { beforeContent } : {}),
-    ...(afterContent !== undefined ? { afterContent } : {}),
-    ...(afterSha256 !== undefined ? { afterSha256 } : {}),
-  };
-}
-
-/** Reads the manifest the previous upgrade wrote; corrupt or forged manifests are ignored. */
-export async function loadRollbackManifest(cwd: string): Promise<RollbackEntry[] | null> {
-  const base = path.resolve(cwd);
-  const target = await resolveSafeTarget(base, ROLLBACK_MANIFEST_REL);
-  if (!target.ok || !target.exists) {
-    return null;
-  }
-  let raw: string;
-  try {
-    raw = await readFile(target.absolutePath, 'utf8');
-  } catch {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
-      return null;
-    }
-    if (parsed.version !== undefined && parsed.version !== 1 && parsed.version !== 2) {
-      return null;
-    }
-    const entries: RollbackEntry[] = [];
-    for (const candidate of parsed.entries) {
-      const normalized = normalizeRollbackEntry(candidate);
-      if (normalized === null) {
-        return null;
-      }
-      entries.push(normalized);
-    }
-    return entries.length > 0 ? entries : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Public rollback entry point. Restores only managed files that still match the upgraded bytes;
- * files missing, modified after the upgrade, or reachable through a symlink are preserved.
- */
-export async function runRollback(
-  cwd: string,
-  record: { entries: RollbackEntry[] },
-): Promise<RollbackOutcome> {
-  const base = path.resolve(cwd);
-  if (!Array.isArray(record.entries) || record.entries.length === 0) {
-    return { ok: true, rolledBack: false, reason: 'No rollback entries to restore', changedFiles: [] };
-  }
-  const normalized: RollbackEntry[] = [];
-  for (const raw of record.entries) {
-    const entry = normalizeRollbackEntry(raw);
-    if (entry === null) {
-      return { ok: false, rolledBack: false, reason: 'Refusing invalid rollback manifest entry', changedFiles: [] };
-    }
-    normalized.push(entry);
-  }
-
-  let changed = false;
-  const changedFiles: string[] = [];
-  const conflicts: string[] = [];
-  for (const entry of normalized) {
-    const target = await resolveSafeTarget(base, entry.path);
-    if (!target.ok) {
-      conflicts.push(`${entry.path} (${target.reason})`);
-      continue;
-    }
-    if (!target.exists) {
-      if (entry.action === 'create') {
-        continue;
-      }
-      conflicts.push(`${entry.path} (missing)`);
-      continue;
-    }
-    let current: string;
-    try {
-      current = await readFile(target.absolutePath, 'utf8');
-    } catch {
-      conflicts.push(`${entry.path} (unreadable)`);
-      continue;
-    }
-    if (entry.action === 'create') {
-      if (entry.afterContent !== undefined && current !== entry.afterContent) {
-        conflicts.push(`${entry.path} (modified after upgrade)`);
-        continue;
-      }
-      const removed = await removeSafeFile(base, entry.path);
-      if (removed.removed) {
-        changed = true;
-        changedFiles.push(entry.path);
-      } else if (removed.reason !== undefined) {
-        conflicts.push(`${entry.path} (${removed.reason})`);
-      }
-      continue;
-    }
-    if (current === entry.beforeContent) {
-      continue;
-    }
-    if (entry.afterContent === undefined) {
-      conflicts.push(`${entry.path} (cannot verify unmodified)`);
-      continue;
-    }
-    if (current !== entry.afterContent) {
-      conflicts.push(`${entry.path} (modified after upgrade)`);
-      continue;
-    }
-    try {
-      await writeSafeFile(base, entry.path, entry.beforeContent as string);
-      changed = true;
-      changedFiles.push(entry.path);
-    } catch (err) {
-      conflicts.push(`${entry.path} (${err instanceof Error ? err.message : 'write refused'})`);
-    }
-  }
-
-  if (conflicts.length === 0) {
-    const manifest = await loadRollbackManifest(base);
-    if (manifest !== null) {
-      const covered = new Set(normalized.map((entry) => entry.path));
-      if (manifest.every((entry) => covered.has(entry.path))) {
-        await removeSafeFile(base, ROLLBACK_MANIFEST_REL);
-      }
-    }
-  }
-  if (conflicts.length > 0) {
-    return {
-      ok: false,
-      rolledBack: changed,
-      reason: `Preserved ${conflicts.length} file(s): ${conflicts.join('; ')}`,
-      changedFiles,
-    };
-  }
-  return {
-    ok: true,
-    rolledBack: changed,
-    reason: changed
-      ? `Rolled back ${normalized.length} file(s) to their previous state`
-      : 'No files needed rollback',
-    changedFiles,
-  };
-}
+/** Fields the plain-text preview needs; hazards are already rendered in `warnings`. */
+export type UpgradePreviewPlan = Omit<UpgradePlan, 'blockingHazards'>;
 
 /** Plain-text preview of the planned diff; safe to print in a terminal or a chat. */
-export function renderUpgradePreview(plan: UpgradePlan): string {
+export function renderUpgradePreview(plan: UpgradePreviewPlan): string {
   const lines: string[] = [
     'copilot-deliver upgrade preview (non-destructive; rollback always available)',
     `Sources: v0.1.2 -> v0.2.0 templates (registry v${UPGRADE_SOURCES_VERSION})`,
@@ -300,6 +109,7 @@ export async function planUpgrade(options: UpgradeOptions): Promise<UpgradePlan>
       actions: [],
       preservedCustomSkills: [],
       warnings: ['no package.json found; run init in a project directory first'],
+      blockingHazards: [],
     };
   }
 
@@ -309,6 +119,7 @@ export async function planUpgrade(options: UpgradeOptions): Promise<UpgradePlan>
   const preservedCustomSkills: string[] = [];
   const warnings: string[] = [...detection.warnings];
   const issues = await checkUpgradeAssets(cwd);
+  const blockingHazards = issues.filter(isBlockingUpgradeHazard);
 
   for (const file of files) {
     const existing = await readExistingText(path.join(cwd, file.path));
@@ -355,6 +166,7 @@ export async function planUpgrade(options: UpgradeOptions): Promise<UpgradePlan>
     actions,
     preservedCustomSkills,
     warnings,
+    blockingHazards,
   };
 }
 
@@ -377,43 +189,6 @@ export function findMigrationNotes(): string[] {
   ];
 }
 
-/** Rollback backups are written before any target file so an interrupted upgrade is recoverable. */
-async function writeRollbackManifest(cwd: string, entries: RollbackEntry[]): Promise<void> {
-  const manifest = {
-    version: 2,
-    sourcesVersion: UPGRADE_SOURCES_VERSION,
-    createdAt: new Date().toISOString(),
-    entries,
-  };
-  await writeSafeFile(cwd, ROLLBACK_MANIFEST_REL, `${JSON.stringify(manifest, null, 2)}\n`);
-}
-
-function mergeRollbackEntries(
-  previous: RollbackEntry[] | null,
-  planned: RollbackEntry[],
-): RollbackEntry[] {
-  const merged = new Map<string, RollbackEntry>();
-  for (const entry of previous ?? []) {
-    merged.set(entry.path, entry);
-  }
-  for (const entry of planned) {
-    const existing = merged.get(entry.path);
-    if (existing === undefined) {
-      merged.set(entry.path, entry);
-      continue;
-    }
-    merged.set(entry.path, {
-      path: entry.path,
-      action: existing.action,
-      reason: entry.reason,
-      ...(existing.beforeContent !== undefined ? { beforeContent: existing.beforeContent } : {}),
-      ...(entry.afterContent !== undefined ? { afterContent: entry.afterContent } : {}),
-      ...(entry.afterSha256 !== undefined ? { afterSha256: entry.afterSha256 } : {}),
-    });
-  }
-  return [...merged.values()];
-}
-
 export async function runUpgrade(options: UpgradeOptions): Promise<UpgradeResult> {
   // Re-plan against current disk so a stale preview cannot overwrite later user edits.
   const plan = await planUpgrade(options);
@@ -430,6 +205,9 @@ export async function runUpgrade(options: UpgradeOptions): Promise<UpgradeResult
       skippedFiles,
       rollback: null,
     };
+  }
+  if (plan.blockingHazards.length > 0) {
+    return { ok: false, dryRun: false, plan, writtenFiles: [], skippedFiles, rollback: null };
   }
 
   const writes = plan.actions.filter(
