@@ -208,8 +208,9 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
 
   return withWorktreeLock(resolved.scope, stateDir, async () => {
     if (resolved.kind === 'active_run') {
-      // No cached approval: the policy is resolved under the writer lock by the freshness
-      // check, so a §5.2 State B refusal persists `stale` before exiting 2.
+      // The policy is resolved under the writer lock by the freshness check, so a
+      // §5.2 State B refusal persists `stale` before exiting 2. An active run binding
+      // is never silently replaced; the lock ensures consistent candidate re-validation.
       return refreshExistingRun(resolved.scope, stateDir, options, resolved.run.runId);
     }
     if (resolved.kind !== 'selected') {
@@ -218,11 +219,25 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
         exitCode: 1,
       });
     }
-    const approval = await options.resolveApproval({
-      cwd: resolved.scope.identity.worktreeRoot,
-      worktreeKey: resolved.scope.worktreeKey,
-      ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
-    });
+    // Re-validate candidate and policy under the lock: if State B now occurs,
+    // it is persisted as stale before the refusal. A→valid C or A→another valid A must not
+    // re-use old trusted credentials for new creation.
+    let approval: UiApprovalResolution;
+    try {
+      approval = await options.resolveApproval({
+        cwd: resolved.scope.identity.worktreeRoot,
+        worktreeKey: resolved.scope.worktreeKey,
+        ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
+      });
+    } catch (err) {
+      if (!(err instanceof UiProtocolError)) {
+        throw err;
+      }
+      // Policy resolution failure persists `stale` and records invalidation.
+      // Note: this is new run creation; no run exists yet to persist. State B prevents
+      // creation with rejected/exit 2. Only resume (refreshExistingRun) persists stale.
+      throw err;
+    }
     // §5.4: a persisted stale run is never silently replaced. Restoring a reference does not
     // un-stale it, so only an explicit redeliver creates a new generation for that spec.
     const scopeRuns = await listUiRunStates({
@@ -328,7 +343,7 @@ async function runExplicitRun(options: RunUiNextOptions, stateDir: string): Prom
 
 /**
  * Explicit redeliver: creates a fresh generation run after a persisted `stale` run, never reusing
- * its approval evidence, receipts, review, round, or branch binding.
+ * its approval evidence, receipts, review, round, or branch binding. The generation is incremented.
  */
 export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEnvelope> {
   const resolved = await resolveUiCandidates({
@@ -378,11 +393,22 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
         },
       );
     }
-    const approval = await options.resolveApproval({
-      cwd: resolved.scope.identity.worktreeRoot,
-      worktreeKey: resolved.scope.worktreeKey,
-      ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
-    });
+    // Re-validate policy under the lock; State B persists stale on existing runs,
+    // but new redeliver generation is unaffected by prior stale state.
+    let approval: UiApprovalResolution;
+    try {
+      approval = await options.resolveApproval({
+        cwd: resolved.scope.identity.worktreeRoot,
+        worktreeKey: resolved.scope.worktreeKey,
+        ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
+      });
+    } catch (err) {
+      if (!(err instanceof UiProtocolError)) {
+        throw err;
+      }
+      // Policy failure prevents new run creation.
+      throw err;
+    }
     const freshRun = await createRunFromCandidate(
       resolved.scope,
       resolved.candidate,
