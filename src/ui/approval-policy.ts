@@ -50,7 +50,17 @@ export interface PolicyProbe {
   execPath: string;
   containerDetected?: boolean;
   capabilities?: string;
-  requireRootForPolicy?: boolean; // When true (default for real probe), non-root with policy rejects per §5.2
+  // Linux privilege isolation evidence (all required for non-root with policy):
+  // - linuxUid: uid field from /proc/self/status (proof of UID at read time)
+  // - linuxNoNewPrivs: NoNewPrivs=1 (prevents exec-based elevation)
+  // - linuxCapEff: effective capabilities bitmask (must be 0x0)
+  // - linuxCapPrm: permitted capabilities bitmask (must be 0x0)
+  // - linuxCapInh: inheritable capabilities bitmask (must be 0x0)
+  linuxUid?: string;
+  linuxNoNewPrivs?: string; // "1" if set
+  linuxCapEff?: string; // "0" if empty
+  linuxCapPrm?: string; // "0" if empty
+  linuxCapInh?: string; // "0" if empty
   lstat(target: string): Promise<StatLike>;
   readFileNoFollow(target: string): Promise<Buffer>;
   readTextFile?(target: string): Promise<string>;
@@ -163,14 +173,33 @@ async function assertTrustedExecutionEnvironment(probe: PolicyProbe): Promise<vo
       uid: probe.uid,
     });
   }
-  // Non-root process: cannot prove absence of sudo/capabilities/elevation paths.
-  // Without access to actual /etc/sudoers and system audit, reject as unprovable per §5.2.
-  // This check is opt-in via requireRootForPolicy flag for test flexibility, but enabled by default.
-  if ((probe.requireRootForPolicy !== false) && probe.euid !== 0 && probe.uid !== 0) {
-    policyRefuse(
-      'Non-root process cannot prove absence of sudo/capabilities/elevation boundary',
-      { euid: probe.euid, uid: probe.uid },
-    );
+  // Non-root process: validate real privilege isolation evidence per §5.2.
+  if (probe.euid !== 0 && probe.uid !== 0) {
+    if (probe.platform === 'linux') {
+      // On Linux, non-root is acceptable only with provable isolation: NoNewPrivs=1 + all-zero hex capabilities.
+      const capEffIsZero = probe.linuxCapEff ? /^0+$/.test(probe.linuxCapEff) : false;
+      const capPrmIsZero = probe.linuxCapPrm ? /^0+$/.test(probe.linuxCapPrm) : false;
+      const capInhIsZero = probe.linuxCapInh ? /^0+$/.test(probe.linuxCapInh) : false;
+      if (
+        !probe.linuxUid ||
+        probe.linuxUid === '0' ||
+        probe.linuxNoNewPrivs !== '1' ||
+        !capEffIsZero ||
+        !capPrmIsZero ||
+        !capInhIsZero
+      ) {
+        policyRefuse('Non-root Linux process lacks privilege isolation evidence', {
+          linuxUid: probe.linuxUid,
+          linuxNoNewPrivs: probe.linuxNoNewPrivs,
+          linuxCapEff: probe.linuxCapEff,
+          linuxCapPrm: probe.linuxCapPrm,
+          linuxCapInh: probe.linuxCapInh,
+        });
+      }
+    } else if (probe.platform === 'darwin') {
+      // On macOS, cannot verify privilege isolation at runtime; reject non-root conservatively.
+      policyRefuse('Non-root macOS process cannot prove absence of privilege elevation paths');
+    }
   }
   try {
     const execStat = await probe.lstat(probe.execPath);
@@ -227,7 +256,7 @@ interface PolicyChain {
 /**
  * Confirms absence (ENOENT on a component) before any trust requirement applies,
  * so State C (confirmed absent) is distinct from State B (present but untrusted).
- * Hanging parent symlinks (ENOENT downstream of successful lstat) → State B.
+ * Symlinks in path hierarchy → State B (immediately rejected, not ENOENT-dependent).
  */
 async function readPolicyChain(probe: PolicyProbe, fixedPath: string): Promise<PolicyChain | null> {
   const segments = fixedPath.split('/').filter((segment) => segment.length > 0);
@@ -238,31 +267,22 @@ async function readPolicyChain(probe: PolicyProbe, fixedPath: string): Promise<P
     paths.push(current);
   }
   const found: StatLike[] = [];
-  let lastSuccessIndex = -1;
   for (let index = 0; index < paths.length; index += 1) {
     const target = paths[index] ?? '';
     let info: StatLike;
     try {
       info = await probe.lstat(target);
-      lastSuccessIndex = index;
     } catch (err) {
       if (isEnoent(err)) {
-        // ENOENT: distinguish State C (path doesn't exist) from State B (parent is broken/symlink).
-        // Only State B if the parent that was successfully lstat'd is a symlink.
-        if (lastSuccessIndex > 0 && lastSuccessIndex < found.length) {
-          const parentInfo = found[lastSuccessIndex];
-          if (parentInfo && parentInfo.isSymbolicLink()) {
-            // Parent is a symlink but target inside it doesn't exist → hanging symlink → State B.
-            policyRefuse(
-              `External policy component hierarchy is broken (parent is a symlink): ${target}`,
-              { target, parentIndex: lastSuccessIndex },
-            );
-          }
-        }
-        // Parent is a regular directory (or doesn't exist): the target simply doesn't exist → State C.
+        // Path component doesn't exist → State C (confirmed absent).
         return null;
       }
       policyRefuse(`Unable to inspect external policy component: ${target}`, { target });
+    }
+    // Check for symlinks immediately: any symlink in path hierarchy is State B.
+    if (info.isSymbolicLink() && index < paths.length - 1) {
+      // Symlink in ancestor path (not the final file) → State B (invalid hierarchy).
+      policyRefuse(`External policy path contains symlink ancestor: ${target}`, { target });
     }
     found.push(info);
   }
@@ -335,8 +355,11 @@ export function parseExternalPolicy(
 
 export async function verifyFixedExternalPolicy(
   worktreeKey: string,
-  probe: PolicyProbe = createDefaultPolicyProbe(),
+  probe?: PolicyProbe,
 ): Promise<VerifiedExternalPolicy | null> {
+  if (!probe) {
+    probe = await createDefaultPolicyProbe();
+  }
   const fixedPath = fixedPathForPlatform(probe.platform);
   // State C: only lstat-confirmed absence returns null; environment trust is not
   // required to confirm that no policy exists (legacy explicit stays available).
@@ -356,14 +379,13 @@ export async function verifyFixedExternalPolicy(
   return { policy, digest, path: fixedPath };
 }
 
-export function createDefaultPolicyProbe(): PolicyProbe {
+export async function createDefaultPolicyProbe(): Promise<PolicyProbe> {
   const platform = process.platform;
-  return {
+  const probe: PolicyProbe = {
     platform,
     euid: typeof process.geteuid === 'function' ? process.geteuid() : undefined,
     uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
     execPath: process.execPath,
-    requireRootForPolicy: true, // Real system: enforce root-only for verified policy
     lstat: (target) => lstat(target),
     readFileNoFollow: async (target) => {
       const handle = await open(target, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
@@ -412,4 +434,35 @@ export function createDefaultPolicyProbe(): PolicyProbe {
       }
     },
   };
+
+  // Extract Linux privilege isolation evidence.
+  if (platform === 'linux' && probe.readTextFile) {
+    try {
+      const status = await probe.readTextFile('/proc/self/status');
+      // Uid: <real> <effective> <saved> <fs> — all 4 must be non-zero
+      const uidMatch = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(status);
+      const noNewPrivsMatch = /^NoNewPrivs:\s+(\d+)/m.exec(status);
+      // CapEff/CapPrm/CapInh are 16-digit hex strings; validate format
+      const capEffMatch = /^CapEff:\s+([0-9a-fA-F]{16})/m.exec(status);
+      const capPrmMatch = /^CapPrm:\s+([0-9a-fA-F]{16})/m.exec(status);
+      const capInhMatch = /^CapInh:\s+([0-9a-fA-F]{16})/m.exec(status);
+
+      if (uidMatch) {
+        // Parse all 4 UID fields; they must all be present and non-zero
+        const uids = [uidMatch[1], uidMatch[2], uidMatch[3], uidMatch[4]].map(Number);
+        if (uids.every((uid) => uid > 0)) {
+          probe.linuxUid = uidMatch[1]; // Real UID as a string
+        }
+      }
+      probe.linuxNoNewPrivs = noNewPrivsMatch?.[1] === '1' ? '1' : noNewPrivsMatch?.[1];
+      // Validate capability strings: all zeros is valid (e.g., 0000000000000000), non-zero rejects
+      probe.linuxCapEff = capEffMatch?.[1] ?? undefined;
+      probe.linuxCapPrm = capPrmMatch?.[1] ?? undefined;
+      probe.linuxCapInh = capInhMatch?.[1] ?? undefined;
+    } catch {
+      // If we can't read /proc/self/status, leave the fields undefined → will be rejected.
+    }
+  }
+
+  return probe;
 }
