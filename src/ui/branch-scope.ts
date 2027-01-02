@@ -1,8 +1,8 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { NodeCommandRunner, type CommandRunner } from '../core/exec.js';
-import { resolveWorktreeScope, computeScopeKey, type WorktreeScope } from './scope.js';
-import { loadUiRunState } from './store.js';
+import { resolveWorktreeScope, type WorktreeScope } from './scope.js';
+import { findRunAcrossGenerations } from './resolve-generations.js';
 import type { UiRunState } from './store.js';
 import type { EnsureUiDeliveryBranchOptions } from './branch-ops.js';
 
@@ -61,6 +61,7 @@ export interface OwnedRun {
   run: UiRunState;
   scopeId: string;
   branchRef: string;
+  generation: number;
 }
 
 async function listLocalBranchRefs(runner: CommandRunner, root: string): Promise<string[]> {
@@ -109,14 +110,20 @@ export async function findOwnedRun(options: {
   runId: string;
 }): Promise<OwnedRun | null> {
   const { runner, root, stateDir, scope, runId } = options;
-  const current = await loadUiRunState({
+  const current = await findRunAcrossGenerations({
     repoRoot: root,
     stateDir,
-    scope: scope.scope,
+    worktreeKey: scope.worktreeKey,
+    branchRef: scope.branchRef,
     runId,
-  }).catch(() => null);
+  });
   if (current) {
-    return { run: current, scopeId: scope.scope, branchRef: scope.branchRef };
+    return {
+      run: current.run,
+      scopeId: current.scope,
+      branchRef: scope.branchRef,
+      generation: current.generation,
+    };
   }
   const candidates = new Set<string>(['refs/heads/main', 'refs/heads/master']);
   for (const ref of await listLocalBranchRefs(runner, root)) {
@@ -128,28 +135,37 @@ export async function findOwnedRun(options: {
     if (!/^refs\/heads\/[^\s]+$/.test(branchRef)) {
       continue;
     }
-    const scopeId = computeScopeKey(scope.worktreeKey, branchRef, scope.generation);
-    const run = await loadUiRunState({
+    const match = await findRunAcrossGenerations({
       repoRoot: root,
       stateDir,
-      scope: scopeId,
+      worktreeKey: scope.worktreeKey,
+      branchRef,
       runId,
-    }).catch(() => null);
-    if (!run || !isOwnedByCurrentProject(scope.branchRef, branchRef, run)) {
+    });
+    if (!match || !isOwnedByCurrentProject(scope.branchRef, branchRef, match.run)) {
       continue;
     }
-    owned.push({ run, scopeId, branchRef });
+    owned.push({
+      run: match.run,
+      scopeId: match.scope,
+      branchRef,
+      generation: match.generation,
+    });
   }
   if (owned.length === 0) {
     return null;
   }
-  // Prefer the live binding for this branch, then any live binding, then live runs, then stale.
+  // Prefer the live binding for this branch, then any live binding, then live runs, then stale;
+  // break ties toward the highest generation for the same worktreeKey + branchRef.
   const score = (entry: OwnedRun): number => {
     const bindingMatch = entry.run.branchBinding?.branchRef === scope.branchRef ? 4 : 0;
     const live = entry.run.phase === 'stale' ? 0 : 2;
     const hasBinding = entry.run.branchBinding ? 1 : 0;
     return bindingMatch + live + hasBinding;
   };
-  owned.sort((left, right) => score(right) - score(left));
+  owned.sort((left, right) => {
+    const byScore = score(right) - score(left);
+    return byScore !== 0 ? byScore : right.generation - left.generation;
+  });
   return owned[0] ?? null;
 }

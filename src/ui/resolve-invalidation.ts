@@ -107,8 +107,14 @@ export async function checkUiRunInvalidation(
 ): Promise<UiInvalidationCheck> {
   const runner = options.commandRunner ?? new NodeCommandRunner();
   const scope =
-    options.scope ?? (await resolveWorktreeScope({ cwd: options.cwd, commandRunner: runner }));
+    options.scope ??
+    (await resolveWorktreeScope({
+      cwd: options.cwd,
+      ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
+      commandRunner: runner,
+    }));
   const root = scope.identity.worktreeRoot;
+  const projectRoot = scope.identity.projectRoot;
   const reasons: string[] = [];
 
   let currentBranchRef: string;
@@ -123,7 +129,7 @@ export async function checkUiRunInvalidation(
 
   let approval: UiApprovalResolution;
   try {
-    approval = await options.resolveApproval({ cwd: root, worktreeKey: scope.worktreeKey });
+    approval = await options.resolveApproval({ cwd: projectRoot, worktreeKey: scope.worktreeKey });
   } catch (err) {
     const detail = err instanceof UiProtocolError ? `${err.reasonCode}: ${err.message}` : String(err);
     return {
@@ -140,8 +146,13 @@ export async function checkUiRunInvalidation(
   if (approval.policyDigest !== options.run.policyDigest) {
     reasons.push('policy digest drift');
   }
-  const worktreeConfigRaw = await readSafeFile(path.join(root, DEFAULT_CONFIG_FILENAME));
-  const headConfigResult = await gitRun(runner, root, ['show', `HEAD:${DEFAULT_CONFIG_FILENAME}`]);
+  const worktreeConfigRaw = await readSafeFile(path.join(projectRoot, DEFAULT_CONFIG_FILENAME));
+  const projectRelative = path.relative(root, projectRoot).split(path.sep).join('/');
+  const repoConfigPath =
+    projectRelative.length > 0
+      ? `${projectRelative}/${DEFAULT_CONFIG_FILENAME}`
+      : DEFAULT_CONFIG_FILENAME;
+  const headConfigResult = await gitRun(runner, root, ['show', `HEAD:${repoConfigPath}`]);
   const headConfigRaw = headConfigResult.exitCode === 0 ? headConfigResult.stdout : null;
   if (worktreeConfigRaw !== headConfigRaw) {
     reasons.push('worktree/HEAD config mismatch');
@@ -188,7 +199,7 @@ export async function checkUiRunInvalidation(
   if (!specPath) {
     reasons.push('run specPath missing');
   } else {
-    const actualSha = await readSpecDigest(root, specPath);
+    const actualSha = await readSpecDigest(projectRoot, specPath);
     if (actualSha === null) {
       reasons.push('spec file unavailable or unsafe');
     } else if (

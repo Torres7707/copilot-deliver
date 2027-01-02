@@ -94,7 +94,11 @@ export function parseAnswerClarificationPayload(input: unknown): AnswerClarifica
     const summary = parsed.error.issues
       .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
       .join('; ');
-    throw new Error(`Invalid answer_clarification payload: ${summary}`);
+    throw new UiProtocolError(`Invalid answer_clarification payload: ${summary}`, {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { issues: parsed.error.issues },
+    });
   }
   return parsed.data;
 }

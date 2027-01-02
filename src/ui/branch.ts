@@ -1,23 +1,19 @@
-import path from 'node:path';
-import { atomicWriteJson, readFileIfExists, removeFileIfExists, resolveSafeDirPath } from './store-atomic.js';
 import { UiProtocolError } from './protocol.js';
-import { resolveCurrentBranchRef, resolveWorktreeScope, uiOpFilePath, uiScopeDir, type WorktreeScope } from './scope.js';
+import { resolveCurrentBranchRef, resolveWorktreeScope } from './scope.js';
 import { assertBranchAuthorization } from './branch-guard.js';
 import { findOwnedRun, resolveBranchContext } from './branch-scope.js';
+import { boundState, migrateRunToScope } from './branch-migrate.js';
 import {
   acquireWorktreeLock,
   beginUiOp,
   commitUiOpState,
   isWorktreeLockActive,
   loadUiOpRecord,
-  loadUiRunState,
   releaseWorktreeLock,
-  saveUiRunState,
 } from './store.js';
 import {
   assertBindablePhase,
   bindingEnvelope,
-  boundState,
   branchConflict,
   expectedDeliveryBranchRef,
   git,
@@ -119,7 +115,7 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
     });
     effectiveOpScope = newScope.scope;
     if (newScope.scope !== opScopeId) {
-      await migrateRunToScope(input, newScope.scope, newScope, target);
+      await migrateRunToScope(input, newScope, target, run);
     }
   }
   const commitScope = effectiveOpScope === opScopeId ? opScopeId : effectiveOpScope;
@@ -150,65 +146,6 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
     created: target.created,
     replayed: false,
   };
-}
-
-async function migrateRunToScope(
-  input: BindingInput,
-  newScopeId: string,
-  newScope: { scope: string; worktreeKey: string; branchRef: string; generation: number; identity: WorktreeScope['identity'] },
-  target: { branchRef: string; sourceRef: string; startHead: string; created: boolean },
-): Promise<void> {
-  const { root, stateDir, scope, run } = input;
-  const newScopeDir = uiScopeDir(root, stateDir, newScopeId);
-  await resolveSafeDirPath(root, newScopeDir, { create: true, label: 'ui scope directory' });
-  const newRunPath = path.join(newScopeDir, `${run.runId}.json`);
-  const now = new Date().toISOString();
-  const migratedState = {
-    ...boundState(run, target, input.options.opId),
-    protocolVersion: 'ui-v1',
-    rev: run.rev,
-    updatedAt: now,
-  };
-  await atomicWriteJson(newRunPath, migratedState, { rootDir: root, label: 'ui run record' });
-  // seal the old scope run
-  const oldState = await loadUiRunState({
-    repoRoot: root,
-    stateDir,
-    scope: scope.scope,
-    runId: run.runId,
-  });
-  if (oldState && oldState.phase !== 'stale') {
-    await saveUiRunState({
-      repoRoot: root,
-      stateDir,
-      scope: scope.scope,
-      runId: run.runId,
-      expectedRev: oldState.rev,
-      now,
-      state: {
-        ...oldState,
-        phase: 'stale',
-        status: 'failed',
-        invalidation: [
-          ...oldState.invalidation,
-          `branch migration sealed old scope ${scope.scope} for ${target.branchRef}`,
-        ],
-        receiptRefs: [],
-        autoSelectable: false,
-        updatedAt: now,
-      },
-    });
-  }
-  // Rewrite the op journal identity into the child scope before moving it. The pending op was
-  // begun in the old scope; the migrated result must be in the branch scope with matching rev.
-  const oldOpPath = uiOpFilePath(root, stateDir, scope.scope, run.runId, input.options.opId);
-  const newOpPath = uiOpFilePath(root, stateDir, newScopeId, run.runId, input.options.opId);
-  const opRaw = await readFileIfExists(oldOpPath, { rootDir: root, label: 'ui op record' });
-  if (opRaw !== null) {
-    const updatedOp = { ...JSON.parse(opRaw), scope: newScopeId };
-    await atomicWriteJson(newOpPath, updatedOp, { rootDir: root, label: 'ui op record' });
-    await removeFileIfExists(oldOpPath, { rootDir: root, label: 'ui op record' });
-  }
 }
 
 /** One-time delivery branch creation/binding under the worktree lock, with op replay/reconciliation. */

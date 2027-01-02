@@ -10,6 +10,7 @@ import {
   applyClarificationAnswer,
   applyStage0Verdict,
   deriveUiTrust,
+  parseAnswerClarificationPayload,
 } from '../../src/ui/stage0.js';
 import {
   beginUiOp,
@@ -238,6 +239,21 @@ describe('UI Stage 0 verdict kernel', () => {
       expect.objectContaining({ reason: 'SPEC_DRIFT', expectedSha256: fixture.specSha256 }),
     ]);
     expect(outcome.state.invalidation[0]).not.toHaveProperty('actualSha256');
+  });
+
+  it('rejects a malformed answer_clarification payload with INVALID_INPUT exit 1', () => {
+    expect(() => parseAnswerClarificationPayload({})).toThrowError(
+      expect.objectContaining({
+        reasonCode: 'INVALID_INPUT',
+        exitCode: 1,
+      }),
+    );
+    expect(() =>
+      parseAnswerClarificationPayload({ answer: 'a', answers: ['b'] }),
+    ).toThrowError(expect.objectContaining({ reasonCode: 'INVALID_INPUT', exitCode: 1 }));
+    expect(() => parseAnswerClarificationPayload({ answers: [] })).toThrowError(
+      expect.objectContaining({ reasonCode: 'INVALID_INPUT', exitCode: 1 }),
+    );
   });
 
   it('refuses out-of-order verdict or answer with invalid transition exit 2', async () => {

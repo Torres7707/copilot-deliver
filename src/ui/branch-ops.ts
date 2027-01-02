@@ -10,6 +10,7 @@ import { runSpecPath, uiTrustForOrigin } from './resolve.js';
 import {
   assertBranchRef,
   resolveCurrentBranchRef,
+  resolveWorktreeScope,
   type WorktreeScope,
 } from './scope.js';
 import {
@@ -22,6 +23,7 @@ import {
 import type { UiRunState } from './store.js';
 import type { UiApprovalResolver, UiResolutionCommonOptions } from './resolve-types.js';
 import { BASELINE_BRANCHES } from './branch-scope.js';
+import { boundState, migrateRunToScope } from './branch-migrate.js';
 
 export { BASELINE_BRANCHES } from './branch-scope.js';
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -163,25 +165,6 @@ export async function resolveTargetBranch(
     });
   }
   return { branchRef, sourceRef: currentRef, startHead: head, created: true };
-}
-
-export function boundState(run: UiRunState, target: TargetBranch, opId: string): UiRunState {
-  const now = new Date().toISOString();
-  return {
-    ...run,
-    branch: target.branchRef.replace(/^refs\/heads\//, ''),
-    branchBinding: {
-      branchRef: target.branchRef,
-      sourceRef: target.sourceRef,
-      targetRef: target.branchRef,
-      startHead: target.startHead,
-      opId,
-      boundAt: now,
-      consumed: true,
-      consumedAt: now,
-      ...(run.approvalRef !== undefined ? { approvalRef: run.approvalRef } : {}),
-    },
-  };
 }
 
 export function bindingEnvelope(
@@ -408,6 +391,31 @@ export async function reconcilePending(
           actualRev: existing.rev,
         },
       },
+    );
+  }
+  if (applied === 'post_checkout') {
+    const newScope = await resolveWorktreeScope({
+      cwd: root,
+      projectRoot: input.scope.identity.projectRoot,
+      commandRunner: input.runner,
+    });
+    await migrateRunToScope(input, newScope, target, existing);
+    const committed = await commitUiOpState({
+      repoRoot: root,
+      stateDir,
+      scope: newScope.scope,
+      runId: existing.runId,
+      opId: options.opId,
+      inputHash: options.inputHash,
+      expectedRev: opRecord.revBefore,
+      result: bindingEnvelope(existing, newScope, expectedRev, target, options.opId),
+      nextState: boundState(existing, target, options.opId),
+    });
+    return replayResult(
+      { ...input, opScopeId: newScope.scope },
+      'recovered',
+      options.opId,
+      committed.state.rev,
     );
   }
   const nextState = binding ? existing : boundState(existing, target, options.opId);

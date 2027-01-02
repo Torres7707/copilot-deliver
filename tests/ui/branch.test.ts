@@ -738,10 +738,26 @@ describe('T06 scope migration and branch recovery', () => {
     });
     expect(recovered.branchRef).toBe('refs/heads/deliver/order-export');
     expect(recovered.state.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
-    const op = await uiOpRecord({ root: repo.root, scope: oldScope, runId: run.runId, opId: 'op-scope-crash' });
+    const branchScope = await resolveWorktreeScope({ cwd: repo.root });
+    expect(recovered.scope).toBe(branchScope.scope);
+    const op = await uiOpRecord({
+      root: repo.root,
+      scope: branchScope.scope,
+      runId: run.runId,
+      opId: 'op-scope-crash',
+    });
     expect(op?.status).toBe('completed');
     expect(op?.result?.rev).toBe(run.rev + 1);
-    expect(op?.result?.scope).toBe(oldScope);
+    expect(op?.result?.scope).toBe(branchScope.scope);
+    expect(await uiOpRecord({ root: repo.root, scope: oldScope, runId: run.runId, opId: 'op-scope-crash' })).toBeNull();
+    const sealed = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: oldScope,
+      runId: run.runId,
+    });
+    expect(sealed?.phase).toBe('stale');
+    expect(sealed?.branchBinding).toBeUndefined();
   });
 });
 
