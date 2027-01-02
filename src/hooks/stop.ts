@@ -14,6 +14,7 @@ import { DEFAULT_CONFIG_FILENAME, DEFAULT_RUNNER_CONFIG, loadConfig } from '../c
 import { markDiagnosticErrorRecorded, recordDiagnosticEvent } from '../core/diagnostics.js';
 import { type RunStage, listRunStates } from '../core/run-state.js';
 import { readOptionalStdin } from './stdin.js';
+import { parseHookEventName } from './pre-tool/ui-policy.js';
 
 export {
   DEFAULT_SIGNALS_DIR,
@@ -209,9 +210,54 @@ function parseOptionalPayload(raw: string | undefined): unknown {
   }
 }
 
+/**
+ * A UI/host Stop event is never handed to the old Runner.
+ *
+ * The legacy Runner stop payload is `{"event":"stop"}` and must keep writing the Runner stop
+ * signal, so only an explicit host event key (`hook_event_name` / `hookEventName` /
+ * `HookEventName`), or an `event` marker that is not the legacy lowercase `stop`, counts as a
+ * UI/host Stop event.
+ */
+function isUiOriginatedStopPayload(payload: unknown): boolean {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return false;
+  }
+  const record = payload as Record<string, unknown>;
+  const hasHostEventKey =
+    Object.hasOwn(record, 'hook_event_name') ||
+    Object.hasOwn(record, 'hookEventName') ||
+    Object.hasOwn(record, 'HookEventName');
+  if (!hasHostEventKey) {
+    const legacyValue = record.event ?? record.eventName;
+    if (legacyValue === undefined) {
+      return false;
+    }
+    if (typeof legacyValue === 'string' && legacyValue.trim().toLowerCase() === 'stop') {
+      return false;
+    }
+  }
+  const event = parseHookEventName(payload);
+  return event === 'stop' || event === 'agentStop';
+}
+
 export async function runHookStop(options: HookStopOptions = {}): Promise<HookStopResult> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const env = options.env ?? process.env;
+
+  // UI/Agent Host Stop events are never handed to the old Runner. The payload is inspected
+  // before any Runner state is resolved, so a UI session's Stop can never write a Runner stop
+  // signal even when the worktree also has a Runner state record. Legacy Runner stop payloads
+  // (no host event name) keep their original behavior.
+  const stdinText =
+    options.stdinText !== undefined ? options.stdinText : await readOptionalStdin();
+  const hookPayload = parseOptionalPayload(stdinText);
+  if (isUiOriginatedStopPayload(hookPayload)) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'UI/agent Stop event is not handed to the Runner; skipped stop signal.',
+    };
+  }
 
   let session: ResolvedActiveSession | null;
   try {
@@ -241,9 +287,6 @@ export async function runHookStop(options: HookStopOptions = {}): Promise<HookSt
     };
   }
 
-  const stdinText =
-    options.stdinText !== undefined ? options.stdinText : await readOptionalStdin();
-  const hookPayload = parseOptionalPayload(stdinText);
   const stage = options.stage ?? parseStageEnv(env) ?? session.stage;
   const createdAt = options.createdAt ?? new Date().toISOString();
 

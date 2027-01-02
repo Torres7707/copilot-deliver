@@ -683,3 +683,36 @@ describe('audit cheat-PR integration tests', { timeout: INTEGRATION_TIMEOUT }, (
     ).toBe(true);
   });
 });
+
+describe('T10 gate regression: existing cheat fixtures stay blocked', { timeout: INTEGRATION_TIMEOUT }, () => {
+  it('Cheat PR #1 remains detected when audit runs with includeWorkingTree=false for B..H', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
+    await writeRepoFile(repo, 'src/cart.test.ts', await readFixture('cheat-pr-1/cart.test.ts.base.txt'));
+    await git.addAllAndCommit(repo, 'base');
+    await runGit(repo, ['checkout', '-b', 'feat/t10-cheat-1']);
+    await writeRepoFile(repo, 'src/cart.test.ts', await readFixture('cheat-pr-1/cart.test.ts.hollowed.txt'));
+    await git.addAllAndCommit(repo, 'hollow tests');
+    const report = await runAudit({ cwd: repo, includeWorkingTree: false, head: 'HEAD' });
+    expect(report.ok).toBe(false);
+    expect(report.findings.some((f) => f.rule === 'test-cases-decreased')).toBe(true);
+    expect(evaluateAuditGate(report)).toBe(false);
+  });
+
+  it('Cheat PR #2 and #3 remain detected from B..H with explicit base/head', async () => {
+    const repo = await createRepo();
+    await writeRepoFile(repo, DEFAULT_CONFIG_FILENAME, serializeConfig(createDefaultConfig()));
+    await writeRepoFile(repo, 'package.json', await readFixture('cheat-pr-3/package.json.base.txt'));
+    await writeRepoFile(repo, 'vitest.config.ts', await readFixture('cheat-pr-2/vitest.config.ts.base.txt'));
+    await git.addAllAndCommit(repo, 'base');
+    const base = await git.getHeadSha(repo);
+    await runGit(repo, ['checkout', '-b', 'feat/t10-cheat-23']);
+    await writeRepoFile(repo, 'package.json', await readFixture('cheat-pr-3/package.json.tampered.txt'));
+    await writeRepoFile(repo, 'vitest.config.ts', await readFixture('cheat-pr-2/vitest.config.ts.relaxed.txt'));
+    await git.addAllAndCommit(repo, 'tamper');
+    const report = await runAudit({ cwd: repo, base, head: 'HEAD', includeWorkingTree: false });
+    expect(report.ok).toBe(false);
+    expect(report.findings.some((f) => f.rule === 'package-script-tampered')).toBe(true);
+    expect(report.findings.some((f) => f.rule === 'protected-path-modified' || f.rule === 'test-retries-increased')).toBe(true);
+  });
+});

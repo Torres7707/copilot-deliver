@@ -1,4 +1,5 @@
 export type PreToolDecision = 'allow' | 'deny';
+export type PreToolOutcomeDecision = PreToolDecision | 'no_decision';
 
 export interface VsCodePreToolOutput {
   permissionDecision: PreToolDecision;
@@ -23,8 +24,8 @@ export interface HookPreToolOptions {
 export interface HookPreToolResult {
   ok: boolean;
   exitCode: 0 | 2;
-  decision: PreToolDecision;
+  decision: PreToolOutcomeDecision;
   reason: string;
   stderr: string;
-  output: VsCodePreToolOutput;
+  output: VsCodePreToolOutput | Record<string, never>;
 }
