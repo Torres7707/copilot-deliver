@@ -562,3 +562,73 @@ describe('verify with unconfigured runner models (Mode 1 compatibility)', () => 
     expect(report.stages.map((stage) => stage.name)).toContain('test');
   });
 });
+
+describe('T10 frozen configuration mode', () => {
+  it('loads commands only from the explicit frozen baseline commit and ignores worktree edits', async () => {
+    const repo = await createTempRepo();
+    await writeFile(
+      path.join(repo, DEFAULT_CONFIG_FILENAME),
+      serializeConfig({ commands: { test: 'echo trusted-frozen' } }),
+      'utf8',
+    );
+    await realGit.addAllAndCommit(repo, 'frozen config');
+    const baseSha = await realGit.getHeadSha(repo);
+    await writeFile(
+      path.join(repo, DEFAULT_CONFIG_FILENAME),
+      serializeConfig({ commands: { test: 'echo tampered-worktree' } }),
+      'utf8',
+    );
+
+    const runner = new FakeCommandRunner((command) => shellOk(command, 'Tests  2 passed (2)\n'));
+    const report = await runVerify({
+      cwd: repo,
+      env: {},
+      commandRunner: runner,
+      git: realGit,
+      frozenConfigRef: baseSha,
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.configSource).toBe('frozen');
+    expect(runner.shellCalls.map((c) => c.command)).toEqual(['echo trusted-frozen']);
+  });
+
+  it('fails closed when frozen config or configured commands are absent', async () => {
+    const repo = await createTempRepo();
+    await writeFile(path.join(repo, 'README.md'), 'empty repo\n', 'utf8');
+    await realGit.addAllAndCommit(repo, 'no config');
+    const baseSha = await realGit.getHeadSha(repo);
+    const runner = new FakeCommandRunner((command) => shellOk(command));
+
+    const missing = await runVerify({
+      cwd: repo,
+      env: {},
+      commandRunner: runner,
+      git: realGit,
+      frozenConfigRef: baseSha,
+    });
+    expect(missing.ok).toBe(false);
+    expect(runner.shellCalls).toHaveLength(0);
+
+    await writeFile(
+      path.join(repo, DEFAULT_CONFIG_FILENAME),
+      serializeConfig({ commands: { lint: 'echo lint' } }),
+      'utf8',
+    );
+    await realGit.addAllAndCommit(repo, 'config with only lint');
+    const noVerify = await runVerify({
+      cwd: repo,
+      env: {},
+      commandRunner: new FakeCommandRunner((command) => {
+        if (command === 'echo lint') {
+          return shellOk(command);
+        }
+        return shellOk(command, 'Tests  1 passed (1)\n');
+      }),
+      git: realGit,
+      frozenConfigRef: await realGit.getHeadSha(repo),
+    });
+    expect(noVerify.ok).toBe(false);
+    expect(noVerify.stages[0]?.name).toBe('trust-boundary');
+  });
+});

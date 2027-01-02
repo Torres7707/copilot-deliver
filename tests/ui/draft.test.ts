@@ -181,7 +181,7 @@ describe('ui draft create', () => {
     expect(envelope.choices).toEqual([
       {
         id: 'c1',
-        label: `approve spec ${envelope.facts.challenge} (only via trusted channel if enabled)`,
+        label: `show trusted read-only adopt options for ${envelope.facts.challenge} (draft cannot become approval)`,
       },
     ]);
     expect(envelope.trust).toEqual({
@@ -192,6 +192,8 @@ describe('ui draft create', () => {
     });
     expect(envelope.result).toEqual({ kind: 'awaiting_approval', success: false });
     expect(envelope.userMessage).toContain('Not written to docs/specs');
+    expect(envelope.userMessage).toContain('drafts never become approvals');
+    expect(envelope.userMessage).toContain('read-only adopted');
 
     const storedSpec = await readFile(
       path.join(root, '.copilot-deliver', 'state', 'ui-v1', 'drafts', envelope.facts.draftId, 'spec.md'),
@@ -445,6 +447,12 @@ describe('ui draft adopt', () => {
     expect(envelope.trust.writeMode).toBe('draft_only');
     expect(envelope.result).toEqual({ kind: 'awaiting_approval', success: false });
     expect(envelope.userMessage).toContain('Not written to docs/specs');
+    expect(envelope.choices).toEqual([
+      {
+        id: 'c1',
+        label: `show trusted read-only adopt options for ${envelope.facts.challenge} (draft cannot become approval)`,
+      },
+    ]);
 
     const stored = await readFile(
       path.join(root, '.copilot-deliver', 'state', 'ui-v1', 'drafts', envelope.facts.draftId, 'spec.md'),

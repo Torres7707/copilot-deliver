@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, open, rename, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -7,20 +7,27 @@ import { UiProtocolError } from './protocol.js';
 import {
   UI_SCOPE_PATTERN,
   UI_WORKTREE_KEY_PATTERN,
+  assertScopeId,
   assertWorktreeKey,
   resolveCanonicalGitDir,
   uiLockPath,
 } from './scope.js';
 import {
   atomicWriteJson,
-  isEnoent,
   readFileIfExists,
   resolveSafeDirPath,
 } from './store-atomic.js';
+import {
+  acquireOwnershipClaim,
+  releaseOwnershipClaim,
+} from './store-lock-claims.js';
+import {
+  isSameHost,
+  lockConflict,
+  probePidLiveness,
+} from './store-lock-shared.js';
 
 export const DEFAULT_LOCK_TTL_MS = 30_000;
-export const STALE_GUARD_AGE_MS = 60_000;
-const GUARD_TTL_MS = 30_000;
 
 const IsoDateStringSchema = z
   .string()
@@ -76,13 +83,6 @@ export interface WorktreeLockActiveOptions extends WorktreeLockContext {
   now?: Date | number;
 }
 
-interface OwnershipGuard {
-  guardPath: string;
-  instance: string;
-}
-
-type Liveness = 'alive' | 'dead' | 'unknown';
-
 function nowToMillis(now?: Date | number): number {
   if (now instanceof Date) {
     return now.getTime();
@@ -92,35 +92,6 @@ function nowToMillis(now?: Date | number): number {
 
 function isExpired(record: WorktreeLockRecord, nowMs: number): boolean {
   return Date.parse(record.lease.expiresAt) <= nowMs;
-}
-
-function isSameHost(host: string): boolean {
-  return host.toLowerCase() === os.hostname().toLowerCase();
-}
-
-function probePidLiveness(host: string, pid: number): Liveness {
-  if (!isSameHost(host)) {
-    return 'unknown';
-  }
-  try {
-    process.kill(pid, 0);
-    return 'alive';
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH') {
-      return 'dead';
-    }
-    // EPERM means the process exists but belongs to another user; anything else is unknown.
-    return code === 'EPERM' ? 'alive' : 'unknown';
-  }
-}
-
-function lockConflict(message: string, details: Record<string, unknown>): UiProtocolError {
-  return new UiProtocolError(message, {
-    reasonCode: 'LOCK_CONFLICT',
-    exitCode: 2,
-    details,
-  });
 }
 
 async function resolveLockContext(
@@ -158,150 +129,10 @@ async function readLockFile(
   return result.data;
 }
 
-function parseGuardMeta(raw: string): { host: string; pid: number } | null {
-  try {
-    const parsed = JSON.parse(raw) as { host?: unknown; pid?: unknown };
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      typeof parsed.host === 'string' &&
-      parsed.host.length > 0 &&
-      typeof parsed.pid === 'number' &&
-      Number.isSafeInteger(parsed.pid) &&
-      parsed.pid > 0
-    ) {
-      return { host: parsed.host, pid: parsed.pid };
-    }
-  } catch {
-    // Fall through to mtime-based staleness for corrupt guard files.
-  }
-  return null;
-}
-
-async function isGuardStale(guardPath: string, raw: string): Promise<boolean> {
-  const meta = parseGuardMeta(raw);
-  if (meta) {
-    if (!isSameHost(meta.host)) {
-      // Remote liveness is unknown; fail closed.
-      return false;
-    }
-    return probePidLiveness(meta.host, meta.pid) === 'dead';
-  }
-  try {
-    const stats = await lstat(guardPath);
-    return Date.now() - stats.mtimeMs > STALE_GUARD_AGE_MS;
-  } catch (err) {
-    return isEnoent(err);
-  }
-}
-
-async function acquireOwnershipGuard(
-  gitDir: string,
-  lockPath: string,
-): Promise<OwnershipGuard> {
-  const guardPath = `${lockPath}.takeover`;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    let handle;
-    try {
-      handle = await open(guardPath, 'wx', 0o600);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        throw lockConflict('Worktree lock directory is missing', { path: lockPath, lost: true });
-      }
-      if (code !== 'EEXIST') {
-        throw err;
-      }
-      const raw = await readFileIfExists(guardPath, {
-        rootDir: gitDir,
-        label: 'ownership guard',
-      });
-      if (raw === null) {
-        continue;
-      }
-      if (!(await isGuardStale(guardPath, raw))) {
-        throw lockConflict('Another writer is changing worktree lock ownership', {
-          path: lockPath,
-          takeover: true,
-        });
-      }
-      const staleGuardPath = `${guardPath}.stale-${randomUUID()}`;
-      try {
-        await rename(guardPath, staleGuardPath);
-      } catch (renameErr) {
-        if (!isEnoent(renameErr)) {
-          throw renameErr;
-        }
-        continue;
-      }
-      await rm(staleGuardPath, { force: true }).catch(() => undefined);
-      continue;
-    }
-    const instance = randomUUID();
-    const now = Date.now();
-    const meta = {
-      version: 1,
-      host: os.hostname(),
-      pid: process.pid,
-      instance,
-      acquiredAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + GUARD_TTL_MS).toISOString(),
-    };
-    try {
-      await handle.writeFile(`${JSON.stringify(meta, null, 2)}\n`, 'utf8');
-      await handle.sync();
-      await handle.close();
-      return { guardPath, instance };
-    } catch (err) {
-      await handle.close().catch(() => undefined);
-      await rm(guardPath, { force: true }).catch(() => undefined);
-      throw err;
-    }
-  }
-  throw lockConflict('Unable to serialize worktree lock ownership change', {
-    path: lockPath,
-    takeover: true,
-  });
-}
-
-async function releaseOwnershipGuard(guard: OwnershipGuard): Promise<void> {
-  await rm(guard.guardPath, { force: true }).catch(() => undefined);
-}
-
-async function tryCreateLockFile(
-  lockPath: string,
-  record: WorktreeLockRecord,
-): Promise<boolean> {
-  let handle;
-  try {
-    handle = await open(lockPath, 'wx', 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-      return false;
-    }
-    throw err;
-  }
-  try {
-    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, 'utf8');
-    await handle.sync();
-    await handle.close();
-    return true;
-  } catch (err) {
-    await handle.close().catch(() => undefined);
-    await rm(lockPath, { force: true }).catch(() => undefined);
-    throw err;
-  }
-}
-
 export async function acquireWorktreeLock(
   options: AcquireWorktreeLockOptions,
 ): Promise<{ path: string; record: WorktreeLockRecord }> {
   const worktreeKey = assertWorktreeKey(options.worktreeKey);
-  const { gitDir, lockPath } = await resolveLockContext(options);
-  await resolveSafeDirPath(gitDir, path.dirname(lockPath), {
-    create: true,
-    label: 'worktree lock directory',
-  });
   const nowMs = nowToMillis(options.now);
   const ttlMs = options.ttlMs ?? DEFAULT_LOCK_TTL_MS;
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
@@ -311,69 +142,102 @@ export async function acquireWorktreeLock(
     });
   }
   const timestamp = new Date(nowMs).toISOString();
+  const instance = options.instance ?? randomUUID();
+  if (typeof instance !== 'string' || instance.trim().length === 0) {
+    throw new UiProtocolError('Invalid lock instance: expected non-empty string', {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { instance },
+    });
+  }
+  const host = options.host ?? os.hostname();
+  if (typeof host !== 'string' || host.trim().length === 0) {
+    throw new UiProtocolError('Invalid lock host: expected non-empty string', {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { host },
+    });
+  }
+  const pid = options.pid ?? process.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new UiProtocolError(`Invalid lock pid: ${String(pid)}`, {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { pid },
+    });
+  }
+  let scope: string | undefined;
+  if (options.scope !== undefined) {
+    try {
+      scope = assertScopeId(options.scope);
+    } catch (err) {
+      throw new UiProtocolError(`Invalid lock scope: ${String(options.scope)}`, {
+        reasonCode: 'INVALID_INPUT',
+        exitCode: 1,
+        details: { scope: options.scope },
+        cause: err,
+      });
+    }
+  }
   const record: WorktreeLockRecord = {
     version: 1,
     worktreeKey,
-    host: options.host ?? os.hostname(),
-    pid: options.pid ?? process.pid,
-    instance: options.instance ?? randomUUID(),
+    host,
+    pid,
+    instance,
     lease: {
       acquiredAt: timestamp,
       renewedAt: timestamp,
       expiresAt: new Date(nowMs + ttlMs).toISOString(),
       ttlMs,
     },
-    ...(options.scope !== undefined ? { scope: options.scope } : {}),
+    ...(scope !== undefined ? { scope } : {}),
   };
+  const parsedRecord = WorktreeLockSchema.safeParse(record);
+  if (!parsedRecord.success) {
+    throw new UiProtocolError('Invalid lock record', {
+      reasonCode: 'INVALID_INPUT',
+      exitCode: 1,
+      details: { issues: parsedRecord.error.issues },
+    });
+  }
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (await tryCreateLockFile(lockPath, record)) {
-      return { path: lockPath, record };
-    }
+  const { gitDir, lockPath } = await resolveLockContext(options);
+  await resolveSafeDirPath(gitDir, path.dirname(lockPath), {
+    create: true,
+    label: 'worktree lock directory',
+  });
+
+  // All ownership changes serialize through unique, non-replaceable claim files so a crashed
+  // writer's claim can be recovered without ever deleting or renaming another writer's claim.
+  const claim = await acquireOwnershipClaim(gitDir, lockPath);
+  try {
     const existing = await readLockFile(lockPath, gitDir);
-    if (!existing) {
-      continue;
-    }
-    if (!isExpired(existing, nowMs)) {
-      throw lockConflict(`Worktree is locked by ${existing.host}:${existing.pid}`, {
-        path: lockPath,
-        holder: existing,
-      });
-    }
-    const liveness = probePidLiveness(existing.host, existing.pid);
-    if (liveness !== 'dead') {
-      throw lockConflict(
-        liveness === 'alive'
-          ? `Worktree lock holder ${existing.host}:${existing.pid} is still running`
-          : `Worktree lock holder ${existing.host}:${existing.pid} liveness is unknown`,
-        { path: lockPath, holder: existing, liveness },
-      );
-    }
-    const guard = await acquireOwnershipGuard(gitDir, lockPath);
-    try {
-      const recheck = await readLockFile(lockPath, gitDir);
-      if (!recheck) {
-        if (await tryCreateLockFile(lockPath, record)) {
-          return { path: lockPath, record };
-        }
-        continue;
-      }
-      if (!isExpired(recheck, nowMs) || probePidLiveness(recheck.host, recheck.pid) !== 'dead') {
-        throw lockConflict('Worktree lock changed before takeover', {
+    if (existing) {
+      if (!isExpired(existing, nowMs)) {
+        throw lockConflict(`Worktree is locked by ${existing.host}:${existing.pid}`, {
           path: lockPath,
-          holder: recheck,
+          holder: existing,
         });
       }
-      await atomicWriteJson(lockPath, record, {
-        rootDir: gitDir,
-        label: 'worktree lock',
-      });
-      return { path: lockPath, record };
-    } finally {
-      await releaseOwnershipGuard(guard);
+      const liveness = probePidLiveness(existing.host, existing.pid);
+      if (liveness !== 'dead') {
+        throw lockConflict(
+          liveness === 'alive'
+            ? `Worktree lock holder ${existing.host}:${existing.pid} is still running`
+            : `Worktree lock holder ${existing.host}:${existing.pid} liveness is unknown`,
+          { path: lockPath, holder: existing, liveness },
+        );
+      }
     }
+    await atomicWriteJson(lockPath, parsedRecord.data, {
+      rootDir: gitDir,
+      label: 'worktree lock',
+    });
+    return { path: lockPath, record: parsedRecord.data };
+  } finally {
+    await releaseOwnershipClaim(gitDir, claim);
   }
-  throw lockConflict('Unable to acquire worktree lock', { path: lockPath });
 }
 
 export async function readWorktreeLock(
@@ -407,7 +271,7 @@ export async function renewWorktreeLock(
       exitCode: 1,
     });
   }
-  const guard = await acquireOwnershipGuard(gitDir, lockPath);
+  const claim = await acquireOwnershipClaim(gitDir, lockPath);
   try {
     const current = await readLockFile(lockPath, gitDir);
     if (!current) {
@@ -434,7 +298,7 @@ export async function renewWorktreeLock(
     });
     return renewed;
   } finally {
-    await releaseOwnershipGuard(guard);
+    await releaseOwnershipClaim(gitDir, claim);
   }
 }
 
@@ -453,7 +317,7 @@ export async function releaseWorktreeLock(
       holder: existing,
     });
   }
-  const guard = await acquireOwnershipGuard(gitDir, lockPath);
+  const claim = await acquireOwnershipClaim(gitDir, lockPath);
   try {
     const current = await readLockFile(lockPath, gitDir);
     if (!current) {
@@ -468,7 +332,7 @@ export async function releaseWorktreeLock(
     await rm(lockPath, { force: true });
     return true;
   } finally {
-    await releaseOwnershipGuard(guard);
+    await releaseOwnershipClaim(gitDir, claim);
   }
 }
 
@@ -490,5 +354,5 @@ export async function isWorktreeLockActive(
   if (!isExpired(record, nowToMillis(options.now))) {
     return true;
   }
-  return probePidLiveness(record.host, record.pid) !== 'dead';
+  return !isSameHost(record.host) || probePidLiveness(record.host, record.pid) !== 'dead';
 }

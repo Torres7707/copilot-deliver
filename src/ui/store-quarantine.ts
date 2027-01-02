@@ -68,6 +68,20 @@ export async function quarantineRecord(
     quarantineDir,
     `${baseName}-${timestamp}-${randomUUID().slice(0, 8)}.json`,
   );
+  const info: QuarantinedRecordInfo = {
+    markerPath,
+    originalPath: options.filePath,
+    quarantinePath,
+    reason: options.reason,
+    quarantinedAt: new Date().toISOString(),
+    ...(options.metadata ? { metadata: options.metadata } : {}),
+  };
+  // Publish the blocking marker before moving the record so a crash between the two steps
+  // can never make a corrupt record look like "no history".
+  await atomicWriteJson(markerPath, info, {
+    ...(options.rootDir ? { rootDir: options.rootDir } : {}),
+    label: 'ui quarantine marker',
+  });
   if (sourceExists) {
     try {
       await rename(sourcePath, quarantinePath);
@@ -77,18 +91,6 @@ export async function quarantineRecord(
       }
     }
   }
-  const info: QuarantinedRecordInfo = {
-    markerPath,
-    originalPath: options.filePath,
-    quarantinePath,
-    reason: options.reason,
-    quarantinedAt: new Date().toISOString(),
-    ...(options.metadata ? { metadata: options.metadata } : {}),
-  };
-  await atomicWriteJson(markerPath, info, {
-    ...(options.rootDir ? { rootDir: options.rootDir } : {}),
-    label: 'ui quarantine marker',
-  });
   return info;
 }
 

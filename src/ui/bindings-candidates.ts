@@ -1,4 +1,5 @@
 import type { ParsedPlaywrightReport } from '../evidence/playwright-parser.js';
+import { extractAcIds } from '../core/spec-parser.js';
 import type {
   PlaywrightReporterTestEntry,
   PlaywrightTestStatus,
@@ -16,6 +17,7 @@ import {
   sameStringSet,
 } from './bindings-mapping.js';
 import type {
+  AttemptIdentityGroup,
   CandidateContext,
   CandidateEvaluation,
   EvidenceBindingExpectation,
@@ -158,19 +160,112 @@ function attemptOf(test: PlaywrightReporterTestEntry): number | undefined {
   return undefined;
 }
 
-export function evaluateCandidate(
+function explicitAcIdsDeclared(test: PlaywrightReporterTestEntry, acId: string): boolean {
+  const inlineAcIds = Array.isArray(test.explicitAcIds) ? normalizeAcIds(test.explicitAcIds) : [];
+  return inlineAcIds.includes(acId);
+}
+
+export function groupDeclaresAc(group: AttemptIdentityGroup, acId: string): boolean {
+  if (group.entries.some((entry) => explicitAcIdsDeclared(entry, acId))) {
+    return true;
+  }
+  return false;
+}
+
+export function groupDeclaresAcOrExplicitMissing(group: AttemptIdentityGroup, acId: string): boolean {
+  if (group.entries.some((entry) => explicitAcIdsDeclared(entry, acId))) {
+    return true;
+  }
+  return group.entries.some(
+    (entry) =>
+      !explicitAcIdsDeclared(entry, acId) &&
+      entry.acIds.includes(acId) &&
+      !extractAcIds(entry.title).includes(acId),
+  );
+}
+
+export function groupDeclaresAcBySpec(
+  group: AttemptIdentityGroup,
+  acId: string,
+  expectedSpecPath: string | undefined,
+): boolean {
+  return group.entries.some((entry) => {
+    if (entry.specPath === undefined || normalizeRepoPath(entry.specPath) !== expectedSpecPath) {
+      return false;
+    }
+    if (explicitAcIdsDeclared(entry, acId)) {
+      return true;
+    }
+    return (
+      entry.acIds.includes(acId) &&
+      !extractAcIds(entry.title).includes(acId)
+    );
+  });
+}
+
+export function groupHasMappingDeclaration(group: AttemptIdentityGroup, acId: string): boolean {
+  if (group.mapping !== undefined && normalizeAcIds(group.mapping.acIds).includes(acId)) {
+    return true;
+  }
+  return (group.mappingConflictAcIds ?? []).includes(acId);
+}
+
+export function groupDeclaresTitleOnly(group: AttemptIdentityGroup, acId: string): boolean {
+  return group.entries.some((entry) => {
+    const titleHit = extractAcIds(entry.title).includes(acId);
+    const legacyHit = entry.acIds.includes(acId);
+    const noExplicit = entry.explicitAcIds === undefined || entry.explicitAcIds.length === 0;
+    if (!titleHit || !noExplicit) {
+      return false;
+    }
+    return legacyHit || entry.explicitAcIds === undefined;
+  });
+}
+
+export function evaluateCandidateForAc(
   test: PlaywrightReporterTestEntry,
   context: CandidateContext,
+  identityOverride?: string,
+  groupDeclaresAc = false,
+): CandidateEvaluation | undefined {
+  const evaluation = evaluateCandidateForAcInternal(test, context, identityOverride, groupDeclaresAc);
+  if (evaluation === undefined) {
+    return undefined;
+  }
+  const ownSpecPath =
+    test.specPath !== undefined ? normalizeRepoPath(test.specPath) : undefined;
+  if (test.specPath !== undefined && (context.expectedSpecPath === undefined || ownSpecPath !== context.expectedSpecPath)) {
+    addReason(evaluation.reasons, 'SPEC_MISMATCH');
+  }
+  if (
+    test.specSha256 !== undefined &&
+    (test.specSha256.length === 0 || test.specSha256 !== context.expectation.specSha256)
+  ) {
+    addReason(evaluation.reasons, 'SPEC_MISMATCH');
+  }
+  if (evaluation.reasons.length > 0) {
+    delete evaluation.boundTest;
+  }
+  return evaluation;
+}
+
+function evaluateCandidateForAcInternal(
+  test: PlaywrightReporterTestEntry,
+  context: CandidateContext,
+  identityOverride?: string,
+  groupDeclaresAc = false,
 ): CandidateEvaluation | undefined {
   const { expectation, expectedSpecPath, mappingIndex, ac } = context;
   const file = normalizeRepoPath(test.file);
   const testId = typeof test.testId === 'string' ? test.testId.trim() : '';
   const projectName = typeof test.projectName === 'string' ? test.projectName.trim() : '';
-  const identityKey = keyOf(
-    file,
-    testId.length > 0 ? testId : undefined,
-    projectName.length > 0 ? projectName : undefined,
-  );
+  const identityKey =
+    identityOverride ??
+    keyOf(
+      file,
+      testId.length > 0 ? testId : undefined,
+      projectName.length > 0 ? projectName : undefined,
+    );
   const mapping = identityKey !== undefined ? mappingIndex.byKey.get(identityKey) : undefined;
   const mappingConflictAcIds =
     identityKey !== undefined ? mappingIndex.conflicts.get(identityKey) : undefined;
@@ -182,24 +277,12 @@ export function evaluateCandidate(
     test.bindingAmbiguous === true || hasAmbiguousBindingAnnotations(test.annotations);
 
   if (ambiguousAnnotations || mappingConflictAcIds !== undefined) {
-    const possible = new Set<string>([
-      ...inlineAcIds,
-      ...(mapping !== undefined ? normalizeAcIds(mapping.acIds) : []),
-      ...(mappingConflictAcIds ?? []),
-    ]);
-    if (legacyHit) {
-      possible.add(ac.id);
-    }
-    if (possible.has(ac.id)) {
-      addReason(reasons, 'BINDING_CONFLICT');
-      return {
-        reasons,
-        test,
-        ...(identityKey !== undefined ? { identityKey } : {}),
-        ...(attempt !== undefined ? { attempt } : {}),
-      };
-    }
-    return undefined;
+    return {
+      reasons: ['BINDING_CONFLICT'],
+      test,
+      ...(identityKey !== undefined ? { identityKey } : {}),
+      ...(attempt !== undefined ? { attempt } : {}),
+    };
   }
 
   let effectiveAcIds = inlineAcIds;
@@ -227,8 +310,28 @@ export function evaluateCandidate(
       test.specPath !== undefined ? normalizeRepoPath(test.specPath) : undefined;
   }
 
-  const declaredForAc = effectiveAcIds.includes(ac.id);
+  const declaredForAc = effectiveAcIds.includes(ac.id) || groupDeclaresAc;
+  if (!effectiveAcIds.includes(ac.id) && groupDeclaresAc) {
+    addReason(reasons, legacyHit && extractAcIds(test.title).includes(ac.id) ? 'TITLE_ONLY_AC' : 'NO_EXPLICIT_AC');
+    if (test.state === undefined || test.state.length === 0) {
+      addReason(reasons, 'MISSING_STATE');
+    }
+    return {
+      reasons,
+      test,
+      ...(identityKey !== undefined ? { identityKey } : {}),
+      ...(attempt !== undefined ? { attempt } : {}),
+    };
+  }
   if (!declaredForAc) {
+    if (reasons.includes('NO_EXPLICIT_AC')) {
+      return {
+        reasons,
+        test,
+        ...(identityKey !== undefined ? { identityKey } : {}),
+        ...(attempt !== undefined ? { attempt } : {}),
+      };
+    }
     if (legacyHit) {
       addReason(reasons, 'TITLE_ONLY_AC');
       return {

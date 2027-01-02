@@ -229,6 +229,14 @@ export type WorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;
 export const DeliverModeSchema = z.enum(['enforce', 'observe']);
 export type DeliverMode = z.infer<typeof DeliverModeSchema>;
 
+export const UiConfigSchema = z
+  .object({
+    requireTrustedApproval: z.boolean().default(false),
+  })
+  .strict()
+  .default(() => ({ requireTrustedApproval: false }));
+export type UiConfig = z.infer<typeof UiConfigSchema>;
+
 export const DeliverConfigSchema = z.object({
   $schema: z.string().min(1).optional(),
   version: z.literal(1).default(1),
@@ -248,6 +256,7 @@ export const DeliverConfigSchema = z.object({
     requireAxe: DEFAULT_EVIDENCE_CONFIG.requireAxe,
   })),
   workspace: WorkspaceConfigSchema.optional(),
+  ui: UiConfigSchema,
   waivers: z.array(WaiverSchema).default(() => []),
 });
 export type DeliverConfig = z.infer<typeof DeliverConfigSchema>;

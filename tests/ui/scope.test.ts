@@ -23,6 +23,7 @@ import {
   uiEvidenceRoot,
   uiLockPath,
   uiOpFilePath,
+  uiOpQuarantineMarkerPath,
   uiPacketPath,
   uiPrefsPath,
   uiQuarantineDir,
@@ -106,6 +107,32 @@ describe('worktreeKey and scope identity', () => {
     expect(() => computeScopeKey(key, 'origin/main', 1)).toThrow(UiProtocolError);
     expect(() => computeScopeKey('main', 'refs/heads/main', 1)).toThrow(UiProtocolError);
     expect(() => computeScopeKey(key, 'refs/heads/main', 0)).toThrow(UiProtocolError);
+  });
+
+  it('does not collapse distinct POSIX paths containing backslashes into one key', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+    const slashIdentity: WorktreeIdentity = {
+      gitCommonDir: '/repo/apps/ui/.git',
+      gitDir: '/repo/apps/ui/.git',
+      worktreeRoot: '/repo/apps/ui',
+      projectRoot: '/repo/apps/ui',
+    };
+    const backslashIdentity: WorktreeIdentity = {
+      gitCommonDir: '/repo/apps\\ui/.git',
+      gitDir: '/repo/apps\\ui/.git',
+      worktreeRoot: '/repo/apps\\ui',
+      projectRoot: '/repo/apps\\ui',
+    };
+    expect(computeWorktreeKey(slashIdentity)).not.toBe(
+      computeWorktreeKey(backslashIdentity),
+    );
+    expect(
+      computeScopeKey(computeWorktreeKey(slashIdentity), 'refs/heads/main', 1),
+    ).not.toBe(
+      computeScopeKey(computeWorktreeKey(backslashIdentity), 'refs/heads/main', 1),
+    );
   });
 
   it('rejects short branch names and detached HEAD', async () => {
@@ -310,6 +337,14 @@ describe('ui-v1 paths', () => {
     );
     expect(uiQuarantineDir(repoRoot, stateDir, scope)).toBe(
       path.join(stateRoot, 'quarantine', scope),
+    );
+    const markerOne = uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a', 'op-b--op-c');
+    const markerTwo = uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a--op-b', 'op-c');
+    expect(markerOne).not.toBe(markerTwo);
+    expect(
+      uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a.op-b', 'op-c'),
+    ).not.toBe(
+      uiOpQuarantineMarkerPath(repoRoot, stateDir, scope, 'run-a', 'op-b.op-c'),
     );
 
     const evidenceRoot = path.join(repoRoot, evidenceDir, 'ui-v1');

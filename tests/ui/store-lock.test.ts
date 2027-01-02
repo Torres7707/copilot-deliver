@@ -369,7 +369,7 @@ describe('whole-worktree lock and lease', () => {
     ).toBe(true);
   });
 
-  it('recovers stale .takeover guard files and leaves no guard behind', async () => {
+  it('recovers stale ownership claims and leaves no claim directory behind', async () => {
     const repo = await makeTempDir();
     const deadPid = await getDeadPid();
     await acquireWorktreeLock({
@@ -382,10 +382,12 @@ describe('whole-worktree lock and lease', () => {
       now: 1_000_000,
     });
     const lockPath = await lockPathForRepo(repo);
-    const guardPath = `${lockPath}.takeover`;
-    await writeFile(guardPath, '{corrupt', 'utf8');
+    const claimsDir = `${lockPath}.claims`;
+    await mkdir(claimsDir, { recursive: true });
+    const staleClaim = path.join(claimsDir, `000000000000000-${deadPid}-stale.claim`);
+    await writeFile(staleClaim, '{corrupt', 'utf8');
     const oldTime = new Date(Date.now() - 120_000);
-    await utimes(guardPath, oldTime, oldTime);
+    await utimes(staleClaim, oldTime, oldTime);
     const recovered = await acquireWorktreeLock({
       repoRoot: repo,
       stateDir: STATE_DIR,
@@ -394,7 +396,7 @@ describe('whole-worktree lock and lease', () => {
       now: Date.now(),
     });
     expect(recovered.record.pid).toBe(process.pid);
-    await expect(stat(guardPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readdir(claimsDir)).rejects.toMatchObject({ code: 'ENOENT' });
 
     const repo2 = await makeTempDir();
     const deadPid2 = await getDeadPid();
@@ -408,16 +410,18 @@ describe('whole-worktree lock and lease', () => {
       now: 1_000_000,
     });
     const lockPath2 = await lockPathForRepo(repo2);
-    const guardPath2 = `${lockPath2}.takeover`;
+    const claimsDir2 = `${lockPath2}.claims`;
+    await mkdir(claimsDir2, { recursive: true });
+    const staleClaim2 = path.join(claimsDir2, `000000000000000-${deadPid2}-stale.claim`);
     await writeFile(
-      guardPath2,
+      staleClaim2,
       JSON.stringify({
         version: 1,
         host: os.hostname(),
         pid: deadPid2,
-        instance: 'crashed-guard',
+        instance: 'crashed-claim',
+        name: `000000000000000-${deadPid2}-stale.claim`,
         acquiredAt: new Date(1_000_000).toISOString(),
-        expiresAt: new Date(1_005_000).toISOString(),
       }),
       'utf8',
     );
@@ -429,7 +433,7 @@ describe('whole-worktree lock and lease', () => {
       now: 1_010_000,
     });
     expect(recovered2.record.pid).toBe(process.pid);
-    await expect(stat(guardPath2)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readdir(claimsDir2)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('serializes concurrent acquisitions and expired takeovers', async () => {

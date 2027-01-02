@@ -4,7 +4,7 @@ export const DRAFT_PROTOCOL_VERSION = 'ui-v1' as const;
 export const DEFAULT_CHALLENGE_TTL_MS = 15 * 60 * 1000;
 export const DRAFT_REASON_CODE = 'APPROVAL_SOURCE_UNVERIFIED' as const;
 export const DRAFT_USER_MESSAGE =
-  'Draft saved. Not written to docs/specs; awaiting a trusted approval channel.';
+  'Draft saved. Not written to docs/specs; drafts never become approvals; only a governance-registered existing file may be read-only adopted.';
 
 export type DraftAction = 'create' | 'adopt';
 export type DraftLoadInvalidReason =
