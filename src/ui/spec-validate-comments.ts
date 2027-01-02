@@ -1,5 +1,17 @@
-const FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
-const CLOSING_FENCE_PATTERN = /^\s*(`{3,}|~{3,})\s*$/;
+const FENCE_MARKER_SOURCE = '`{3,}|~{3,}';
+const LIST_MARKER_SOURCE = '(?:[-*+]|\\d{1,9}[.)])';
+/** A fence marker may follow blockquote markers, list markers, and up to three spaces. */
+const FENCE_MARKER_PATTERN = new RegExp(`^[ \\t]{0,3}(${FENCE_MARKER_SOURCE})`);
+/** A closing fence marker stands alone, optionally behind blockquote markers. */
+const FENCE_CLOSER_PATTERN = new RegExp(
+  `^(?:[ \\t]*>[ \\t]*)*[ \\t]*(${FENCE_MARKER_SOURCE})[ \\t]*$`,
+);
+const LIST_MARKER_PATTERN = new RegExp(`^(${LIST_MARKER_SOURCE})([ \\t]+)`);
+const QUOTE_PREFIX_PATTERN = /^(?:[ \t]*>[ \t]*)*/;
+const LEADING_WHITESPACE_PATTERN = /^[ \t]*/;
+const HEADING_START_PATTERN = /^#{1,6}\s+\S/;
+const INDENTED_CODE_INDENT = 4;
+
 const STRUCTURAL_LINE_PATTERNS: readonly RegExp[] = [
   /^#{1,6}\s+\S/,
   /^\s*\|\s*(?:\*\*)?AC-\d+(?:\*\*)?\s*\|/i,
@@ -9,99 +21,216 @@ const STRUCTURAL_LINE_PATTERNS: readonly RegExp[] = [
 
 type ScanMode = 'visible' | 'fence' | 'comment';
 
-function closingFenceMarker(line: string, fence: string): string | null {
-  const match = CLOSING_FENCE_PATTERN.exec(line);
-  const marker = match?.[1] ?? '';
-  return marker[0] === fence[0] && marker.length >= fence.length && fence.length > 0
-    ? marker
-    : null;
+export interface MarkdownLine {
+  /** Line text with HTML comment content removed. */
+  text: string;
+  /** True when the line belongs to a fenced or indented code block. */
+  code: boolean;
 }
 
-function scanLine(line: string, mode: ScanMode, fence: string): {
-  text: string;
+interface ScanState {
   mode: ScanMode;
   fence: string;
-} {
-  if (mode === 'comment') {
-    const close = line.indexOf('-->');
-    if (close < 0) {
-      return { text: '', mode, fence };
-    }
-    return scanVisible(line.slice(close + 3), fence);
-  }
-  if (mode === 'fence') {
-    if (closingFenceMarker(line, fence) !== null) {
-      return { text: line, mode: 'visible', fence: '' };
-    }
-    return { text: line, mode, fence };
-  }
-  const fenceMatch = FENCE_PATTERN.exec(line);
-  if (fenceMatch) {
-    return { text: line, mode: 'fence', fence: fenceMatch[1] ?? '' };
-  }
-  return scanVisible(line, fence);
+  quoteDepth: number;
+  /** Content indents of the list items that are still open, outermost first. */
+  listStack: number[];
+  indentedCode: boolean;
+  paragraphOpen: boolean;
 }
 
-function scanVisible(line: string, fence: string): { text: string; mode: ScanMode; fence: string } {
+interface LineContainers {
+  quoteDepth: number;
+  indent: number;
+  /** Text after the quote prefix, the list marker, and the leading whitespace. */
+  content: string;
+  listMarker: string | null;
+  /** Column where the content of a list item starts. */
+  contentIndent: number;
+}
+
+/** Width of a whitespace run, expanding tabs to four-column tab stops. */
+function widthOfWhitespace(value: string): number {
+  let width = 0;
+  for (const char of value) {
+    width += char === '\t' ? 4 - (width % 4) : 1;
+  }
+  return width;
+}
+
+/** Content indent of the innermost open list item, or zero when none is open. */
+function listBaseIndent(listStack: number[]): number {
+  return listStack.length > 0 ? listStack[listStack.length - 1] ?? 0 : 0;
+}
+
+function matchesFence(marker: string, fence: string): boolean {
+  return fence.length > 0 && marker[0] === fence[0] && marker.length >= fence.length;
+}
+
+/**
+ * Splits a line into its Markdown containers: blockquote markers, indentation, and an
+ * optional list marker.
+ */
+function parseContainers(line: string): LineContainers {
+  const quotePrefix = QUOTE_PREFIX_PATTERN.exec(line)?.[0] ?? '';
+  const quoteDepth = (quotePrefix.match(/>/g) ?? []).length;
+  const afterQuote = line.slice(quotePrefix.length);
+  const whitespace = LEADING_WHITESPACE_PATTERN.exec(afterQuote)?.[0] ?? '';
+  const indent = widthOfWhitespace(whitespace);
+  const afterIndent = afterQuote.slice(whitespace.length);
+  const listMatch = LIST_MARKER_PATTERN.exec(afterIndent);
+  if (!listMatch) {
+    return {
+      quoteDepth,
+      indent,
+      content: afterIndent,
+      listMarker: null,
+      contentIndent: 0,
+    };
+  }
+  const marker = listMatch[1] ?? '';
+  const spacing = listMatch[2] ?? ' ';
+  const contentIndent = indent + marker.length + Math.max(1, Math.min(widthOfWhitespace(spacing), 4));
+  return {
+    quoteDepth,
+    indent,
+    content: afterIndent.slice(listMatch[0].length),
+    listMarker: marker,
+    contentIndent,
+  };
+}
+
+function scanVisible(line: string): { text: string; mode: ScanMode } {
   let visible = '';
   let rest = line;
   while (rest.length > 0) {
     const open = rest.indexOf('<!--');
     if (open < 0) {
       visible += rest;
-      return { text: visible, mode: 'visible', fence };
+      return { text: visible, mode: 'visible' };
     }
     visible += rest.slice(0, open);
     const close = rest.indexOf('-->', open + 4);
     if (close < 0) {
-      return { text: visible, mode: 'comment', fence };
+      return { text: visible, mode: 'comment' };
     }
     rest = rest.slice(close + 3);
   }
-  return { text: visible, mode: 'visible', fence };
+  return { text: visible, mode: 'visible' };
 }
 
-function scanLines(lines: string[], blankStructuralInFence: boolean): string[] {
-  const result: string[] = [];
-  let mode: ScanMode = 'visible';
-  let fence = '';
-  for (const line of lines) {
-    const scanned = scanLine(line, mode, fence);
-    mode = scanned.mode;
-    fence = scanned.fence;
-    result.push(
-      blankStructuralInFence &&
-        mode === 'fence' &&
-        fence.length > 0 &&
-        STRUCTURAL_LINE_PATTERNS.some((pattern) => pattern.test(scanned.text))
-        ? ''
-        : scanned.text,
-    );
+function scanLine(line: string, state: ScanState): MarkdownLine {
+  if (state.mode === 'fence') {
+    const closer = FENCE_CLOSER_PATTERN.exec(line);
+    if (closer && matchesFence(closer[1] ?? '', state.fence)) {
+      state.mode = 'visible';
+      state.fence = '';
+    }
+    state.paragraphOpen = false;
+    return { text: line, code: true };
   }
-  return result;
+
+  if (state.mode === 'comment') {
+    const close = line.indexOf('-->');
+    if (close < 0) {
+      state.paragraphOpen = false;
+      return { text: '', code: false };
+    }
+    const scanned = scanVisible(line.slice(close + 3));
+    state.mode = scanned.mode;
+    return { text: scanned.text, code: false };
+  }
+
+  const containers = parseContainers(line);
+  const isBlank = line.trim().length === 0;
+
+  if (state.quoteDepth !== containers.quoteDepth) {
+    state.listStack = [];
+    state.paragraphOpen = false;
+    state.quoteDepth = containers.quoteDepth;
+  }
+
+  if (!isBlank) {
+    while (state.listStack.length > 0 && containers.indent < listBaseIndent(state.listStack)) {
+      state.listStack.pop();
+    }
+  }
+  const listBase = listBaseIndent(state.listStack);
+  const effectiveIndent = containers.indent - listBase;
+
+  if (state.indentedCode) {
+    if (isBlank || effectiveIndent >= INDENTED_CODE_INDENT) {
+      state.paragraphOpen = false;
+      return { text: line, code: true };
+    }
+    state.indentedCode = false;
+  }
+
+  if (!isBlank && effectiveIndent >= INDENTED_CODE_INDENT && !state.paragraphOpen) {
+    state.indentedCode = true;
+    state.paragraphOpen = false;
+    return { text: line, code: true };
+  }
+
+  const fenceMatch = FENCE_MARKER_PATTERN.exec(containers.content);
+  if (fenceMatch) {
+    state.mode = 'fence';
+    state.fence = fenceMatch[1] ?? '';
+    state.paragraphOpen = false;
+    if (containers.listMarker !== null) {
+      state.listStack.push(containers.contentIndent);
+    }
+    return { text: line, code: true };
+  }
+
+  if (containers.listMarker !== null) {
+    state.listStack.push(containers.contentIndent);
+    state.paragraphOpen = false;
+  } else if (isBlank) {
+    state.paragraphOpen = false;
+  } else if (HEADING_START_PATTERN.test(line)) {
+    state.paragraphOpen = false;
+  } else {
+    state.paragraphOpen = true;
+  }
+
+  const scanned = scanVisible(line);
+  state.mode = scanned.mode;
+  return { text: scanned.text, code: false };
 }
 
 /**
- * Marks every line that belongs to a fenced code block. The fence opener counts as
- * fenced because it already opens the block; the closing marker does not.
+ * Classifies every line of a Markdown document as visible text or code, honouring
+ * HTML comments, fenced code blocks (also when they open inside a list item or a
+ * blockquote), and indented code blocks.
  */
-export function fencedLineMask(lines: string[]): boolean[] {
-  const mask: boolean[] = [];
-  let mode: ScanMode = 'visible';
-  let fence = '';
-  for (const line of lines) {
-    const scanned = scanLine(line, mode, fence);
-    mode = scanned.mode;
-    fence = scanned.fence;
-    mask.push(mode === 'fence');
-  }
-  return mask;
+export function scanMarkdown(lines: string[]): MarkdownLine[] {
+  const state: ScanState = {
+    mode: 'visible',
+    fence: '',
+    quoteDepth: 0,
+    listStack: [],
+    indentedCode: false,
+    paragraphOpen: false,
+  };
+  return lines.map((line) => scanLine(line, state));
+}
+
+/** True when the line is a fence marker, optionally behind list or blockquote markers. */
+export function isFenceMarkerLine(line: string): boolean {
+  return FENCE_MARKER_PATTERN.test(parseContainers(line).content);
+}
+
+/** Marks every line that belongs to a fenced or indented code block. */
+export function codeLineMask(lines: string[]): boolean[] {
+  return scanMarkdown(lines).map((entry) => entry.code);
 }
 
 export function blankHtmlComments(lines: string[]): string[] {
-  return scanLines(lines, false);
+  return scanMarkdown(lines).map((entry) => entry.text);
 }
 
 export function structuralLines(lines: string[]): string[] {
-  return scanLines(lines, true);
+  return scanMarkdown(lines).map((entry) =>
+    entry.code && STRUCTURAL_LINE_PATTERNS.some((pattern) => pattern.test(entry.text)) ? '' : entry.text,
+  );
 }
