@@ -1,5 +1,23 @@
 import path from 'node:path';
 import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
+import {
+  MODE_ANNOTATION_TYPES,
+  extractSpecBindingFromAnnotations,
+} from './playwright-reporter-attribution.js';
+export {
+  collectAnnotationModes,
+  collectDistinctAnnotationValues,
+  extractSpecBindingFromAnnotations,
+  mergeSpecAttribution,
+  modeAmbiguousInAnnotations,
+  normalizeComparableSpecPath,
+  resolveAttributionAxis,
+  sameAcIdSet,
+  sameSpecPath,
+  type AttributionResolution,
+  type SpecAttribution,
+  type SpecBindingFromAnnotations,
+} from './playwright-reporter-attribution.js';
 import type {
   PlaywrightAnnotationLike,
   PlaywrightAttachmentLike,
@@ -18,14 +36,6 @@ const VALID_STATUSES = new Set<PlaywrightTestStatus>([
 ]);
 const LEGACY_AC_ANNOTATION_TYPES = new Set(['ac']);
 const AC_ANNOTATION_TYPES = new Set(['ac', 'ac-id', 'acid', 'acids']);
-const SPEC_PATH_ANNOTATION_TYPES = new Set(['spec', 'spec-path', 'specpath']);
-const SPEC_SHA_ANNOTATION_TYPES = new Set([
-  'spec-sha256',
-  'specsha256',
-  'spec-digest',
-  'specdigest',
-]);
-const MODE_ANNOTATION_TYPES = new Set(['mode', 'evidence-mode', 'evidence']);
 
 export function normalizeStatus(raw: string): PlaywrightTestStatus {
   if (VALID_STATUSES.has(raw as PlaywrightTestStatus)) {
@@ -186,154 +196,6 @@ export function collectExplicitAcIds(
     }
   }
   return extractAcIds(parts.join(' '));
-}
-
-function collectDistinctAnnotationValues(
-  annotations: readonly PlaywrightAnnotationLike[],
-  types: ReadonlySet<string>,
-): string[] {
-  const values: string[] = [];
-  for (const annotation of annotations) {
-    if (types.has(annotation.type.trim().toLowerCase())) {
-      const value = annotation.description?.trim();
-      if (value && value.length > 0 && !values.includes(value)) {
-        values.push(value);
-      }
-    }
-  }
-  return values;
-}
-
-function modeValuesAmbiguous(annotations: readonly PlaywrightAnnotationLike[]): boolean {
-  const values = new Set<string>();
-  for (const annotation of annotations) {
-    if (!MODE_ANNOTATION_TYPES.has(annotation.type.trim().toLowerCase())) {
-      continue;
-    }
-    const raw = annotation.description?.trim();
-    if (!raw) {
-      continue;
-    }
-    const token = raw.toLowerCase();
-    const normalized = token === 'ui' || token === '界面'
-      ? 'ui'
-      : token === 'logic' || token === '逻辑'
-        ? 'logic'
-        : `invalid:${token}`;
-    values.add(normalized);
-  }
-  return values.size > 1;
-}
-
-export interface SpecBindingFromAnnotations {
-  specPath?: string;
-  specSha256?: string;
-  /** Any attribution axis (path, digest, evidence mode) is inconsistent. */
-  ambiguous: boolean;
-  /** The path axis is inconsistent, so no path can be trusted. */
-  pathAmbiguous: boolean;
-  /** The digest axis is inconsistent, so no digest can be trusted. */
-  shaAmbiguous: boolean;
-  /** Only the evidence mode axis is inconsistent; path and digest stay usable. */
-  modeAmbiguous: boolean;
-}
-
-export function extractSpecBindingFromAnnotations(
-  annotations: readonly PlaywrightAnnotationLike[],
-): SpecBindingFromAnnotations {
-  const paths = collectDistinctAnnotationValues(annotations, SPEC_PATH_ANNOTATION_TYPES);
-  const shas = collectDistinctAnnotationValues(annotations, SPEC_SHA_ANNOTATION_TYPES);
-  const pathAmbiguous = paths.length > 1;
-  const shaAmbiguous = shas.length > 1;
-  const modeAmbiguous = modeValuesAmbiguous(annotations);
-  return {
-    ...(pathAmbiguous ? {} : paths[0] !== undefined ? { specPath: paths[0] } : {}),
-    ...(shaAmbiguous ? {} : shas[0] !== undefined ? { specSha256: shas[0] } : {}),
-    ambiguous: pathAmbiguous || shaAmbiguous || modeAmbiguous,
-    pathAmbiguous,
-    shaAmbiguous,
-    modeAmbiguous,
-  };
-}
-
-export interface SpecAttribution {
-  specPath?: string;
-  specSha256?: string;
-  /** Flat fields and annotations disagree, so the attribution must be rejected. */
-  conflict: boolean;
-  /** Any axis (path, digest, evidence mode) is inconsistent. */
-  ambiguous: boolean;
-  pathAmbiguous: boolean;
-  shaAmbiguous: boolean;
-  modeAmbiguous: boolean;
-}
-
-/**
- * Merges the flat Format A spec fields with the annotation-derived binding.
- * Conflicting sources are rejected instead of silently preferring one of them,
- * and a path or digest that stays unambiguous survives a mode-only conflict.
- */
-export function mergeSpecAttribution(
-  flat: { specPath?: string; specSha256?: string },
-  annotated: SpecBindingFromAnnotations,
-): SpecAttribution {
-  const pathConflict =
-    flat.specPath !== undefined &&
-    annotated.specPath !== undefined &&
-    !sameSpecPath(flat.specPath, annotated.specPath);
-  const shaConflict =
-    flat.specSha256 !== undefined &&
-    annotated.specSha256 !== undefined &&
-    flat.specSha256 !== annotated.specSha256;
-  if (pathConflict || shaConflict) {
-    return {
-      conflict: true,
-      ambiguous: true,
-      pathAmbiguous: annotated.pathAmbiguous,
-      shaAmbiguous: annotated.shaAmbiguous,
-      modeAmbiguous: annotated.modeAmbiguous,
-    };
-  }
-  const specPath = annotated.pathAmbiguous ? undefined : flat.specPath ?? annotated.specPath;
-  const specSha256 = annotated.shaAmbiguous ? undefined : flat.specSha256 ?? annotated.specSha256;
-  return {
-    ...(specPath !== undefined ? { specPath } : {}),
-    ...(specSha256 !== undefined ? { specSha256 } : {}),
-    conflict: false,
-    ambiguous: annotated.ambiguous,
-    pathAmbiguous: annotated.pathAmbiguous,
-    shaAmbiguous: annotated.shaAmbiguous,
-    modeAmbiguous: annotated.modeAmbiguous,
-  };
-}
-
-/** Normalizes a repo-relative spec path for comparison; unsafe paths yield undefined. */
-export function normalizeComparableSpecPath(raw: string): string | undefined {
-  const trimmed = raw.trim().replace(/\\/g, '/');
-  if (trimmed.length === 0) {
-    return undefined;
-  }
-  if (trimmed.startsWith('/') || /^[A-Za-z]:\//.test(trimmed)) {
-    return undefined;
-  }
-  const normalized = path.posix.normalize(trimmed);
-  if (
-    normalized.length === 0 ||
-    normalized === '.' ||
-    normalized === '..' ||
-    normalized.startsWith('../') ||
-    path.posix.isAbsolute(normalized)
-  ) {
-    return undefined;
-  }
-  return normalized;
-}
-
-/** True when both paths denote the same repo-relative spec file. */
-export function sameSpecPath(left: string, right: string): boolean {
-  const leftKey = normalizeComparableSpecPath(left);
-  const rightKey = normalizeComparableSpecPath(right);
-  return leftKey !== undefined && rightKey !== undefined && leftKey === rightKey;
 }
 
 export function hasAmbiguousBindingAnnotations(

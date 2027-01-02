@@ -1,4 +1,5 @@
 import { ConfigError } from '../core/errors.js';
+import { findRepoRelativePathProblem } from '../core/safe-path.js';
 import type { EvidenceMode } from '../core/spec-parser.js';
 
 export const UI_EXECUTION_ENV = 'COPILOT_DELIVER_UI_EXECUTION_JSON';
@@ -31,13 +32,6 @@ const REQUIRED_KEYS = ['runId', 'round', 'commitSha', 'specPath', 'specSha256'] 
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-/**
- * Repo-relative POSIX path whitelist: unicode letters, digits, marks, spaces and
- * the safe path punctuation. Control characters, quotes, backslashes and shell
- * metacharacters stay rejected, and traversal is blocked by the segment checks.
- */
-const SPEC_PATH_PATTERN = /^[\p{L}\p{N}\p{M} _./@+-]+$/u;
-
 function fail(message: string): never {
   throw new ConfigError(`Invalid ${UI_EXECUTION_ENV}: ${message}`);
 }
@@ -47,25 +41,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function validateSpecPath(value: unknown): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 512) {
+  if (typeof value !== 'string') {
     fail('specPath must be a non-empty repo-relative POSIX path');
   }
-  if (value.trim().length === 0) {
+  const problem = findRepoRelativePathProblem(value);
+  if (problem === 'empty' || problem === 'too-long') {
     fail('specPath must be a non-empty repo-relative POSIX path');
   }
-  if (!SPEC_PATH_PATTERN.test(value)) {
+  if (problem === 'unsupported-characters') {
     fail('specPath contains unsupported characters');
   }
-  const segments = value.split('/');
-  if (
-    value.startsWith('/') ||
-    value.endsWith('/') ||
-    /^[A-Za-z]:/.test(value) ||
-    segments.some((segment) => {
-      const trimmed = segment.trim();
-      return trimmed.length === 0 || trimmed === '.' || trimmed === '..';
-    })
-  ) {
+  if (problem !== undefined) {
     fail('specPath must be a normalized repo-relative POSIX path');
   }
   return value;
