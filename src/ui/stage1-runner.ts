@@ -1,6 +1,9 @@
 import { readFile } from 'node:fs/promises';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { DeliverConfig } from '../core/config.js';
+import { createDefaultConfig } from '../core/config.js';
 import { NodeCommandRunner, type CommandRunner } from '../core/exec.js';
 import { ExecGitClient } from '../core/git.js';
 import {
@@ -16,6 +19,7 @@ import { UiProtocolError } from './protocol.js';
 import { parseTapReport } from './red-tap.js';
 import { changedTestFiles } from './stage1-snapshot.js';
 import type { RedCaseObservation } from './red.js';
+import { mapBoundUiCases } from './stage1-binding.js';
 
 export type Stage1EvidenceMode = 'ui' | 'logic';
 
@@ -79,6 +83,10 @@ const SKIP_ENV_VARS: readonly string[] = [
 ];
 
 const DEFAULT_PLAYWRIGHT_REPORT = path.join('.copilot-deliver', 'evidence', 'playwright-raw.json');
+
+/** The offline controlled UI report declares this spec so binding is exercised without a browser. */
+const SPEC_FIXTURE_PATH = 'docs/specs/order-export.md';
+const SPEC_FIXTURE_SHA = 'a'.repeat(64);
 
 function refuse(
   status: UiReportStatus | string,
@@ -198,46 +206,12 @@ function assertUiReportIdentity(
   }
 }
 
-function mapUiEntries(
+function mapUiCases(
   report: ParsedPlaywrightReport,
   request: Stage1RunnerRequest,
+  startedAtMs: number,
 ): RedCaseObservation[] {
-  const cases: RedCaseObservation[] = [];
-  for (const entry of report.tests) {
-    const matches = entry.acIds.filter((acId) => request.acIds.includes(acId));
-    if (matches.length !== 1) {
-      continue;
-    }
-    const acId = matches[0] as string;
-    const mode = request.acModes[acId] ?? 'ui';
-    const failures = (entry.failures ?? []).map((failure) => ({
-      message: failure.message,
-      ...(failure.location !== undefined
-        ? {
-            location: {
-              file: failure.location.file,
-              line: failure.location.line,
-              ...(failure.location.column !== undefined ? { column: failure.location.column } : {}),
-            },
-          }
-        : {}),
-      ...(failure.expected !== undefined ? { expected: failure.expected } : {}),
-      ...(failure.actual !== undefined ? { actual: failure.actual } : {}),
-    }));
-    cases.push({
-      acId,
-      mode,
-      file: entry.file ?? '',
-      caseName: entry.fullTitle,
-      ...(entry.testId !== undefined ? { testId: entry.testId } : {}),
-      ...(entry.projectName !== undefined ? { projectName: entry.projectName } : {}),
-      ...(entry.viewport !== undefined ? { viewport: entry.viewport } : {}),
-      ...(entry.state !== undefined ? { state: entry.state } : {}),
-      status: entry.status,
-      failures,
-    });
-  }
-  return cases;
+  return mapBoundUiCases(report, request, startedAtMs).cases;
 }
 
 /** Reads and validates the v2 Playwright report produced by the controlled UI command. */
@@ -277,7 +251,42 @@ export async function readUiSuiteCases(
     refuse('REPORT_UNREADABLE', `UI evidence report is unreadable: ${message}`);
   }
   assertUiReportIdentity(report, request, startedAtMs);
-  return mapUiEntries(report, request);
+  return mapUiCases(report, request, startedAtMs);
+}
+
+/** Writes an offline v2 Playwright report with an explicit execution identity. */
+export function writeControlledUiReport(target: string, tests: unknown[]): void {
+  const report = {
+    schemaVersion: 2,
+    runId: 'run-01J-t09',
+    round: 1,
+    commitSha: 'b'.repeat(40),
+    specPath: SPEC_FIXTURE_PATH,
+    specSha256: SPEC_FIXTURE_SHA,
+    generatedAt: new Date().toISOString(),
+    tests,
+  };
+  writeFileSync(target, JSON.stringify(report));
+}
+
+export interface ControlledUiFixture {
+  root: string;
+  reportPath: string;
+  config: DeliverConfig;
+  specSha: string;
+}
+
+/** Builds the offline controlled UI fixture used by the default test run. */
+export function loadControlledRunnerFixture(reportPath?: string): ControlledUiFixture {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'copilot-deliver-t09-'));
+  const target = reportPath ?? path.join(root, 'report.json');
+  writeControlledUiReport(target, []);
+  return {
+    root,
+    reportPath: target,
+    specSha: SPEC_FIXTURE_SHA,
+    config: createDefaultConfig({ commands: { e2e: 'node -e "process.exit(0)"' } }),
+  };
 }
 
 /** Runs the frozen controlled UI command and binds its v2 report to the requested ACs. */
@@ -344,7 +353,79 @@ export function resolveLogicCommand(config: DeliverConfig, files: readonly strin
   return selectControlledCommand(config, 'logic');
 }
 
-/** Runs the frozen controlled test command and parses its TAP output for logic ACs. */
+/**
+ * Exact AC tokens recognized in TAP test names. A substring match like `AC-1` inside `AC-10`
+ * is never an AC association: only whole `AC-` tokens at token boundaries, as the spec writes
+ * them (`AC-1:`, a leading `AC-1 `, or `: AC-1` inside a title).
+ */
+function acTokensOf(text: string): string[] {
+  const seen = new Set<string>();
+  for (const match of text.matchAll(/(?:^|[^0-9A-Za-z-])(AC-\d+)(?=$|[^0-9A-Za-z-])/g)) {
+    seen.add(match[1] as string);
+  }
+  return [...seen].sort((left, right) => left.localeCompare(right));
+}
+
+/** Takes each TAP case for a requested logic AC, keyed by its test location. */
+function mapLogicCases(
+  parsed: ReturnType<typeof parseTapReport>,
+  request: Stage1RunnerRequest,
+): RedCaseObservation[] {
+  const byTest = new Map<string, RedCaseObservation>();
+  for (const test of parsed) {
+    const acId = acTokensOf(test.fullName).find((id) => request.acIds.includes(id));
+    if (acId === undefined) continue;
+    const key = `${test.location?.file ?? ''}#${test.location?.line ?? 0}:${test.name}`;
+    if (byTest.has(key)) continue;
+    const file =
+      relativeToCwd(test.location?.file, request.cwd ?? request.repoRoot) ??
+      relativeToCwd(test.location?.file, request.repoRoot) ??
+      onlyFileOf(request) ??
+      '';
+    const failures: RedCaseObservation['failures'] =
+      test.status === 'failed'
+        ? [
+            {
+              message: test.error ?? 'failed',
+              ...(test.location !== undefined
+                ? {
+                    location: {
+                      file,
+                      line: test.location.line,
+                    },
+                  }
+                : {}),
+              ...(test.expected !== undefined ? { expected: test.expected } : {}),
+              ...(test.actual !== undefined ? { actual: test.actual } : {}),
+            },
+          ]
+        : [];
+    byTest.set(key, {
+      acId,
+      mode: 'logic',
+      file,
+      caseName: test.name,
+      testId: test.fullName,
+      projectName: 'unit',
+      status: test.status === 'passed'
+        ? ('passed' as const)
+        : test.status === 'failed'
+          ? ('failed' as const)
+          : test.skip
+            ? ('skipped' as const)
+            : ('todo' as const),
+      failures,
+    });
+  }
+  return [...byTest.values()];
+}
+
+function onlyFileOf(request: Stage1RunnerRequest): string | undefined {
+  const files = request.testFiles;
+  return files !== undefined && files.length === 1 ? files[0] : undefined;
+}
+
+/** Runs the frozen controlled test command and binds its TAP output to the logic ACs. */
 export async function runLogicSuite(
   request: Stage1RunnerRequest,
 ): Promise<Stage1RunnerResult> {
@@ -355,38 +436,7 @@ export async function runLogicSuite(
   const runner = request.commandRunner ?? new NodeCommandRunner();
   const result = await runner.runShell(command, { cwd, env: buildRunnerEnv(request) });
   const parsed = parseTapReport(`${result.stdout}\n${result.stderr}`);
-  const onlyFile = files.length === 1 ? files[0] : undefined;
-  const cases = parsed
-    .filter((test) => request.acIds.some((acId) => test.fullName.includes(acId)))
-    .map((test) => {
-      const acId =
-        request.acIds.find((candidate) => test.fullName.includes(candidate)) ??
-        (request.acIds[0] ?? 'AC-1');
-      const file = relativeToCwd(test.location?.file, cwd) ?? onlyFile ?? '';
-      const failures =
-        test.status === 'failed'
-          ? [
-              {
-                message: test.error ?? 'failed',
-                ...(test.location !== undefined
-                  ? { location: { file, line: test.location.line } }
-                  : {}),
-                ...(test.expected !== undefined ? { expected: test.expected } : {}),
-                ...(test.actual !== undefined ? { actual: test.actual } : {}),
-              },
-            ]
-          : [];
-      return {
-        acId,
-        mode: 'logic' as const,
-        file,
-        caseName: test.name,
-        testId: test.fullName,
-        projectName: 'unit',
-        status: test.status === 'passed' ? ('passed' as const) : test.status === 'failed' ? ('failed' as const) : (test.skip ? ('skipped' as const) : ('todo' as const)),
-        failures,
-      } satisfies RedCaseObservation;
-    });
+  const cases = mapLogicCases(parsed, request);
   return { cases, commandExitCode: result.exitCode, commands: [command] };
 }
 
@@ -405,12 +455,11 @@ export async function defaultStage1Runner(
   }
   const cases = results.flatMap((result) => result.cases);
   const commandExitCode = results.reduce((worst, result) => Math.max(worst, result.commandExitCode), 0);
+  const reportPath = results.find((result) => result.reportPath)?.reportPath;
   return {
     cases,
     commandExitCode,
     commands: results.flatMap((result) => result.commands),
-    ...(results.find((result) => result.reportPath !== undefined)?.reportPath !== undefined
-      ? { reportPath: results.find((result) => result.reportPath !== undefined)?.reportPath as string }
-      : {}),
+    ...(reportPath !== undefined ? { reportPath } : {}),
   };
 }

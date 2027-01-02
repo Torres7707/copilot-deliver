@@ -90,6 +90,27 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     expect(binding?.assertion).toMatchObject({ file: CSV_TEST, line: 4 });
   });
 
+  it('logic evidence matches exact AC tokens, never substrings', async () => {
+    for (const [name, body, expectedPhase] of [
+      ['substring AC-20', "test('AC-20 must not match AC-2', () => assert.equal(toCsv(['a,b']), 'a,b'));", 'repair'],
+      ['substring AC-21', "test('AC-21 must not match AC-2', () => assert.equal(toCsv(['a,b']), 'a,b'));", 'repair'],
+    ] as const) {
+      const f = await createStage1Fixture();
+      const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+      await writeRepoFile(
+        f.root,
+        CSV_TEST,
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { toCsv } from '../src/csv.ts';\n" + body + '\n',
+      );
+      const result = await applyRecordRed(
+        prepared.state,
+        { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: body.slice(6), expectedFailure: 'summary' }] },
+        ctxOf(f),
+      );
+      expect(result.phase, name).toBe(expectedPhase);
+    }
+  });
+
   it('rejects fake red, no assertion, skipped test, and environment errors', async () => {
     for (const [name, body] of [
       ['passed', "test('AC-2 escapes commas', () => assert.equal(toCsv(['a']), 'a'));"],
