@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -208,6 +208,101 @@ describe('T13 sealed review packet', { timeout: 30_000 }, () => {
     expect(report).toContain('AC-1');
     const packetBytes = await readFile(sealed.path, 'utf8');
     expect(packetBytes).not.toContain(sealed.sha256);
+  });
+
+  it('keeps the round report immutable and refuses different bytes', async () => {
+    const root = await makeRepo();
+    const sealed = await sealUiPacket({
+      repoRoot: root,
+      evidenceOutputDir: EVIDENCE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+      round: 1,
+      document: baseDocument(),
+    });
+    const reportOptions = {
+      repoRoot: root,
+      evidenceOutputDir: EVIDENCE_DIR,
+      scope: SCOPE,
+      runId: RUN_ID,
+      round: 1,
+      document: sealed.document,
+      packetSha256: sealed.sha256,
+      packetRelativePath: sealed.relativePath,
+    };
+    const firstPath = await writeUiRoundReport(reportOptions);
+    const original = await readFile(firstPath, 'utf8');
+    const replayPath = await writeUiRoundReport(reportOptions);
+    expect(replayPath).toBe(firstPath);
+    expect(await readFile(firstPath, 'utf8')).toBe(original);
+
+    await expect(
+      writeUiRoundReport({
+        ...reportOptions,
+        document: baseDocument({ commitSha: 'f'.repeat(40) }),
+      }),
+    ).rejects.toMatchObject({ reasonCode: 'POLICY_REFUSED', exitCode: 2 });
+    await expect(
+      writeUiRoundReport({ ...reportOptions, packetSha256: 'e'.repeat(64) }),
+    ).rejects.toMatchObject({ reasonCode: 'POLICY_REFUSED', exitCode: 2 });
+    expect(await readFile(firstPath, 'utf8')).toBe(original);
+  });
+
+  it('refuses an absolute evidenceOutputDir outside repoRoot for packet and report', async () => {
+    const root = await makeRepo();
+    const outside = await makeRepo();
+    await expect(
+      sealUiPacket({
+        repoRoot: root,
+        evidenceOutputDir: outside,
+        scope: SCOPE,
+        runId: RUN_ID,
+        round: 1,
+        document: baseDocument(),
+      }),
+    ).rejects.toMatchObject({ exitCode: 2 });
+    await expect(
+      writeUiRoundReport({
+        repoRoot: root,
+        evidenceOutputDir: outside,
+        scope: SCOPE,
+        runId: RUN_ID,
+        round: 1,
+        document: baseDocument(),
+        packetSha256: 'e'.repeat(64),
+        packetRelativePath: 'packet.json',
+      }),
+    ).rejects.toMatchObject({ exitCode: 2 });
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  it('refuses a symlinked ancestor beneath repoRoot for packet and report', async () => {
+    const root = await makeRepo();
+    const outside = await makeRepo();
+    await symlink(outside, path.join(root, 'linked-evidence'));
+    await expect(
+      sealUiPacket({
+        repoRoot: root,
+        evidenceOutputDir: 'linked-evidence',
+        scope: SCOPE,
+        runId: RUN_ID,
+        round: 1,
+        document: baseDocument(),
+      }),
+    ).rejects.toMatchObject({ exitCode: 2 });
+    await expect(
+      writeUiRoundReport({
+        repoRoot: root,
+        evidenceOutputDir: 'linked-evidence',
+        scope: SCOPE,
+        runId: RUN_ID,
+        round: 1,
+        document: baseDocument(),
+        packetSha256: 'e'.repeat(64),
+        packetRelativePath: 'packet.json',
+      }),
+    ).rejects.toMatchObject({ exitCode: 2 });
+    expect(await readdir(outside)).toEqual([]);
   });
 
   it('reports missing and tampered attachments so the AC stays unverified', async () => {

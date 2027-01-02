@@ -2,15 +2,18 @@ import { readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { CommandOptions } from '../../src/core/exec.js';
 import { finalizeUiRun } from '../../src/ui/finalize.js';
+import { listUiDirtyPaths, runUiProductionRound } from '../../src/ui/finalize-round.js';
 import { assertNoHandoffParamsInPacket, buildSealedHandoffTarget } from '../../src/ui/handoff.js';
 import { loadUiRunState } from '../../src/ui/store.js';
-import { cleanupTempDirs } from '../evidence/evidence-test-helpers.js';
+import { cleanupTempDirs, realRunner } from '../evidence/evidence-test-helpers.js';
 import {
   createProject,
   createRun,
   EVIDENCE_DIR,
   roundDir,
+  SPEC_PATH,
   RUN_ID,
   SCOPE,
   sha256,
@@ -19,6 +22,8 @@ import {
   staleReport,
   writeFileAt,
 } from './finalize-round-helpers.js';
+
+const WORKTREE_KEY = 'w-cf5df045f23884b9';
 
 afterEach(async () => {
   await cleanupTempDirs();
@@ -193,6 +198,60 @@ describe('T13 production evidence round', { timeout: 120_000 }, () => {
       await readFile(path.join(fixture.dir, 'reports', 'playwright-report.json'), 'utf8'),
     ) as Record<string, unknown>;
     expect(report.commitSha).toBe(fixture.commitSha);
+  });
+
+  it('fails closed when git status fails and stops before gates or evidence', async () => {
+    const fixture = await createProject();
+    const shellCalls: string[] = [];
+    const failingRunner = {
+      async run(cmd: string, args: string[], opts?: CommandOptions) {
+        if (cmd === 'git' && args[0] === 'status') {
+          return {
+            command: cmd,
+            args,
+            stdout: '',
+            stderr: 'fatal: injected status failure',
+            exitCode: 128,
+            durationMs: 1,
+          };
+        }
+        return realRunner.run(cmd, args, opts);
+      },
+      async runShell(command: string, opts?: CommandOptions) {
+        shellCalls.push(command);
+        return realRunner.runShell(command, opts);
+      },
+    };
+
+    await expect(listUiDirtyPaths(fixture.dir, failingRunner)).rejects.toMatchObject({
+      reasonCode: 'PRECONDITION_FAILED',
+      exitCode: 2,
+    });
+
+    let gatesCalled = false;
+    await expect(
+      runUiProductionRound(
+        {
+          cwd: fixture.dir,
+          worktreeKey: WORKTREE_KEY,
+          runId: RUN_ID,
+          scope: SCOPE,
+          round: 1,
+          finalCommit: fixture.commitSha,
+          baseSha: fixture.baseSha,
+          specPath: SPEC_PATH,
+        },
+        {
+          commandRunner: failingRunner,
+          runGates: async () => {
+            gatesCalled = true;
+            throw new Error('gates must not run after a failed status probe');
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ reasonCode: 'PRECONDITION_FAILED', exitCode: 2 });
+    expect(gatesCalled).toBe(false);
+    expect(shellCalls).toEqual([]);
   });
 
   it('refuses a report that carries an expired commit SHA', async () => {

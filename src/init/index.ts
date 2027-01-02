@@ -255,18 +255,6 @@ export async function runInit(options: InitOptions): Promise<InitResult> {
       yes: options.yes,
       dryRun: options.dryRun,
       force: options.force,
-      plan: {
-        cwd: plan.cwd,
-        hasPackageJson: plan.hasPackageJson,
-        actions: plan.actions.map((action) => ({
-          path: action.path,
-          action: action.action === 'update' ? 'update' : action.action === 'create' ? 'create' : 'skip',
-          reason: action.reason,
-          content: action.content,
-        })),
-        preservedCustomSkills: plan.preservedCustomSkills,
-        warnings: plan.warnings,
-      },
     });
     return {
       ok: result.ok,

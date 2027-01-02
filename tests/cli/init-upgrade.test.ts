@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -288,5 +288,47 @@ describe('CLI init --upgrade/--rollback wiring', () => {
     expect(rolled.code).toBe(0);
     expect(rolled.stdout).toContain('Rolled back 20 file(s).');
     expect(rolled.stdout).toContain('.github/skills/grill-spec/SKILL.md');
+  });
+
+  it('refuses init --upgrade --yes with exit 1 on blocking hazards and writes nothing', async () => {
+    const cwd = await makeProject();
+    await mkdir(path.join(cwd, '.vscode'), { recursive: true });
+    await writeFile(
+      path.join(cwd, '.vscode', 'settings.json'),
+      JSON.stringify({ 'chat.tools.terminal.autoApprove': { 'rm -rf': true } }),
+      'utf8',
+    );
+    const before = await snapshotFiles(cwd);
+
+    const json = await captureCli([
+      'node',
+      'copilot-deliver',
+      'init',
+      '--cwd',
+      cwd,
+      '--upgrade',
+      '--yes',
+      '--json',
+    ]);
+    expect(json.code).toBe(1);
+    const payload = JSON.parse(json.stdout) as CliInitPayload;
+    expect(payload.ok).toBe(false);
+    expect(payload.writtenFiles).toEqual([]);
+    expect(payload.plan.warnings.join('\n')).toMatch(/overbroad-allow/u);
+    expect(await snapshotFiles(cwd)).toEqual(before);
+
+    const text = await captureCli([
+      'node',
+      'copilot-deliver',
+      'init',
+      '--cwd',
+      cwd,
+      '--upgrade',
+      '--yes',
+    ]);
+    expect(text.code).toBe(1);
+    expect(text.stdout).toContain('Aborted upgrade');
+    expect(text.stdout).toContain('overbroad-allow');
+    expect(await snapshotFiles(cwd)).toEqual(before);
   });
 });

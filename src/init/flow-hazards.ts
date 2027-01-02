@@ -18,6 +18,13 @@ export interface UpgradeAssetIssue {
     | 'custom-config';
   path: string;
   detail: string;
+  /** Blocking hazards refuse apply even with `--yes`; informational ones are preserved. */
+  blocking?: boolean;
+}
+
+/** Blocking hazards stop an upgrade apply; informational hazards are reported and preserved. */
+export function isBlockingUpgradeHazard(issue: UpgradeAssetIssue): boolean {
+  return issue.blocking === true;
 }
 
 export interface AssetContext {
@@ -171,12 +178,14 @@ export async function checkUpgradeAssets(cwd: string): Promise<UpgradeAssetIssue
         kind: 'legacy-stop',
         path: '.github/hooks/hooks.json',
         detail: `legacy stop hook "${command.slice(0, 60)}" is preserved in order; the Runner keeps its stop signal`,
+        blocking: false,
       });
     } else if (!hasAgentStop) {
       issues.push({
         kind: 'legacy-stop',
         path: '.github/hooks/hooks.json',
         detail: 'v0.1.2 stop-only hook has no UI agentStop signal; upgrade preserves stop order and adds agentStop',
+        blocking: false,
       });
     }
   }
@@ -188,6 +197,7 @@ export async function checkUpgradeAssets(cwd: string): Promise<UpgradeAssetIssue
         kind: 'model-less-handoff',
         path: '.github/agents/deliver.agent.md',
         detail: 'legacy handoff entries carry no explicit model; P1 BLOCKED keeps the native card closed',
+        blocking: true,
       });
     }
   }
@@ -200,6 +210,7 @@ export async function checkUpgradeAssets(cwd: string): Promise<UpgradeAssetIssue
         kind: 'model-less-handoff',
         path: agentPath,
         detail: 'a pinned model id is not portable; handoff requires an explicit user-chosen model',
+        blocking: true,
       });
     }
   }
@@ -213,6 +224,7 @@ export async function checkUpgradeAssets(cwd: string): Promise<UpgradeAssetIssue
         kind: 'overbroad-allow',
         path: VSCODE_SETTINGS_PATH,
         detail: `${VSCODE_SETTINGS_PATH} auto-approves "${command}"; narrow it to the read-only gate commands`,
+        blocking: true,
       });
     }
   }
@@ -222,15 +234,23 @@ export async function checkUpgradeAssets(cwd: string): Promise<UpgradeAssetIssue
       kind: 'custom-skill',
       path: skillPath,
       detail: `Custom ${skillPath} is team-owned; it is preserved and never overwritten`,
+      blocking: false,
     });
   }
 
+  const officialNewAssetsPresent = NEW_ASSET_PATHS.filter(
+    (relPath) => ctx.enabledAssets.has(relPath) && !ctx.customSkills.includes(relPath),
+  );
   const missingNewAssets = NEW_ASSET_PATHS.filter((relPath) => !ctx.enabledAssets.has(relPath));
   if (ctx.enabledAssets.size > 0 && missingNewAssets.length > 0) {
+    const halfMigrated = officialNewAssetsPresent.length > 0;
     issues.push({
       kind: 'mixed-assets',
       path: '.github/',
-      detail: `mixed assets (v0.1.2/v0.2.0: missing ${missingNewAssets.join(', ')}); upgrade reconciles them`,
+      detail: `mixed assets (v0.1.2/v0.2.0: missing ${missingNewAssets.join(', ')}); ${
+        halfMigrated ? 'partial v0.2.0 assets must be reconciled first' : 'upgrade reconciles them'
+      }`,
+      blocking: halfMigrated,
     });
   }
   if (ctx.hooksVersion !== null && ctx.hooksVersion !== 1) {
@@ -238,6 +258,7 @@ export async function checkUpgradeAssets(cwd: string): Promise<UpgradeAssetIssue
       kind: 'mixed-version',
       path: '.github/hooks/hooks.json',
       detail: `.github/hooks/hooks.json declares version ${ctx.hooksVersion} instead of supported version 1`,
+      blocking: true,
     });
   }
   return issues;
