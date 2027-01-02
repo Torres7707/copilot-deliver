@@ -147,10 +147,10 @@ async function collectAxeForTest(
   attachmentsOut: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }>,
 ): Promise<AxeSnapshot> {
   const snapshot: AxeSnapshot = { sawSource: false, violations: 0, notes: [], failed: false };
-  const sealed = ctx.sealed?.axe.get(testId);
+  const sealedList = ctx.sealed?.axe.get(testId);
   const sealedMode = !ctx.archiveAttachments;
   if (sealedMode) {
-    if (sealed === undefined) {
+    if (sealedList === undefined) {
       if (test.axe.length === 0) {
         return snapshot;
       }
@@ -158,31 +158,33 @@ async function collectAxeForTest(
       snapshot.notes.push(`Missing archived axe attachment for case ${testId}`);
       return snapshot;
     }
-    try {
-      const file = await attachment({
-        archivedRelPath: sealed.path,
-        archivedSha256: sealed.sha256,
-        fileName: path.basename(sealed.path),
-        requireImageExtension: false,
-        kind: 'axe',
-        ctx,
-      });
-      const payload = JSON.parse(file.bytes.toString('utf8')) as unknown;
-      const parsed =
-        typeof payload === 'object' && payload !== null
-          ? parseAxeAttachmentBody(payload as Record<string, unknown>)
-          : undefined;
-      if (parsed?.violationCount === undefined) {
+    for (const sealed of sealedList) {
+      try {
+        const file = await attachment({
+          archivedRelPath: sealed.path,
+          archivedSha256: sealed.sha256,
+          fileName: path.basename(sealed.path),
+          requireImageExtension: false,
+          kind: 'axe',
+          ctx,
+        });
+        const payload = JSON.parse(file.bytes.toString('utf8')) as unknown;
+        const parsed =
+          typeof payload === 'object' && payload !== null
+            ? parseAxeAttachmentBody(payload as Record<string, unknown>)
+            : undefined;
+        if (parsed?.violationCount === undefined) {
+          snapshot.failed = true;
+          snapshot.notes.push(`Invalid axe attachment format: ${sealed.path}`);
+        } else {
+          snapshot.sawSource = true;
+          snapshot.violations += parsed.violationCount;
+          attachmentsOut.push({ path: file.relPath, sha256: file.sha256, testId, ...(sealed.sourcePath !== undefined ? { sourcePath: sealed.sourcePath } : {}) });
+        }
+      } catch (err) {
         snapshot.failed = true;
-        snapshot.notes.push(`Invalid axe attachment format: ${sealed.path}`);
-      } else {
-        snapshot.sawSource = true;
-        snapshot.violations += parsed.violationCount;
-        attachmentsOut.push({ path: file.relPath, sha256: file.sha256, testId, ...(sealed.sourcePath !== undefined ? { sourcePath: sealed.sourcePath } : {}) });
+        snapshot.notes.push(err instanceof Error ? err.message : String(err));
       }
-    } catch (err) {
-      snapshot.failed = true;
-      snapshot.notes.push(err instanceof Error ? err.message : String(err));
     }
     return snapshot;
   }
@@ -303,9 +305,12 @@ async function evaluateStrictUiAc(
       addStrictReason(reasons, 'MISSING_SCREENSHOT');
       notes.push(`No screenshot attachment for case ${bound.testId}`);
     }
+    // Process all screenshots for this bound test (may be multiple viewports/states)
+    const sealedShotList = ctx.sealed?.screenshots.get(bound.testId);
+    let sealedShotIndex = 0;
     for (const image of raw.images) {
       try {
-        const sealedShot = ctx.sealed?.screenshots.get(bound.testId);
+        const sealedShot = sealedShotList?.[sealedShotIndex];
         const file = await attachment({
           ...(sealedShot !== undefined
             ? { archivedRelPath: sealedShot.path, archivedSha256: sealedShot.sha256 }
@@ -315,6 +320,7 @@ async function evaluateStrictUiAc(
           kind: 'image',
           ctx,
         });
+        sealedShotIndex++;
         screenshots.push({
           path: file.relPath,
           sha256: file.sha256,
