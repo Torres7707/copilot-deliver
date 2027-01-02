@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { UiProtocolError } from './protocol.js';
 import {
@@ -205,15 +205,20 @@ export async function verifyUiPacketAttachments(input: {
       missing.push(attachment.path);
       continue;
     }
-    const bytes = await readFileIfExists(target, {
-      rootDir: input.repoRoot,
-      label: 'packet attachment',
-    });
-    if (bytes === null) {
+    // Attachments are binary: the digest is always computed over the raw bytes.
+    let bytes: Buffer;
+    try {
+      const info = await lstat(target);
+      if (!info.isFile()) {
+        missing.push(attachment.path);
+        continue;
+      }
+      bytes = await readFile(target);
+    } catch {
       missing.push(attachment.path);
       continue;
     }
-    if (computeUiPacketDigest(Buffer.from(bytes, 'utf8')) !== attachment.sha256) {
+    if (computeUiPacketDigest(bytes) !== attachment.sha256) {
       mismatched.push(attachment.path);
     }
   }

@@ -71,6 +71,12 @@ export interface UiFinalizeDependencies extends UiFinalizeChecksDependencies {
   writeReport?: typeof writeUiRoundReport;
   writePointer?: typeof writeUiCurrentPointer;
   commandRunner?: NodeCommandRunner;
+  /**
+   * Assets the fixtures commit before the delivery commit H so the frozen delivery surface
+   * contains the trusted commands; production leaves this undefined. The same hook runs for
+   * the provided-evidence path, before the round starts.
+   */
+  prepare?: () => Promise<void>;
 }
 
 interface PacketRef {
@@ -161,6 +167,12 @@ export async function finalizeUiRun(
     ...(request.now !== undefined ? { now: request.now } : {}),
   };
 
+  // Assets the fixture workflow commits before the delivery commit H so the frozen delivery
+  // surface contains the trusted commands; production leaves this undefined.
+  if (deps.prepare !== undefined) {
+    await deps.prepare();
+  }
+
   // Replay: the packet is already sealed and its external digest still matches.
   if (run.phase === 'pending_verifier') {
     const ref = findPacketRef(run.receiptRefs);
@@ -230,7 +242,13 @@ export async function finalizeUiRun(
       ...(request.roundStartedAt !== undefined ? { roundStartedAt: request.roundStartedAt } : {}),
       ...(request.now !== undefined ? { now: request.now } : {}),
     },
-    deps,
+    {
+      ...(deps.runGates !== undefined ? { runGates: deps.runGates } : {}),
+      ...(deps.gatesDependencies !== undefined ? { gatesDependencies: deps.gatesDependencies } : {}),
+      ...(deps.archiveEvidence !== undefined ? { archiveEvidence: deps.archiveEvidence } : {}),
+      ...(deps.verifyEvidence !== undefined ? { verifyEvidence: deps.verifyEvidence } : {}),
+      ...(deps.git !== undefined ? { git: deps.git } : {}),
+    },
   );
 
   if (!checks.ok) {
