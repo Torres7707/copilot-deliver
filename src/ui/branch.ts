@@ -2,7 +2,7 @@ import path from 'node:path';
 import { NodeCommandRunner } from '../core/exec.js';
 import { atomicWriteJson, readFileIfExists, removeFileIfExists, resolveSafeDirPath } from './store-atomic.js';
 import { UiProtocolError } from './protocol.js';
-import { assertFreshUiRun } from './resolve.js';
+import { assertFreshUiRun, assertUiPolicyResolves } from './resolve.js';
 import { resolveCurrentBranchRef, resolveWorktreeScope, uiOpFilePath, uiScopeDir, type WorktreeScope } from './scope.js';
 import {
   acquireWorktreeLock,
@@ -266,7 +266,29 @@ export async function ensureUiDeliveryBranch(
         details: { opId: options.opId, existingInputHash: existingOp.inputHash },
       });
     }
+    const run = existing;
+    // The run may live in another scope after a branch-scope migration; stale is persisted
+    // where the run record actually lives.
+    const runScope = found.scopeId === scope.scope ? scope : { ...scope, scope: found.scopeId };
+    if (run.phase === 'stale') {
+      throw new UiProtocolError('Stale run cannot bind a delivery branch', {
+        reasonCode: 'INVALID_TRANSITION',
+        exitCode: 2,
+        details: { runId: run.runId, phase: run.phase },
+      });
+    }
     if (existingOp) {
+      // A replayed or reconciled op must never bypass a §5.2 State B refusal: the policy is
+      // resolved under the writer lock and a refusal persists `stale` before exiting 2.
+      await assertUiPolicyResolves({
+        cwd: root,
+        stateDir,
+        scope: runScope,
+        commandRunner: runner,
+        resolveApproval: options.resolveApproval,
+        now: options.now,
+        run,
+      });
       if (
         existingOp.status === 'completed' &&
         existingOp.revBefore !== options.expectedRev - 1
@@ -288,23 +310,15 @@ export async function ensureUiDeliveryBranch(
         ? replayResult(replayInput, 'replay', options.opId, existingOp.revBefore + 1)
         : reconcilePending(replayInput);
     }
-    const run = existing;
     const approval = await assertFreshUiRun({
       cwd: root,
       stateDir,
       run,
-      scope,
+      scope: runScope,
       commandRunner: runner,
       resolveApproval: options.resolveApproval,
       now: options.now,
     });
-    if (run.phase === 'stale') {
-      throw new UiProtocolError('Stale run cannot bind a delivery branch', {
-        reasonCode: 'INVALID_TRANSITION',
-        exitCode: 2,
-        details: { runId: run.runId, phase: run.phase },
-      });
-    }
     assertBindablePhase(run);
     return await runLocked({
       runner,

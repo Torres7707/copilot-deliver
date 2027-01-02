@@ -34,4 +34,3 @@ export function sealedAttachmentIndex(entries: readonly StrictEvidenceAcEntry[])
   }
   return { screenshots, axe, logic };
 }
-

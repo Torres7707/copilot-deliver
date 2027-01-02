@@ -22,7 +22,9 @@ import {
   releaseOwnershipClaim,
 } from './store-lock-claims.js';
 import {
+  UI_MAX_PID,
   isSameHost,
+  isValidUiPid,
   lockConflict,
   probePidLiveness,
 } from './store-lock-shared.js';
@@ -39,7 +41,7 @@ export const WorktreeLockSchema = z
     version: z.literal(1),
     worktreeKey: z.string().regex(UI_WORKTREE_KEY_PATTERN),
     host: z.string().min(1),
-    pid: z.number().int().positive(),
+    pid: z.number().int().min(1).max(UI_MAX_PID),
     instance: z.string().min(1),
     lease: z
       .object({
@@ -159,7 +161,7 @@ export async function acquireWorktreeLock(
     });
   }
   const pid = options.pid ?? process.pid;
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
+  if (!isValidUiPid(pid)) {
     throw new UiProtocolError(`Invalid lock pid: ${String(pid)}`, {
       reasonCode: 'INVALID_INPUT',
       exitCode: 1,
