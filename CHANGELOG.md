@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `verifySliceGreen` now binds each AC case by exact file/case/testId/viewport/project instead of trusting the first passed case, and bound non-passing cases take precedence over command-level fallback.
 - Legacy evidence manifests that lack `specSha256`/binding degrade to unverified and can no longer pass a `ui` release gate.
-- Upgrade rollback validates manifest schema and managed-path containment and restores only managed files whose current on-disk bytes equal the recorded `afterContent` (`create` removals also verify `afterSha256`; files modified after upgrade are skipped and preserved); it does not cryptographically authenticate the manifest or `beforeContent` against tampering.
+- Upgrade rollback validates manifest schema and managed-path containment and distinguishes `create` entries (exact `Buffer` byte equality against recorded `afterContent` plus `afterSha256` verification before removal) from `update` entries (UTF-8-decoded `toString('utf8')` string comparison against `afterContent`, where `afterSha256` is optional, skipping files modified after upgrade); it does not cryptographically authenticate the manifest or `beforeContent` against tampering.
 
 ### Notes
 

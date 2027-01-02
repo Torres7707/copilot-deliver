@@ -453,17 +453,36 @@ describe('v0.2.0 review hardening (B1-B3, N1-N3)', () => {
     expect(readDoc('README.zh-CN.md')).toContain('非阻断风险');
   });
 
-  it('scopes rollback integrity without claiming manifest authentication (B3)', () => {
+  it('scopes rollback integrity and distinguishes create byte checks from update UTF-8 string checks (B3)', () => {
     for (const doc of ['README.md', 'README.zh-CN.md', 'docs/trust-boundaries.md', 'CHANGELOG.md']) {
       const text = readDoc(doc);
       expect(text, doc).not.toMatch(/forged manifest/i);
       expect(text, doc).not.toMatch(/伪造[^\n]{0,20}manifest|manifest[^\n]{0,20}伪造/i);
       expect(text, doc).not.toMatch(/content\/digest integrity/i);
+      expect(text, doc).not.toMatch(/on-disk bytes (?:still )?equal the recorded/i);
+      expect(text, doc).not.toMatch(/当前磁盘字节仍等于/);
+      expect(text, doc).not.toMatch(/acts only while current on-disk bytes/i);
       expect(text, doc).toMatch(
         /does not cryptographically authenticate|不会对 manifest 或 `beforeContent` 做密码学认证/,
       );
       expect(text, `${doc} missing afterContent`).toContain('afterContent');
       expect(text, `${doc} missing afterSha256`).toContain('afterSha256');
+      const units = claims(text);
+      const createUnit = units.find(
+        (unit) =>
+          unit.includes('`create`') && unit.includes('Buffer') && unit.includes('afterSha256'),
+      );
+      expect(createUnit, `${doc} create Buffer plus afterSha256 check`).toBeDefined();
+      expect(createUnit).toMatch(/byte equality|exact `Buffer`|精确 `Buffer`|字节比较/);
+      const updateUnit = units.find(
+        (unit) =>
+          unit.includes('`update`') &&
+          unit.includes("toString('utf8')") &&
+          unit.includes('afterContent'),
+      );
+      expect(updateUnit, `${doc} update UTF-8 decoded string check`).toBeDefined();
+      expect(updateUnit).toMatch(/optional|可选/);
+      expect(updateUnit).toMatch(/string comparison|decoded current text|文本|字符串|UTF-8/);
     }
   });
 

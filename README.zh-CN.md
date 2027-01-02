@@ -195,7 +195,7 @@ copilot-deliver evidence --check --spec docs/specs/my-feature.md
 - 非破坏性 v0.1.2 → v0.2.0 升级：用 `copilot-deliver init --upgrade --dry-run` 预览，用 `copilot-deliver init --upgrade --yes` 应用。第二次运行幂等且不写文件。
 - 保留自定义配置、自定义技能（同名团队技能跳过、绝不覆盖）、`.vscode/settings.json`、Hook 顺序、用户 CODEOWNERS 行、feature-map 条目以及既有运行/测试。
 - 阻断性风险拒绝：存在阻断性风险时即使带 `--yes` 也停止且零写入 —— 过宽的终端 auto-approve、旧 `deliver` Agent 含有任何 `handoffs:` 列表项或任何 `send: false` / `send: true` 行（即使该交接已经写明 `model:`）、Agent 模板（包括 `deliver-verifier`）中固定的 `model:`、不支持的 `hooks.json` 版本，或只迁移了一半的 v0.1.2/v0.2.0 混合资产。纯旧 `stop`-only Hook 会按原顺序保留并作为非阻断风险报告。
-- 回滚：用 `copilot-deliver init --rollback --dry-run` 预览，用 `copilot-deliver init --rollback --yes` 恢复。回滚读取 `.copilot-deliver/upgrade-rollback.json`，校验 manifest schema 与受管路径范围，并且仅在当前磁盘字节仍等于记录的 `afterContent` 时执行（`create` 条目在移除前还会校验 `afterSha256`；升级后被修改过的文件会跳过并保留）。它不会对 manifest 或 `beforeContent` 做密码学认证，因此无法防止篡改。
+- 回滚：用 `copilot-deliver init --rollback --dry-run` 预览，用 `copilot-deliver init --rollback --yes` 恢复。回滚读取 `.copilot-deliver/upgrade-rollback.json`，校验 manifest schema 与受管路径范围，并区分条目动作：`create` 条目在移除前要求与记录的 `afterContent` 做精确 `Buffer` 字节比较并校验匹配的 `afterSha256` 摘要，`update` 条目则用按 UTF-8 解码后的当前文本（`toString('utf8')`）与记录的 `afterContent` 比较（`update` 的 `afterSha256` 为可选）后再恢复 `beforeContent`；升级后被修改过的文件会跳过并保留。它不会对 manifest 或 `beforeContent` 做密码学认证，因此无法防止篡改。
 
 ### `ui` 子命令
 
