@@ -119,7 +119,11 @@ export function sanitizeAnnotations(
   annotations: readonly PlaywrightAnnotationLike[],
 ): [sanitized: PlaywrightAnnotationLike[], wasTruncated: boolean] {
   const sanitized: PlaywrightAnnotationLike[] = [];
-  for (const annotation of annotations) {
+  for (let i = 0; i < annotations.length; i += 1) {
+    const annotation = annotations[i];
+    if (annotation === undefined) {
+      continue;
+    }
     const type = annotation.type.trim().toLowerCase();
     if (!ALLOWED_ANNOTATION_TYPES.has(type)) {
       continue;
@@ -136,12 +140,10 @@ export function sanitizeAnnotations(
     }
     sanitized.push(output);
     if (sanitized.length >= MAX_ANNOTATION_COUNT) {
-      // Check if there are more allowed annotations that would have been added
-      const wasTruncated = annotations.slice(sanitized.length).some(
-        (ann) =>
-          ALLOWED_ANNOTATION_TYPES.has(ann.type.trim().toLowerCase()) &&
-          (typeof ann.description !== 'string' || ann.description.trim().length > 0),
-      );
+      // Check if there are more allowed annotations after the current input position.
+      const wasTruncated = annotations
+        .slice(i + 1)
+        .some((ann) => ALLOWED_ANNOTATION_TYPES.has(ann.type.trim().toLowerCase()));
       return [sanitized, wasTruncated];
     }
   }

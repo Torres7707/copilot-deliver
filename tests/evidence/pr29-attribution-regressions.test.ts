@@ -10,6 +10,7 @@ import {
   MAX_ANNOTATION_DESCRIPTION_LENGTH,
   type PlaywrightRawReport,
 } from '../../src/evidence/playwright-reporter.js';
+import { sanitizeAnnotations } from '../../src/evidence/playwright-reporter-sanitize.js';
 import {
   bindEvidenceReport,
   type EvidenceBindingExpectation,
@@ -123,6 +124,14 @@ function allowedAnnotations(primary: RawAnnotation[]): RawAnnotation[] {
     fillers.push({ type: 'state', description: `loaded-${index}` });
   }
   return [...primary, ...fillers];
+}
+function liveAllowedAnnotations(): RawAnnotation[] {
+  return allowedAnnotations([
+    { type: 'ac', description: 'AC-1' },
+    { type: 'spec', description: EXPORT_SPEC_PATH },
+    { type: 'spec-sha256', description: exportSha },
+    { type: 'mode', description: 'ui' },
+  ]);
 }
 
 const BASE_ALLOWED_ANNOTATIONS: RawAnnotation[] = [
@@ -357,6 +366,57 @@ describe('PR #29 attribution regressions', () => {
       expect(result.acs['AC-1']?.reasonCodes).toContain('BINDING_CONFLICT');
     },
   );
+
+  it('does not mark annotations truncated when disallowed tags precede 24 allowed annotations', async () => {
+    const annotations = [
+      { type: 'slow', description: '' },
+      { type: 'skip', description: '' },
+      { type: 'custom-tag', description: 'owner:qa' },
+      ...liveAllowedAnnotations(),
+    ];
+    const [sanitized, wasTruncated] = sanitizeAnnotations(annotations);
+    expect(sanitized).toHaveLength(24);
+    expect(wasTruncated).toBe(false);
+
+    const { raw, parsed } = await runReporter({
+      specPath: EXPORT_SPEC_PATH,
+      annotations,
+    });
+    expect(raw.tests[0]?.annotations).toHaveLength(24);
+    expect(raw.tests[0]?.bindingAmbiguous).not.toBe(true);
+    const result = bindEvidenceReport({ report: parsed, expectation: expectation() });
+    expect(result.acs['AC-1']).toMatchObject({ status: 'bound', allPassed: true });
+    expect(result.acs['AC-1']?.reasonCodes).not.toContain('BINDING_CONFLICT');
+  });
+
+  it('marks annotations truncated when disallowed tags precede 25 allowed annotations', async () => {
+    const annotations = [
+      { type: 'slow', description: '' },
+      { type: 'skip', description: '' },
+      ...liveAllowedAnnotations(),
+      { type: 'state', description: 'loaded-extra' },
+    ];
+    const [sanitized, wasTruncated] = sanitizeAnnotations(annotations);
+    expect(sanitized).toHaveLength(24);
+    expect(wasTruncated).toBe(true);
+
+    const { raw } = await runReporter({
+      specPath: EXPORT_SPEC_PATH,
+      annotations,
+    });
+    expect(raw.tests[0]?.annotations).toHaveLength(24);
+    expect(raw.tests[0]?.bindingAmbiguous).toBe(true);
+  });
+
+  it('treats a 25th allowed annotation with a whitespace-only description as truncation', () => {
+    const annotations = [
+      ...allowedAnnotations(BASE_ALLOWED_ANNOTATIONS),
+      { type: 'state', description: '   ' },
+    ];
+    const [sanitized, wasTruncated] = sanitizeAnnotations(annotations);
+    expect(sanitized).toHaveLength(24);
+    expect(wasTruncated).toBe(true);
+  });
 
   it('round-trips a long flat spec path through reporter, parser and binding with retry metadata', async () => {
     const { raw, parsed } = await runReporter({

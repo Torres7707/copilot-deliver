@@ -379,6 +379,68 @@ describe('case-insensitive record aliases stay isolated', () => {
     expect((await loadUiOpRecord({ ...context, opId: 'op-good' }))?.status).toBe('pending');
   });
 
+  it('does not quarantine-block an aliased op id in a different healthy run', async () => {
+    const repo = await makeTempDir();
+    for (const runId of ['run-1', 'run-2']) {
+      await createUiRunState({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        scope: SCOPE,
+        seed: seed(runId),
+      });
+    }
+    const runOne = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-1' };
+    const runTwo = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-2' };
+    await beginUiOp({ ...runOne, opId: 'op-1', action: 'recheck', inputHash, expectedRev: 1 });
+    await writeFile(
+      uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-1', 'op-1'),
+      '{broken',
+      'utf8',
+    );
+    await expectUiError(loadUiOpRecord({ ...runOne, opId: 'op-1' }), 'CORRUPT_RECORD', 1);
+    expect(await quarantineEntries(repo)).toHaveLength(2);
+
+    const begun = await beginUiOp({
+      ...runTwo,
+      opId: 'OP-1',
+      action: 'recheck',
+      inputHash,
+      expectedRev: 1,
+    });
+    expect(begun.kind).toBe('started');
+    expect(begun.record).toMatchObject({ runId: 'run-2', opId: 'OP-1', status: 'pending' });
+    expect(await loadUiOpRecord({ ...runTwo, opId: 'OP-1' })).toEqual(begun.record);
+  });
+
+  it('fails closed with UNSAFE_PATH for another op under an aliased run id', async () => {
+    const repo = await makeTempDir();
+    await createUiRunState({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      scope: SCOPE,
+      seed: seed('run-1'),
+    });
+    const context = { repoRoot: repo, stateDir: STATE_DIR, scope: SCOPE, runId: 'run-1' };
+    await beginUiOp({ ...context, opId: 'op-1', action: 'recheck', inputHash, expectedRev: 1 });
+    await beginUiOp({ ...context, opId: 'op-2', action: 'recheck', inputHash, expectedRev: 1 });
+    await writeFile(
+      uiOpFilePath(repo, STATE_DIR, SCOPE, 'run-1', 'op-1'),
+      '{broken',
+      'utf8',
+    );
+    await expectUiError(loadUiOpRecord({ ...context, opId: 'op-1' }), 'CORRUPT_RECORD', 1);
+
+    await expectUiError(
+      loadUiOpRecord({ ...context, runId: 'RUN-1', opId: 'op-2' }),
+      'UNSAFE_PATH',
+      2,
+    );
+    expect(await loadUiOpRecord({ ...context, opId: 'op-2' })).toMatchObject({
+      runId: 'run-1',
+      opId: 'op-2',
+    });
+  });
+
   it('fails closed when only a legacy alias marker records the quarantined identity', async () => {
     const repo = await makeTempDir();
     await createUiRunState({

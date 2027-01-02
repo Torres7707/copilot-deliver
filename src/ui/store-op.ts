@@ -22,10 +22,10 @@ import {
   atomicWriteJson,
   isCaseAlias,
   isEnoent,
-  removeFileIfExists,
   resolveRunScopeIdentity,
   resolveSafeDirPath,
 } from './store-atomic.js';
+import { removeRecordFileIfExists } from './store-file-io.js';
 import { listQuarantineMarkers } from './store-quarantine.js';
 import {
   UiOpRecordSchema,
@@ -343,7 +343,7 @@ export async function reconcileUiOp(
       options.runId,
       options.opId,
     );
-    await removeFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
+    await removeRecordFileIfExists(opPath, { rootDir: options.repoRoot, label: 'ui op record' });
     return { kind: 'not_applied' };
   }
   const record = await completeUiOp({

@@ -208,14 +208,25 @@ export async function findCaseAliasQuarantineMarker(
       continue;
     }
     const recordedRunId = marker.metadata.runId;
-    if (typeof recordedRunId === 'string' && isCaseAlias(identity.runId, recordedRunId)) {
-      return marker;
-    }
-    if (kind === 'op' && identity.opId !== undefined) {
-      const recordedOpId = marker.metadata.opId;
-      if (typeof recordedOpId === 'string' && isCaseAlias(identity.opId, recordedOpId)) {
+    if (kind === 'run') {
+      if (typeof recordedRunId === 'string' && isCaseAlias(identity.runId, recordedRunId)) {
         return marker;
       }
+      continue;
+    }
+    if (identity.opId === undefined) {
+      continue;
+    }
+    const recordedOpId = marker.metadata.opId;
+    if (typeof recordedRunId !== 'string' || typeof recordedOpId !== 'string') {
+      continue;
+    }
+    const runExact = recordedRunId === identity.runId;
+    const runAlias = isCaseAlias(identity.runId, recordedRunId);
+    const opExact = recordedOpId === identity.opId;
+    const opAlias = isCaseAlias(identity.opId, recordedOpId);
+    if ((runExact || runAlias) && (opExact || opAlias) && (runAlias || opAlias)) {
+      return marker;
     }
   }
   return null;
