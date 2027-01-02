@@ -1,7 +1,7 @@
 import { lstat } from 'node:fs/promises';
 import os from 'node:os';
 import { UiProtocolError } from './protocol.js';
-import { isEnoent } from './store-atomic.js';
+import { isUiFsRaceError } from './store-io.js';
 
 export const STALE_CLAIM_AGE_MS = 60_000;
 
@@ -84,6 +84,11 @@ export async function isClaimStale(claimPath: string, raw: string): Promise<bool
     const stats = await lstat(claimPath);
     return Date.now() - stats.mtimeMs > STALE_CLAIM_AGE_MS;
   } catch (err) {
-    return isEnoent(err);
+    // A file that vanished belongs to no one; any other stat failure keeps the claim
+    // owner unknown and fails closed.
+    if (isUiFsRaceError(err)) {
+      return true;
+    }
+    return false;
   }
 }

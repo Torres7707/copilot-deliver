@@ -12,6 +12,7 @@ import {
   resolveCanonicalGitDir,
   uiLockPath,
 } from './scope.js';
+import { toUiLockConflictError } from './store-io.js';
 import {
   atomicWriteJson,
   readFileIfExists,
@@ -107,7 +108,12 @@ async function readLockFile(
   lockPath: string,
   gitDir: string,
 ): Promise<WorktreeLockRecord | null> {
-  const raw = await readFileIfExists(lockPath, { rootDir: gitDir, label: 'worktree lock' });
+  const raw = await readFileIfExists(lockPath, {
+    rootDir: gitDir,
+    label: 'worktree lock',
+  }).catch((err: unknown) => {
+    throw toUiLockConflictError(err, 'read ui worktree lock', { path: lockPath });
+  });
   if (raw === null) {
     return null;
   }
@@ -208,6 +214,10 @@ export async function acquireWorktreeLock(
   await resolveSafeDirPath(gitDir, path.dirname(lockPath), {
     create: true,
     label: 'worktree lock directory',
+  }).catch((err: unknown) => {
+    throw toUiLockConflictError(err, 'create ui worktree lock directory', {
+      path: path.dirname(lockPath),
+    });
   });
 
   // All ownership changes serialize through unique, non-replaceable claim files so a crashed
@@ -235,6 +245,8 @@ export async function acquireWorktreeLock(
     await atomicWriteJson(lockPath, parsedRecord.data, {
       rootDir: gitDir,
       label: 'worktree lock',
+    }).catch((err: unknown) => {
+      throw toUiLockConflictError(err, 'write ui worktree lock', { path: lockPath });
     });
     return { path: lockPath, record: parsedRecord.data };
   } finally {
@@ -297,6 +309,8 @@ export async function renewWorktreeLock(
     await atomicWriteJson(lockPath, renewed, {
       rootDir: gitDir,
       label: 'worktree lock',
+    }).catch((err: unknown) => {
+      throw toUiLockConflictError(err, 'renew ui worktree lock', { path: lockPath });
     });
     return renewed;
   } finally {
@@ -331,7 +345,9 @@ export async function releaseWorktreeLock(
         holder: current,
       });
     }
-    await rm(lockPath, { force: true });
+    await rm(lockPath, { force: true }).catch((err: unknown) => {
+      throw toUiLockConflictError(err, 'release ui worktree lock', { path: lockPath });
+    });
     return true;
   } finally {
     await releaseOwnershipClaim(gitDir, claim);

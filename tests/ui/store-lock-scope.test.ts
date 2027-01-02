@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
+import type * as FsPromises from 'node:fs/promises';
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { lstat } from 'node:fs/promises';
 import { NodeCommandRunner } from '../../src/core/exec.js';
 import { UiProtocolError } from '../../src/ui/protocol.js';
@@ -20,8 +21,66 @@ import {
 
 const STATE_DIR = '.copilot-deliver/state';
 const WORKTREE_KEY = 'w-0123456789abcdef';
-const tempDirs: string[] = [];
 const commandRunner = new NodeCommandRunner();
+
+function inject(injection: { op: string; pathIncludes: string; code: string; times: number }): void {
+  mockState.inject = { ...injection, used: 0 };
+}
+
+const mockState = vi.hoisted(() => ({
+  inject: null as null | {
+    op: string;
+    pathIncludes: string;
+    code: string;
+    times: number;
+    used: number;
+  },
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  const maybeFail = (op: string, target: unknown): void => {
+    const inject = mockState.inject;
+    if (!inject || inject.op !== op || inject.used >= inject.times) {
+      return;
+    }
+    const filePath = String(target);
+    if (!filePath.includes(inject.pathIncludes)) {
+      return;
+    }
+    inject.used += 1;
+    const err = new Error(`${inject.code}: simulated ${op} failure`) as NodeJS.ErrnoException;
+    err.code = inject.code;
+    err.syscall = op;
+    err.path = filePath;
+    throw err;
+  };
+  return {
+    ...actual,
+    open: (...args: Parameters<typeof actual.open>) => {
+      maybeFail('open', args[0]);
+      return actual.open(...args);
+    },
+    rename: (...args: Parameters<typeof actual.rename>) => {
+      maybeFail('rename', args[1]);
+      return actual.rename(...args);
+    },
+    readdir: ((...args: Parameters<typeof actual.readdir>) => {
+      maybeFail('readdir', args[0]);
+      return actual.readdir(...(args as Parameters<typeof actual.readdir>));
+    }) as typeof actual.readdir,
+    rm: (...args: Parameters<typeof actual.rm>) => {
+      maybeFail('rm', args[0]);
+      return actual.rm(...args);
+    },
+    rmdir: (...args: Parameters<typeof actual.rmdir>) => {
+      maybeFail('rmdir', args[0]);
+      return actual.rmdir(...args);
+    },
+  };
+});
+
+const tempDirs: string[] = [];
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
@@ -284,6 +343,65 @@ describe('worktree lock path scope independence', () => {
         expect((result.reason as UiProtocolError).reasonCode).toBe('LOCK_CONFLICT');
       }
     }
+    expect(await readdir(claimsDir).catch(() => [])).toEqual([]);
+    expect((await readdir(path.dirname(winner.path))).filter((name) => name.includes('.takeover'))).toEqual([]);
+  });
+
+  it('fails closed instead of taking over when a contender hits an invalid-argument io failure', async () => {
+    const repo = await makeTempRepo();
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const deadPid = child.pid;
+    await new Promise<void>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', () => resolve());
+    });
+    expect(deadPid).toBeDefined();
+    if (!deadPid) {
+      throw new Error('missing dead pid');
+    }
+    const expired = await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 1_000_000,
+    });
+    // Inject an unexpected EINVAL into one contender's claim temp file open: only that
+    // contender must fail closed, and the takeover still grants exactly one winner.
+    inject({ op: 'open', pathIncludes: '.tmp-', code: 'EINVAL', times: 1 });
+    const results = await Promise.allSettled(
+      Array.from({ length: 3 }, () =>
+        acquireWorktreeLock({
+          repoRoot: repo,
+          stateDir: STATE_DIR,
+          worktreeKey: WORKTREE_KEY,
+          ttlMs: 5000,
+          now: 1_010_000,
+        }),
+      ),
+    );
+    mockState.inject = null;
+    const winners = results.filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireWorktreeLock>>> =>
+        result.status === 'fulfilled',
+    );
+    expect(winners.length).toBe(1);
+    const winner = winners[0]?.value;
+    expect(winner).toBeDefined();
+    if (!winner) {
+      throw new Error('missing takeover winner');
+    }
+    expect(winner.record.instance).not.toBe(expired.record.instance);
+    const rejected = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    expect(rejected.length).toBe(2);
+    for (const result of rejected) {
+      expect(result.reason).toBeInstanceOf(UiProtocolError);
+      expect((result.reason as UiProtocolError).reasonCode).toBe('LOCK_CONFLICT');
+    }
+    // Nothing is left behind: every contender releases its own claim exactly once.
+    const claimsDir = `${uiLockPath(await resolveCanonicalGitDir(repo))}.claims`;
     expect(await readdir(claimsDir).catch(() => [])).toEqual([]);
     expect((await readdir(path.dirname(winner.path))).filter((name) => name.includes('.takeover'))).toEqual([]);
   });

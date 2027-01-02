@@ -1,20 +1,9 @@
 import { spawn } from 'node:child_process';
-import {
-  link,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  realpath,
-  rm,
-  stat,
-  symlink,
-  utimes,
-  writeFile,
-} from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import type * as FsPromises from 'node:fs/promises';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NodeCommandRunner } from '../../src/core/exec.js';
 import { UiProtocolError } from '../../src/ui/protocol.js';
 import { resolveCanonicalGitDir, uiLockPath } from '../../src/ui/scope.js';
@@ -33,6 +22,63 @@ const WORKTREE_KEY = 'w-0123456789abcdef';
 
 const tempDirs: string[] = [];
 const commandRunner = new NodeCommandRunner();
+
+function inject(injection: { op: string; pathIncludes: string; code: string; times: number }): void {
+  mockState.inject = { ...injection, used: 0 };
+}
+
+const mockState = vi.hoisted(() => ({
+  inject: null as null | {
+    op: string;
+    pathIncludes: string;
+    code: string;
+    times: number;
+    used: number;
+  },
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  const maybeFail = (op: string, target: unknown): void => {
+    const inject = mockState.inject;
+    if (!inject || inject.op !== op || inject.used >= inject.times) {
+      return;
+    }
+    const filePath = String(target);
+    if (!filePath.includes(inject.pathIncludes)) {
+      return;
+    }
+    inject.used += 1;
+    const err = new Error(`${inject.code}: simulated ${op} failure`) as NodeJS.ErrnoException;
+    err.code = inject.code;
+    err.syscall = op;
+    err.path = filePath;
+    throw err;
+  };
+  return {
+    ...actual,
+    open: (...args: Parameters<typeof actual.open>) => {
+      maybeFail('open', args[0]);
+      return actual.open(...args);
+    },
+    rename: (...args: Parameters<typeof actual.rename>) => {
+      maybeFail('rename', args[1]);
+      return actual.rename(...args);
+    },
+    readdir: ((...args: Parameters<typeof actual.readdir>) => {
+      maybeFail('readdir', args[0]);
+      return actual.readdir(...(args as Parameters<typeof actual.readdir>));
+    }) as typeof actual.readdir,
+    rm: (...args: Parameters<typeof actual.rm>) => {
+      maybeFail('rm', args[0]);
+      return actual.rm(...args);
+    },
+    rmdir: (...args: Parameters<typeof actual.rmdir>) => {
+      maybeFail('rmdir', args[0]);
+      return actual.rmdir(...args);
+    },
+  };
+});
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
   const result = await commandRunner.run('git', args, { cwd });
@@ -516,6 +562,38 @@ describe('whole-worktree lock and lease', () => {
     );
     expect(finalRecord.instance).toBe(takeoverWinner.record.instance);
     expect((await readdir(lockDir)).filter((name) => name.includes('.takeover'))).toEqual([]);
+  });
+
+  it('fails closed with a lock conflict when publishing the lock meets an unexpected io failure', async () => {
+    const repo = await makeTempDir();
+    const deadPid = await getDeadPid();
+    await acquireWorktreeLock({
+      repoRoot: repo,
+      stateDir: STATE_DIR,
+      worktreeKey: WORKTREE_KEY,
+      pid: deadPid,
+      host: os.hostname(),
+      ttlMs: 1000,
+      now: 2_000_000,
+    });
+    const lockPath = await lockPathForRepo(repo);
+    inject({ op: 'rename', pathIncludes: path.basename(lockPath), code: 'EBUSY', times: 50 });
+
+    await expectUiError(
+      acquireWorktreeLock({
+        repoRoot: repo,
+        stateDir: STATE_DIR,
+        worktreeKey: WORKTREE_KEY,
+        ttlMs: 5000,
+        now: 2_010_000,
+      }),
+      'LOCK_CONFLICT',
+      2,
+    );
+    mockState.inject = null;
+    // Fail closed: the published lock record is untouched by the failed takeover.
+    expect((await readFile(lockPath, 'utf8'))).toContain(deadPid.toString());
+    expect((await readdir(path.dirname(lockPath))).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
   });
 
   it('fails closed on corrupt lock files', async () => {

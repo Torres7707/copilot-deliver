@@ -2,6 +2,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { NodeCommandRunner, type CommandRunner } from '../core/exec.js';
 import { UiProtocolError, type UiReasonCode } from './protocol.js';
+import { toUiIoError } from './store-io.js';
 import {
   assertBranchRef,
   assertGeneration,
@@ -227,7 +228,7 @@ export async function assertSafeWorktreeDir(options: SafeWorktreeDirOptions): Pr
       if (isEnoent(err)) {
         break;
       }
-      throw err;
+      throw toUiIoError(err, 'stat ui worktree directory', { path: current });
     }
     if (stats.isSymbolicLink()) {
       throw new UiProtocolError(`${label} must not traverse symlinks or junctions`, {

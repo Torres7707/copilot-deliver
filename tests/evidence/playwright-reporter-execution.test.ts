@@ -14,6 +14,7 @@ const FIXTURE_DIR = path.resolve(
   '../fixtures/evidence/ui-orders/specs',
 );
 const UNICODE_SPEC_PATH = 'docs/specs/订单 导出.md';
+const NBSP_SPEC_PATH = 'docs/specs/订单\u00A0导出.md';
 
 const BASE_CONTEXT = {
   runId: 'run-unicode-1',
@@ -44,6 +45,16 @@ describe('ui execution context spec path validation', () => {
         mode: 'ui',
       }),
     ).toContain(UNICODE_SPEC_PATH);
+  });
+
+  it('accepts an existing spec path that contains a non-breaking space', async () => {
+    await access(path.join(FIXTURE_DIR, '订单\u00A0导出.md'));
+
+    const context = { ...BASE_CONTEXT, specPath: NBSP_SPEC_PATH };
+    expect(parseUiExecutionContextJson(JSON.stringify(context))).toEqual(context);
+    expect(
+      readUiExecutionContextEnv({ [UI_EXECUTION_ENV]: JSON.stringify(context) }),
+    ).toEqual(context);
   });
 
   it('still rejects absolute, escaping and unsafe spec paths', () => {

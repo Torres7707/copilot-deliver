@@ -7,6 +7,7 @@ import {
   uiFileNameBytes,
   uiIdDigest,
 } from './scope-ids.js';
+import { toUiIoError } from './store-io.js';
 import {
   assertSafeRegularFile,
   atomicWriteJson,
@@ -83,7 +84,9 @@ export async function quarantineRecord(
       sourceExists = check.exists;
     }
   } else {
-    await mkdir(quarantineDir, { recursive: true });
+    await mkdir(quarantineDir, { recursive: true }).catch((err: unknown) => {
+      throw toUiIoError(err, 'create ui quarantine directory', { path: quarantineDir });
+    });
   }
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const baseName = path.basename(options.filePath, '.json');
@@ -110,7 +113,7 @@ export async function quarantineRecord(
       await rename(sourcePath, quarantinePath);
     } catch (err) {
       if (!isEnoent(err)) {
-        throw err;
+        throw toUiIoError(err, 'move ui record into quarantine', { path: quarantinePath });
       }
     }
   }
@@ -174,7 +177,7 @@ export async function listQuarantineMarkers(
     if (isEnoent(err)) {
       return [];
     }
-    throw err;
+    throw toUiIoError(err, 'list ui quarantine markers', { path: dir });
   }
   const markers: QuarantinedRecordInfo[] = [];
   for (const entry of entries.sort()) {
