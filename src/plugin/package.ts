@@ -21,6 +21,8 @@
  */
 import type { DetectedProject } from '../init/detect.js';
 import { buildManagedFiles } from '../init/templates.js';
+import { findMigrationNotes } from '../init/upgrade.js';
+import { uiRouteAdvertisement } from './ui-policy-roles.js';
 
 export const PLUGIN_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 export const PLUGIN_NAME = 'copilot-deliver';
@@ -66,6 +68,12 @@ interface PluginSkillSource {
 
 export const PLUGIN_SKILLS: readonly PluginSkillSource[] = [
   {
+    skillName: 'grill-spec',
+    templatePath: '.github/skills/grill-spec/SKILL.md',
+    role:
+      'Pre-delivery — investigate repository facts, interview in dependency-ordered frontier rounds, and draft a spec for governance registration without writing docs/specs or approving.',
+  },
+  {
     skillName: 'deliver-spec-seams',
     templatePath: '.github/skills/deliver-spec-seams/SKILL.md',
     role:
@@ -101,8 +109,8 @@ export const PLUGIN_OMITTED_COMPONENTS = ['com.github.copilot/agents/'] as const
 /**
  * Neutral project detection used only to reach the skill templates.
  *
- * `buildManagedFiles` renders every managed file from one detection object; the three
- * SKILL.md bodies do not read any detection field, so an empty neutral project yields
+ * `buildManagedFiles` renders every managed file from one detection object; the four
+ * plugin SKILL.md bodies do not read any detection field, so an empty neutral project yields
  * byte-identical skill content without touching `src/init/templates.ts`.
  */
 const NEUTRAL_DETECTION: DetectedProject = {
@@ -171,22 +179,35 @@ export function buildPluginReadme(version: string): string {
     (skill) => `| \`skills/${skill.skillName}/SKILL.md\` | ${skill.role} |`,
   ).join('\n');
 
+  const migration = findMigrationNotes();
   return [
     '# copilot-deliver (Copilot plugin)',
     '',
     `Agent Plugins v1.0.0 package for [\`copilot-deliver\`](${PLUGIN_REPOSITORY_URL}) ${version}.`,
     '',
     'This directory is the **Copilot plugin** distribution of the same skills that',
-    '`copilot-deliver init` scaffolds into a repository. It is intentionally small: it ships',
-    'the three Agent Skills and nothing else.',
+    '`copilot-deliver init` scaffolds into a repository. It ships all four Agent Skills and',
+    'nothing else.',
     '',
     '## Recommended usage',
     '',
     'The plugin is a convenience entry point, not the primary install path. For the full',
-    'pipeline (CLI gates, checkpoint receipts, Playwright evidence, PR bodies) use one of:',
+    'pipeline (CLI gates, sealed packet evidence, review handoff, PR bodies) use one of:',
     '',
     '- `npx copilot-deliver init` — scaffold the whole delivery setup into your repository.',
-    '- VS Code Agent UI — select the `deliver` custom agent in normal interactive mode (do not use `Autopilot`, and enable `chat.agentHost.handoffs.enabled`) after `init` scaffolds `.github/`, run `/deliver`, stop at `Pending read-only verifier`, and hand off interactively to `deliver-verifier` on a distinct model (never via subagent or self-verification).',
+    '- VS Code Agent UI — `/grill-spec` captures a draft only (never writes `docs/specs/`, never approves); select the `deliver` custom agent in normal interactive mode (do not use `Autopilot`, and enable `chat.agentHost.handoffs.enabled`) after `init` scaffolds `.github/`, then drive `copilot-deliver ui next --json`, `ui step`, and read-only `ui report --json`. Stop at `Pending read-only verifier`.',
+    '- **Manual fresh-chat fallback (default while P1 is BLOCKED)**: the native handoff card stays closed. Open a New Chat, select the `deliver-verifier` agent on a distinct model from your own catalog, and paste the packet path plus external SHA-256 review brief. Never invoke verification via a subagent or self-report approval.',
+    '',
+    'The UI hook route is narrow and read-only by default:',
+    '',
+    '```text',
+    uiRouteAdvertisement(),
+    '```',
+    '',
+    'Legacy/headless Runner commands (`copilot-deliver checkpoint`, `verify`, `audit`, `evidence`,',
+    '`run`, `watch`, `--resume`, `--answer`) remain supported, and the generated `.github/hooks/hooks.json`',
+    'keeps the legacy `stop` hook while adding the UI `agentStop` signal. UI and old Runner state',
+    'namespaces never cross.',
     '',
     'Install the CLI alongside the plugin if you want the skills to record checkpoints:',
     '',
@@ -204,9 +225,11 @@ export function buildPluginReadme(version: string): string {
     '',
     '- **GitHub Copilot CLI** (or any Agent Plugins v1.0.0 client) to load `skills/*/SKILL.md`.',
     '- **Node.js >= 22** and the `copilot-deliver` npm package — the skills instruct the agent to',
-    '  call `copilot-deliver checkpoint`, `verify`, `audit` and `evidence`. Without the CLI those',
-    '  commands are unavailable and the workflow stops at the first checkpoint.',
+    '  call `copilot-deliver ui`, `checkpoint`, `verify`, `audit` and `evidence`. Without the CLI',
+    '  those commands are unavailable and the workflow stops at the first checkpoint.',
     '- No MCP server, hook, LSP server or extension is bundled.',
+    '',
+    ...migration,
     '',
     '## Layout',
     '',

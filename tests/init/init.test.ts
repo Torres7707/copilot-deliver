@@ -324,7 +324,7 @@ describe('init', () => {
     expect(dryRes.ok).toBe(true);
     expect(dryRes.dryRun).toBe(true);
     expect(dryRes.writtenFiles).toEqual([]);
-    expect(dryRes.plan.actions).toHaveLength(18);
+    expect(dryRes.plan.actions).toHaveLength(20);
     expect(await readdir(dryDir)).toEqual(['package.json']);
 
     const cancelDir = await makeTempDir();
@@ -342,7 +342,7 @@ describe('init', () => {
       confirmFn: async () => true,
     });
     expect(approveRes.ok).toBe(true);
-    expect(approveRes.writtenFiles).toHaveLength(18);
+    expect(approveRes.writtenFiles).toHaveLength(20);
 
     const nonInteractiveDir = await makeTempDir();
     await writeFile(
@@ -376,18 +376,18 @@ describe('init', () => {
 
     const first = await runInit({ cwd, yes: true });
     expect(first.ok).toBe(true);
-    expect(first.writtenFiles).toHaveLength(18);
+    expect(first.writtenFiles).toHaveLength(20);
 
     const merged = await readFile(instructionsPath, 'utf8');
     expect(merged.startsWith(existingText)).toBe(true);
     expect(merged).toContain(COPILOT_INSTRUCTIONS_START);
     expect(merged).toContain(COPILOT_INSTRUCTIONS_END);
 
-    // Second run skips all 18 files and does not duplicate fenced markers
+    // Second run skips all 20 files and does not duplicate fenced markers
     const second = await runInit({ cwd, yes: true });
     expect(second.ok).toBe(true);
     expect(second.writtenFiles).toEqual([]);
-    expect(second.skippedFiles).toHaveLength(18);
+    expect(second.skippedFiles).toHaveLength(20);
     const afterSecond = await readFile(instructionsPath, 'utf8');
     expect(afterSecond).toBe(merged);
     expect(afterSecond.split(COPILOT_INSTRUCTIONS_START)).toHaveLength(2);
@@ -397,7 +397,7 @@ describe('init', () => {
     await writeFile(instructionsPath, `${merged}${trailingNote}`, 'utf8');
     const forced = await runInit({ cwd, yes: true, force: true });
     expect(forced.ok).toBe(true);
-    expect(forced.writtenFiles).toHaveLength(16);
+    expect(forced.writtenFiles).toHaveLength(18);
     expect(forced.skippedFiles).toEqual(['.vscode/settings.json', '.gitignore']);
     const afterForce = await readFile(instructionsPath, 'utf8');
     expect(afterForce.startsWith(existingText)).toBe(true);
@@ -419,7 +419,7 @@ describe('init', () => {
 
     const result = await runInit({ cwd, yes: true });
     expect(result.ok).toBe(true);
-    expect(result.writtenFiles).toHaveLength(18);
+    expect(result.writtenFiles).toHaveLength(20);
 
     // No model id is ever written: the available catalog differs per user, provider and
     // subscription, so the runner models stay empty until the project fills them in. The guard is
@@ -440,14 +440,13 @@ describe('init', () => {
     expect(instructions).toContain('/deliver');
     expect(instructions).toContain('deliver.agent.md');
 
-    // deliver.agent.md configures native handoffs -> deliver-verifier
+    // deliver.agent.md drives the v0.2.0 UI flow and keeps the legacy checkpoint path.
     const deliverAgent = await readFile(
       path.join(cwd, '.github', 'agents', 'deliver.agent.md'),
       'utf8',
     );
     expect(deliverAgent).toContain('name: deliver');
-    expect(deliverAgent).toContain('handoffs:');
-    expect(deliverAgent).toContain('agent: deliver-verifier');
+    expect(deliverAgent).toContain('copilot-deliver ui next');
     expect(deliverAgent).toContain('copilot-deliver checkpoint');
 
     // deliver.prompt.md slash prompt
@@ -521,9 +520,10 @@ describe('init', () => {
     expect(agent).not.toMatch(/^model:\s*\S+/m);
     expect(agent).toContain('model-policy: required');
     expect(agent).toContain('handoffs: []');
-    expect(agent).toContain('## Model Selection');
+    expect(agent).toContain('# Read-Only Review Verifier');
+    expect(agent).toMatch(/unverified/i);
 
-    // The `/deliver` skill exists next to the three workflow skills and carries the same stages.
+    // The `/deliver` skill exists next to the workflow skills and carries the same stages.
     const deliverSkill = await readFile(
       path.join(cwd, '.github', 'skills', 'deliver', 'SKILL.md'),
       'utf8',
@@ -535,8 +535,6 @@ describe('init', () => {
     expect(deliverSkill).toContain('## Stage 0: Spec Disambiguation');
     expect(deliverSkill).toContain('request_agent_handoff');
 
-    // The agent and the prompt keep the legacy entry points and the dual-mode handoff guidance.
-    expect(agent).toContain('request_agent_handoff');
     const prompt = await readFile(
       path.join(cwd, '.github', 'prompts', 'deliver.prompt.md'),
       'utf8',
@@ -735,12 +733,11 @@ describe('init', () => {
     expect(verifierAgent).toContain('model-policy: required');
     expect(verifierAgent).toContain('handoffs: []');
     expect(verifierAgent).not.toMatch(/^\s*model:\s*\S+/im);
-    expect(verifierAgent).toMatch(/runSubagent/i);
-    expect(verifierAgent).toMatch(/sub-?agent/i);
-    expect(verifierAgent).toMatch(/Autopilot/i);
-    expect(verifierAgent).toMatch(/no\s+`?model:`?/i);
-    expect(verifierAgent).toMatch(/inherits?\s+the\s+implementer/i);
-    expect(verifierAgent).toMatch(/refuse to emit `?APPROVE`?/i);
+    expect(verifierAgent).toMatch(/read-only/i);
+    expect(verifierAgent).toMatch(/subagent|delegate/i);
+    expect(verifierAgent).toMatch(/unverified/i);
+    expect(verifierAgent).toContain('pending_verifier');
+    expect(verifierAgent).toMatch(/proves nothing|not proof of a/i);
 
     expect(prVerifierSkill).toMatch(/runSubagent/i);
     expect(prVerifierSkill).toMatch(/sub-?agent/i);
@@ -950,7 +947,7 @@ describe('init', () => {
     stdout = '';
     const dryCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', appDir, '--dry-run']);
     expect(dryCode).toBe(0);
-    expect(stdout).toContain('Planned 18 init action(s).');
+    expect(stdout).toContain('Planned 20 init action(s).');
     expect(stdout).toContain('Warning:');
     expect(stdout).toMatch(/TypeScript/i);
 
@@ -958,7 +955,7 @@ describe('init', () => {
     stdout = '';
     const applyCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', appDir, '--yes']);
     expect(applyCode).toBe(0);
-    expect(stdout).toContain('Applied 18 init action(s) (0 skipped).');
+    expect(stdout).toContain('Applied 20 init action(s) (0 skipped).');
 
     // Non-JSON aborted init (custom existing .vscode/settings.json without --yes in non-TTY)
     const abortDir = await makeTempDir();
@@ -971,7 +968,7 @@ describe('init', () => {
       stdout = '';
       const abortCode = await runCli(['node', 'copilot-deliver', 'init', '--cwd', abortDir]);
       expect(abortCode).toBe(1);
-      expect(stdout).toContain('Aborted init (18 action(s) planned, 0 applied).');
+      expect(stdout).toContain('Aborted init (20 action(s) planned, 0 applied).');
       expect(stdout).toContain('Warning:');
     } finally {
       Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
