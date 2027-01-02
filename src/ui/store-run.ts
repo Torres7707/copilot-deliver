@@ -119,6 +119,7 @@ export const UiRunStateSchema = RunStateSchema.extend({
   invalidation: z.array(UiInvalidationSchema),
   branchBinding: UiBranchBindingSchema.optional(),
   autoSelectable: z.boolean(),
+  generation: z.number().int().min(1).optional(),
 });
 export type UiRunState = z.infer<typeof UiRunStateSchema>;
 
@@ -149,6 +150,7 @@ export interface CreateUiRunStateInput {
   repairRound?: number;
   branch?: string;
   worktreePath?: string;
+  generation?: number;
   now?: string;
 }
 
@@ -175,6 +177,7 @@ export function buildUiRunState(seed: CreateUiRunStateInput): UiRunState {
     ...(seed.branch !== undefined ? { branch: seed.branch } : {}),
     ...(seed.worktreePath !== undefined ? { worktreePath: seed.worktreePath } : {}),
     ...(seed.specPath !== undefined ? { specPath: seed.specPath } : {}),
+    ...(seed.generation !== undefined ? { generation: seed.generation } : {}),
     protocolVersion: UI_PROTOCOL_VERSION,
     phase: seed.phase ?? 'stage0',
     rev: 1,

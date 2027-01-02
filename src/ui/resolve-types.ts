@@ -42,6 +42,7 @@ export type UiPreflightRunner = (options: { cwd: string }) => Promise<UiPrefligh
 
 export interface UiResolutionCommonOptions {
   cwd: string;
+  projectRoot?: string;
   stateDir?: string;
   commandRunner?: CommandRunner;
   git?: GitClient;

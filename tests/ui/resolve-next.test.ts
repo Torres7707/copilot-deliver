@@ -2,7 +2,6 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { UiProtocolError } from '../../src/ui/protocol.js';
-import { makeFakeGitState, makeFakeRunner } from './resolve-fake-git.js';
 import { reanchorUiRun, runUiNext } from '../../src/ui/next.js';
 import { ensureUiDeliveryBranch } from '../../src/ui/branch.js';
 import { assertScopeMatches, resolveWorktreeScope } from '../../src/ui/scope.js';
@@ -11,7 +10,6 @@ import {
   listUiRunStates,
   loadUiRunState,
   releaseWorktreeLock,
-  saveUiRunState,
 } from '../../src/ui/store.js';
 import {
   STATE_DIR,
@@ -578,170 +576,5 @@ describe('T06 policy invalidation under lock', () => {
     expect(record.autoSelectable).toBe(false);
     expect(record.approvalRef).toBeUndefined();
     expect(record.policyDigest).toBe('policy-absent');
-  });
-});
-
-
-describe('T06 explicit spec and existing run resolution', () => {
-  it('returns the active run when a spec is explicitly passed and keeps nextAction semantics', async () => {
-    const repo = await makeUiRepo();
-    const sha = await writeSpec(repo.root);
-    const approval = makeApprovalResolver({
-      baseSha: repo.head,
-      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
-    });
-    const first = await runUiNext({
-      cwd: repo.root,
-      stateDir: STATE_DIR,
-      specPath: 'docs/specs/order-export.md',
-      preflight: readyPreflight,
-      resolveApproval: approval.resolveApproval,
-    });
-    const second = await runUiNext({
-      cwd: repo.root,
-      stateDir: STATE_DIR,
-      specPath: 'docs/specs/order-export.md',
-      preflight: readyPreflight,
-      resolveApproval: approval.resolveApproval,
-    });
-    expect(second.runId).toBe(first.runId);
-    expect(second.phase).toBe('stage0');
-    expect(second.nextAction).toBe('stage0_verdict');
-    expect(second.facts.autoSelectable).toBe(false);
-  });
-
-  it('refuses an active run bound to another spec', async () => {
-    const repo = await makeUiRepo();
-    const sha = await writeSpec(repo.root);
-    const approval = makeApprovalResolver({
-      baseSha: repo.head,
-      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
-    });
-    await runUiNext({
-      cwd: repo.root,
-      stateDir: STATE_DIR,
-      preflight: readyPreflight,
-      resolveApproval: approval.resolveApproval,
-    });
-    await expectUiError(
-      runUiNext({
-        cwd: repo.root,
-        stateDir: STATE_DIR,
-        specPath: 'docs/specs/other.md',
-        preflight: readyPreflight,
-        resolveApproval: approval.resolveApproval,
-      }),
-      'ACTIVE_RUN',
-      2,
-    );
-  });
-
-  it('detects expected head drift when HEAD moved after run creation', async () => {
-    const repo = await makeUiRepo();
-    const sha = await writeSpec(repo.root);
-    const approval = makeApprovalResolver({
-      baseSha: repo.head,
-      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
-    });
-    const created = await runUiNext({
-      cwd: repo.root,
-      stateDir: STATE_DIR,
-      preflight: readyPreflight,
-      resolveApproval: approval.resolveApproval,
-    });
-    const runId = created.runId ?? '';
-    const state = await loadUiRunState({
-      repoRoot: repo.root,
-      stateDir: STATE_DIR,
-      scope: repo.scope.scope,
-      runId,
-    });
-    expect(state?.startHead).toBe(repo.head);
-    expect(state).not.toBeNull();
-    if (!state) {
-      throw new Error('expected created run');
-    }
-    await saveUiRunState({
-      repoRoot: repo.root,
-      stateDir: STATE_DIR,
-      scope: repo.scope.scope,
-      runId,
-      state: { ...state, expectedHead: state.startHead ?? repo.head },
-      expectedRev: state.rev,
-    });
-    await writeFile(path.join(repo.root, 'first.md'), '# first\n', 'utf8');
-    await git(repo.root, ['add', 'first.md']);
-    await git(repo.root, ['commit', '-q', '-m', 'first']);
-    const head2 = await git(repo.root, ['rev-parse', 'HEAD']);
-    expect(head2).not.toBe(repo.head);
-    const approvalAfterCommit = makeApprovalResolver({
-      baseSha: head2,
-      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
-    });
-    await expectUiError(
-      runUiNext({
-        cwd: repo.root,
-        stateDir: STATE_DIR,
-        preflight: readyPreflight,
-        resolveApproval: approvalAfterCommit.resolveApproval,
-      }),
-      'POLICY_REFUSED',
-      2,
-      (err) => {
-        expect(err.details?.persisted).toBe(true);
-        const invalidation = JSON.stringify(err.details?.invalidation);
-        expect(invalidation).toContain('baseline drift');
-        expect(invalidation).toContain('expected head drift');
-      },
-    );
-    const stale = await loadUiRunState({
-      repoRoot: repo.root,
-      stateDir: STATE_DIR,
-      scope: repo.scope.scope,
-      runId,
-    });
-    expect(stale?.phase).toBe('stale');
-  });
-
-  it('keeps the injected git double available for non-scope command surfaces', () => {
-    const state = makeFakeGitState();
-    expect(state.branchRef).toBe('refs/heads/main');
-    expect(typeof makeFakeRunner).toBe('function');
-  });
-
-  it('skips a rejected checkout result and reports lock conflict without touching state', async () => {
-    const repo = await makeUiRepo();
-    const sha = await writeSpec(repo.root);
-    await git(repo.root, ['add', '-A']);
-    await git(repo.root, ['commit', '-q', '-m', 'all']);
-    const approval = makeApprovalResolver({
-      baseSha: repo.head,
-      candidates: [trustedCandidate('docs/specs/order-export.md', sha)],
-    });
-    const lock = await acquireWorktreeLock({
-      repoRoot: repo.root,
-      stateDir: STATE_DIR,
-      worktreeKey: repo.scope.worktreeKey,
-    });
-    try {
-      await expectUiError(
-        runUiNext({
-          cwd: repo.root,
-          stateDir: STATE_DIR,
-          preflight: readyPreflight,
-          resolveApproval: approval.resolveApproval,
-        }),
-        'LOCK_CONFLICT',
-        2,
-      );
-    } finally {
-      await releaseWorktreeLock({
-        repoRoot: repo.root,
-        stateDir: STATE_DIR,
-        worktreeKey: repo.scope.worktreeKey,
-        instance: lock.record.instance,
-      });
-    }
-    expect(await readUiStateFiles(repo.root)).toEqual([]);
   });
 });

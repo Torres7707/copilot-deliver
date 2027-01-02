@@ -47,6 +47,17 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
         details: { recorded: existingBinding.branchRef, current: currentRef },
       });
     }
+    // Before replaying an existing binding, re-verify policyDigest, baseSha, and spec
+    // to prevent replay of stale authorization if policy has changed. On State B failure,
+    // assertUiPolicyResolves persists stale and throws invalidationError; re-throw as-is.
+    await assertUiPolicyResolves({
+      cwd: root,
+      stateDir,
+      scope,
+      run,
+      commandRunner: runner,
+      resolveApproval: input.options.resolveApproval,
+    });
     const target = {
       branchRef: existingBinding.branchRef,
       sourceRef: existingBinding.sourceRef ?? existingBinding.branchRef,

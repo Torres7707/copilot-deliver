@@ -134,8 +134,10 @@ export async function resolveUiCandidates(
 ): Promise<UiCandidateResolution> {
   const runner = options.commandRunner ?? new NodeCommandRunner();
   const stateDir = options.stateDir ?? '.copilot-deliver/state';
+  // Blocker 2: When projectRoot is omitted, derive it from cwd when cwd is a subdirectory of worktreeRoot
   const scope = await resolveWorktreeScope({
     cwd: options.cwd,
+    projectRoot: options.projectRoot,
     commandRunner: runner,
   });
   const root = scope.identity.worktreeRoot;
