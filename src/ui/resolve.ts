@@ -153,12 +153,6 @@ export async function resolveUiCandidates(
     );
   }
 
-  const approval = await options.resolveApproval({
-    cwd: root,
-    worktreeKey: scope.worktreeKey,
-    ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
-  });
-
   const runs = await listUiRunStates({ repoRoot: root, stateDir, scope: scope.scope });
   const activeRuns = runs.filter((run) => isActiveUiRun(run));
   if (activeRuns.length > 0) {
@@ -185,15 +179,24 @@ export async function resolveUiCandidates(
         details: { activeRunId: run.runId, activeSpecPath, requestedSpecPath: options.specPath },
       });
     }
+    // The policy is deliberately not resolved here: the writer lock re-resolves it so a
+    // §5.2 State B refusal persists `stale` before exiting 2 instead of leaving the run
+    // resumable. See `refreshExistingRun` in ui/next.ts.
     return {
       kind: 'active_run',
       run,
-      approval,
+      approval: null,
       scope,
       trust: uiTrustForOrigin(run.origin),
       resultKind: uiResultKindForOrigin(run.origin),
     };
   }
+
+  const approval = await options.resolveApproval({
+    cwd: root,
+    worktreeKey: scope.worktreeKey,
+    ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
+  });
 
   const filtered = filterUiCandidateSet(approval.candidates, options.specPath);
   if (filtered.length === 0) {
