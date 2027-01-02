@@ -132,4 +132,3 @@ export function assertReportEnvelopeReadOnly(envelope: unknown): void {
     policyError('Handoff parameters are never part of the read-only report', 'POLICY_FORBIDDEN_FIELD');
   }
 }
-

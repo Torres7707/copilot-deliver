@@ -195,4 +195,3 @@ export function buildRepairInputFromOpinion(request: RepairInputRequest): Repair
     review: classifyRepairOpinion(opinion).review,
   };
 }
-

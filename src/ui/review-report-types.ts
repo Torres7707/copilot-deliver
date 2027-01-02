@@ -163,4 +163,3 @@ export interface ReportEnvelope {
   result: { kind: string; success: false };
   userMessage: string;
 }
-

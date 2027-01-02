@@ -156,7 +156,7 @@ describe('T14 handoff: concrete distinct model preference resolves a transient t
     expect(api.nativeCardEnabled).toBe(false);
     expect(api.manualFreshChat).toBe(true);
     expect(api.p1Decision).toBe('BLOCKED');
-    
+
     expect(buildHandoffApi().resolveHandoff).toBe(resolveHandoff);
   });
 

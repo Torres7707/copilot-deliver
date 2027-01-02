@@ -127,4 +127,3 @@ export function buildRepairReverifyReport(input: RepairReverifyInput): RepairRev
     markdown: lines.join('\n'),
   };
 }
-
