@@ -127,6 +127,7 @@ async function auditForScope(options: {
     base: options.base,
     head: options.head,
     includeWorkingTree: options.includeWorkingTree,
+    mode: 'enforce',
     git: options.git,
     ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
   });

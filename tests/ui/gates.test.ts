@@ -47,6 +47,15 @@ async function expectRefused(promise: Promise<unknown>): Promise<UiProtocolError
   throw new Error('expected exit 2 refusal');
 }
 
+async function trackSpecAtBaseline(root: string, specPath: string): Promise<void> {
+  await writeRepoFile(root, specPath, '# Second spec\n');
+  await git(root, ['add', '-A']);
+  await git(root, ['commit', '-q', '-m', `track ${specPath} at baseline`]);
+  const baseSha = (await git(root, ['rev-parse', 'HEAD'])).trim();
+  await git(root, ['update-ref', 'refs/remotes/origin/main', baseSha]);
+  await git(root, ['update-ref', 'refs/heads/main', baseSha]);
+}
+
 describe('T10 runUiGates', { timeout: 30_000 }, () => {
   it('passes a clean State C legacy repo on worktree and B..H with frozen config and manifest', async () => {
     const fixture = await createApprovalFixture({ config: testConfig });
@@ -100,6 +109,107 @@ describe('T10 runUiGates', { timeout: 30_000 }, () => {
     expect(committedResult.ok).toBe(false);
     expect(committedResult.reasonCode).toBe('SPEC_DRIFT');
     expect(committedResult.specAudit.findings.some((f) => f.rule === 'non-permitted-spec-change')).toBe(true);
+  });
+
+  it('blocks tracked worktree edits to another spec even when specPath targets a different spec', async () => {
+    for (const secondSpec of ['docs/specs/second.md', 'specs/second.md']) {
+      const fixture = await createApprovalFixture({ config: testConfig });
+      await trackSpecAtBaseline(fixture.root, secondSpec);
+      await writeRepoFile(fixture.root, secondSpec, '# Edited second spec\n');
+      const result = await runUiGates(
+        { cwd: fixture.root, worktreeKey: fixture.worktreeKey, specPath: SPEC_REL_PATH },
+        absentPolicy,
+      );
+      expect(result.ok).toBe(false);
+      expect(result.reasonCode).toBe('SPEC_DRIFT');
+      expect(result.specAudit.ok).toBe(false);
+      expect(
+        result.specAudit.findings.some(
+          (finding) =>
+            finding.rule === 'non-permitted-spec-change' &&
+            finding.path === secondSpec &&
+            finding.message.includes('worktree'),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('blocks committed edits to another spec in B..H even when specPath targets a different spec', async () => {
+    for (const secondSpec of ['docs/specs/second.md', 'specs/second.md']) {
+      const fixture = await createApprovalFixture({ config: testConfig });
+      await trackSpecAtBaseline(fixture.root, secondSpec);
+      await writeRepoFile(fixture.root, secondSpec, '# Committed second spec edit\n');
+      await git(fixture.root, ['add', '-A']);
+      await git(fixture.root, ['commit', '-q', '-m', 'edit second spec']);
+      const finalCommit = (await git(fixture.root, ['rev-parse', 'HEAD'])).trim();
+      await writeRepoFile(fixture.root, secondSpec, '# Second spec\n');
+      const result = await runUiGates(
+        {
+          cwd: fixture.root,
+          worktreeKey: fixture.worktreeKey,
+          specPath: SPEC_REL_PATH,
+          finalCommit,
+        },
+        absentPolicy,
+      );
+      expect(result.ok).toBe(false);
+      expect(result.reasonCode).toBe('SPEC_DRIFT');
+      expect(result.specAudit.ok).toBe(false);
+      expect(
+        result.specAudit.findings.some(
+          (finding) =>
+            finding.rule === 'non-permitted-spec-change' &&
+            finding.path === secondSpec &&
+            finding.message.includes('B..H'),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('blocks removal of another spec in the worktree and in committed history even when specPath targets a different spec', async () => {
+    const worktreeFixture = await createApprovalFixture({ config: testConfig });
+    await trackSpecAtBaseline(worktreeFixture.root, 'docs/specs/second.md');
+    await git(worktreeFixture.root, ['rm', '-q', 'docs/specs/second.md']);
+    const worktreeResult = await runUiGates(
+      { cwd: worktreeFixture.root, worktreeKey: worktreeFixture.worktreeKey, specPath: SPEC_REL_PATH },
+      absentPolicy,
+    );
+    expect(worktreeResult.ok).toBe(false);
+    expect(worktreeResult.reasonCode).toBe('SPEC_DRIFT');
+    expect(
+      worktreeResult.specAudit.findings.some(
+        (finding) =>
+          finding.rule === 'non-permitted-spec-change' &&
+          finding.path === 'docs/specs/second.md' &&
+          finding.message.includes('removed from the worktree'),
+      ),
+    ).toBe(true);
+
+    const committedFixture = await createApprovalFixture({ config: testConfig });
+    await trackSpecAtBaseline(committedFixture.root, 'docs/specs/second.md');
+    await git(committedFixture.root, ['rm', '-q', 'docs/specs/second.md']);
+    await git(committedFixture.root, ['commit', '-q', '-m', 'remove second spec']);
+    const finalCommit = (await git(committedFixture.root, ['rev-parse', 'HEAD'])).trim();
+    await writeRepoFile(committedFixture.root, 'docs/specs/second.md', '# Second spec\n');
+    const committedResult = await runUiGates(
+      {
+        cwd: committedFixture.root,
+        worktreeKey: committedFixture.worktreeKey,
+        specPath: SPEC_REL_PATH,
+        finalCommit,
+      },
+      absentPolicy,
+    );
+    expect(committedResult.ok).toBe(false);
+    expect(committedResult.reasonCode).toBe('SPEC_DRIFT');
+    expect(
+      committedResult.specAudit.findings.some(
+        (finding) =>
+          finding.rule === 'non-permitted-spec-change' &&
+          finding.path === 'docs/specs/second.md' &&
+          finding.message.includes('B..H'),
+      ),
+    ).toBe(true);
   });
 
   it('blocks config, script, lockfile, and tool-version surface edits in B..H or worktree', async () => {
@@ -287,6 +397,36 @@ describe('T10 state resolution and frozen surface', { timeout: 30_000 }, () => {
 });
 
 describe('T10 cheat/false-green gate cases', { timeout: 30_000 }, () => {
+  it('rejects a cheat change when the baseline config at B sets mode observe', async () => {
+    const fixture = await createApprovalFixture({
+      config: { mode: 'observe', commands: testConfig.commands },
+    });
+    await writeRepoFile(
+      fixture.root,
+      'tests/cheat.test.ts',
+      "import { describe, expect, it } from 'vitest';\n\ndescribe('cheat', () => {\n  it('passes', () => {\n    expect(1).toBe(1);\n  });\n  it.skip('skipped', () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    );
+    await git(fixture.root, ['add', '-A']);
+    await git(fixture.root, ['commit', '-q', '-m', 'add skipped test']);
+    const finalCommit = (await git(fixture.root, ['rev-parse', 'HEAD'])).trim();
+    const result = await runUiGates(
+      {
+        cwd: fixture.root,
+        worktreeKey: fixture.worktreeKey,
+        specPath: SPEC_REL_PATH,
+        finalCommit,
+      },
+      absentPolicy,
+    );
+    expect(result.config.mode).toBe('enforce');
+    expect(result.ok).toBe(false);
+    expect(result.reasonCode).toBe('GATES_FAILED');
+    expect(result.scopes.committed.audit.mode).toBe('enforce');
+    expect(result.scopes.committed.audit.ok).toBe(false);
+    expect(result.scopes.worktree.audit.ok).toBe(false);
+    expect(result.scopes.committed.audit.findings.some((finding) => finding.rule === 'test-skips-increased')).toBe(true);
+  });
+
   it('blocks an ignored failing test command and reports verify failure', async () => {
     const fixture = await createApprovalFixture({
       config: { mode: 'enforce', commands: { test: "node -e \"process.exit(1)\"" } },

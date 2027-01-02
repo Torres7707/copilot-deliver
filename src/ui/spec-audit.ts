@@ -59,14 +59,15 @@ export async function auditSpecChanges(options: SpecAuditOptions): Promise<SpecA
   const headSha = options.head;
   if (specPath !== undefined && options.worktree === true && options.root !== undefined) {
     findings.push(...await checkWorktreeSpec(options, baseSha, specPath, expected));
-  } else if (specPath !== undefined && headSha !== undefined) {
+  }
+  if (specPath !== undefined && headSha !== undefined) {
     findings.push(...await checkCommitSpec(options.gitClient, baseSha, headSha, specPath, expected));
   }
   if (headSha !== undefined) {
-    findings.push(...await auditSpecDiff(options.gitClient, baseSha, headSha, specPath));
+    findings.push(...await auditSpecDiff(options.gitClient, baseSha, headSha));
   }
   if (options.worktree === true && options.root !== undefined) {
-    findings.push(...await auditSpecWorktreeOutsideArgs(options, baseSha, specPath));
+    findings.push(...await auditSpecWorktreeChanges(options, baseSha));
   }
   return {
     ok: findings.length === 0,
@@ -156,7 +157,7 @@ async function readWorktreeSpec(root: string, specPath: string): Promise<GitBlob
   }
 }
 
-async function auditSpecDiff(gitClient: ApprovalGitClient, baseSha: string, headSha: string, specPath?: string): Promise<SpecAuditFinding[]> {
+async function auditSpecDiff(gitClient: ApprovalGitClient, baseSha: string, headSha: string): Promise<SpecAuditFinding[]> {
   const baseEntries = await listTree(gitClient, baseSha);
   const headEntries = await listTree(gitClient, headSha);
   const baseMap = new Map(baseEntries.map((entry) => [normalizeRepoPath(entry.path), entry]));
@@ -165,9 +166,6 @@ async function auditSpecDiff(gitClient: ApprovalGitClient, baseSha: string, head
   const findings: SpecAuditFinding[] = [];
   for (const entryPath of all) {
     if (!isSpecPath(entryPath)) {
-      continue;
-    }
-    if (specPath !== undefined && entryPath !== specPath) {
       continue;
     }
     const before = baseMap.get(entryPath) ?? null;
@@ -194,23 +192,21 @@ function isSpecPath(entryPath: string): boolean {
   return normalized.endsWith('.md') && (normalized.startsWith('docs/specs/') || normalized.startsWith('specs/'));
 }
 
-async function auditSpecWorktreeOutsideArgs(
+async function auditSpecWorktreeChanges(
   options: SpecAuditOptions,
   baseSha: string,
-  specPath?: string,
 ): Promise<SpecAuditFinding[]> {
   if (options.root === undefined) {
     return [];
   }
   const findings: SpecAuditFinding[] = [];
+  const seen = new Set<string>();
   for (const dir of ['docs/specs', 'specs']) {
     for (const file of await listFiles(options.root, dir)) {
-      if (specPath !== undefined && file !== specPath) {
-        continue;
-      }
       if (!isSpecPath(file)) {
         continue;
       }
+      seen.add(file);
       const baseBlob = await options.gitClient.readBlobAtCommit(baseSha, file).catch(() => null);
       const bytes = await readWorktreeSpec(options.root, file);
       if (bytes === null) {
@@ -234,6 +230,23 @@ async function auditSpecWorktreeOutsideArgs(
         });
       }
     }
+  }
+  const baseEntries = await listTree(options.gitClient, baseSha);
+  for (const entry of baseEntries) {
+    const removedPath = normalizeRepoPath(entry.path);
+    if (!isSpecPath(removedPath) || seen.has(removedPath)) {
+      continue;
+    }
+    const baseBlob = await options.gitClient.readBlobAtCommit(baseSha, removedPath).catch(() => null);
+    if (baseBlob === null) {
+      continue;
+    }
+    findings.push({
+      rule: 'non-permitted-spec-change',
+      message: `Spec ${removedPath} was removed from the worktree`,
+      path: removedPath,
+      details: { base: sha256Hex(baseBlob.bytes), worktree: null },
+    });
   }
   return findings;
 }
