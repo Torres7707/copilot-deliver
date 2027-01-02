@@ -629,7 +629,7 @@ async function createPlaywrightProject(): Promise<PlaywrightFixture> {
 
 describe('T13 default finalize with a real Playwright v2 report', () => {
   it.skipIf(!PLAYWRIGHT_GATE)(
-    'preserves original report bytes and SHA256 faithfully in sealed evidence',
+    'preserves original report bytes (currently fails; awaiting T08 native test-results support)',
     async () => {
       const fixture = await createPlaywrightProject();
       await createRun(fixture);

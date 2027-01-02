@@ -506,14 +506,15 @@ describe('T13 finalize-gate default path over a real clean H', { timeout: 120_00
     expect(outcome.packet?.sha256).toBeTruthy();
     const sealedDir = roundDir(fixture.dir, 1);
 
-    // The original report written by the trusted command.
-    const originalReportPath = path.join(fixture.dir, EVIDENCE_DIR, 'playwright-raw.json');
+    // The original report written by the trusted command (before sealing).
+    const originalReportPath = path.join(fixture.dir, 'reports', 'playwright-report.json');
     const originalBytes = await readFile(originalReportPath);
 
-    // The sealed report in the round directory.
-    const sealedBytes = await readFile(path.join(sealedDir, 'playwright-raw.json'));
+    // The sealed report copied into the round directory during archiving.
+    const sealedPath = path.join(sealedDir, 'playwright-raw.json');
+    const sealedBytes = await readFile(sealedPath);
 
-    // Bytes must match exactly (no path rewriting).
+    // Bytes must match exactly—no path rewriting or modifications.
     expect(sealedBytes).toEqual(originalBytes);
 
     // Manifest SHA256 must match original.
