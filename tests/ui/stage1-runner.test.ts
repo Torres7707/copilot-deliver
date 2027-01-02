@@ -88,6 +88,9 @@ const UI_TEST_CONTENT = [
   "import { renderSummary } from '../../src/summary.ts';",
   '',
   "test('AC-1 summary bar', async ({ page }, testInfo) => {",
+  "  testInfo.annotations.push({ type: 'ac', description: 'AC-1' });",
+  "  testInfo.annotations.push({ type: 'spec', description: 'docs/specs/order-export.md' });",
+  "  testInfo.annotations.push({ type: 'spec-sha256', description: '${SPEC_SHA_PLACEHOLDER}' });",
   "  testInfo.annotations.push({ type: 'state', description: 'loaded' });",
   '  await page.setContent(renderSummary(3));',
   "  await expect(page.locator('#count')).toHaveText('3');",
@@ -455,11 +458,11 @@ describe('T09 default UI runner (real isolated Playwright project)', () => {
     PLAYWRIGHT_TIMEOUT,
   );
 
-  it.skipIf(PLAYWRIGHT_GATE)(
+  it.runIf(PLAYWRIGHT_GATE)(
     'runs a real Playwright red, binds viewport/state/assertion, and turns green after the implementation',
     async () => {
       const f = fixture;
-      if (f === undefined) return;
+      if (f === undefined) throw new Error('real Playwright fixture was not created');
       const ctx = {
         repoRoot: f.root,
         config: f.config,
@@ -468,7 +471,7 @@ describe('T09 default UI runner (real isolated Playwright project)', () => {
       };
       const prepared = await applyPrepareTests(await loadRun(f), { acIds: ['AC-1'] }, ctx);
       expect(prepared.phase).toBe('stage1');
-      await writeFileAt(f.root, UI_TEST, UI_TEST_CONTENT);
+      await writeFileAt(f.root, UI_TEST, UI_TEST_CONTENT.replace('${SPEC_SHA_PLACEHOLDER}', f.specSha));
 
       const recorded = await applyRecordRed(
         prepared.state,
@@ -485,6 +488,43 @@ describe('T09 default UI runner (real isolated Playwright project)', () => {
         ctx,
       );
       expect(recorded.phase, JSON.stringify(recorded.facts)).toBe('stage2');
+      const redReport = JSON.parse(await readFile(f.reportPath, 'utf8')) as {
+        schemaVersion?: number;
+        runId?: string;
+        round?: number;
+        commitSha?: string;
+        specPath?: string;
+        specSha256?: string;
+        mode?: string;
+        tests?: Array<Record<string, unknown>>;
+      };
+      expect(redReport).toMatchObject({
+        schemaVersion: 2,
+        runId: f.runId,
+        round: 1,
+        commitSha: f.baseSha,
+        specPath: SPEC_PATH,
+        specSha256: f.specSha,
+        mode: 'ui',
+      });
+      const redTest = redReport.tests?.[0];
+      expect(redTest).toMatchObject({
+        status: 'failed',
+        file: UI_TEST,
+        projectName: 'desktop',
+        viewport: '1440x900',
+        viewportSource: 'project_config',
+        state: 'loaded',
+        explicitAcIds: ['AC-1'],
+        specPath: SPEC_PATH,
+        specSha256: f.specSha,
+        mode: 'ui',
+      });
+      const redFailures = redTest?.failures as Array<{ message?: string; location?: { file?: string } }>;
+      expect(redFailures[0]?.location?.file).toBe(UI_TEST);
+      expect(redFailures[0]?.message).toContain('Expected: "3"');
+      expect(redFailures[0]?.message).toContain('Received: "0"');
+      expect(redFailures[0]?.message).toContain('locator resolved to <p id="count">0</p>');
       const record = recorded.state.receiptRefs
         .map((ref) => ref as Record<string, unknown>)
         .find((ref) => ref.kind === 'stage1_slice');
@@ -518,11 +558,11 @@ describe('T09 default UI runner (real isolated Playwright project)', () => {
     PLAYWRIGHT_TIMEOUT,
   );
 
-  it.skipIf(PLAYWRIGHT_GATE)(
+  it.runIf(PLAYWRIGHT_GATE)(
     'rejects a stale report artifact, a report bound to another spec, and a legacy report',
     async () => {
       const f = fixture;
-      if (f === undefined) return;
+      if (f === undefined) throw new Error('real Playwright fixture was not created');
       const noOpConfig: DeliverConfig = {
         ...f.frozenConfig,
         commands: { ...f.frozenConfig.commands, e2e: 'node -e "process.exit(0)"' },
