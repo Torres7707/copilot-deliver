@@ -126,7 +126,12 @@ export async function checkUiRunInvalidation(
     approval = await options.resolveApproval({ cwd: root, worktreeKey: scope.worktreeKey });
   } catch (err) {
     const detail = err instanceof UiProtocolError ? `${err.reasonCode}: ${err.message}` : String(err);
-    return { fresh: false, reasons: [`policy invalidation: ${detail}`] };
+    return {
+      fresh: false,
+      reasons: [`policy invalidation: ${detail}`],
+      // Keep the §5.2 State B refusal so the writer can surface its details after persisting stale.
+      ...(err instanceof UiProtocolError ? { cause: err } : {}),
+    };
   }
 
   if (approval.baseSha !== options.run.baseSha) {
@@ -269,4 +274,3 @@ export function assertUiBranchBinding(
     });
   }
 }
-
