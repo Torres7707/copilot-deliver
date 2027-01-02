@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isContainedWithinRoot } from '../evidence/helpers.js';
@@ -25,6 +25,8 @@ export interface LogicEvidenceContext {
   /** Sealed-round mode: read archived unit/coverage files, never live paths. */
   sealedArchives?: { unit?: ArchivedLogicArtifact; coverage?: ArchivedLogicArtifact };
   roundDir?: string;
+  /** ISO 8601 timestamp when the round started; used to verify report freshness. */
+  roundStartedAt?: string;
 }
 
 export interface ArchivedLogicArtifact {
@@ -37,11 +39,22 @@ export interface LoadedLogicInputs {
   coverage?: NormalizedCoverage;
   hasUnitReport: boolean;
   hasCoverageReport: boolean;
+  staleReport: boolean;
   notes: string[];
 }
 
 function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+async function reportIsFresh(reportPath: string, roundStartedMs: number): Promise<boolean> {
+  try {
+    const info = await stat(reportPath);
+    return info.mtimeMs >= roundStartedMs;
+  } catch (err) {
+    // A missing report is reported by the read/parse paths; any other stat failure fails closed.
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
 }
 
 async function readArchivedText(roundDir: string, artifact: ArchivedLogicArtifact): Promise<string> {
@@ -63,6 +76,9 @@ export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<Loaded
   let coverage: NormalizedCoverage | undefined;
   let hasUnitReport = false;
   let hasCoverageReport = false;
+  const roundStartedMs = ctx.roundStartedAt === undefined ? Number.NaN : Date.parse(ctx.roundStartedAt);
+  const checkFreshness = ctx.sealedArchives === undefined && Number.isFinite(roundStartedMs);
+  let staleReport = false;
 
   const unitSource = ctx.sealedArchives?.unit;
   const coverageSource = ctx.sealedArchives?.coverage;
@@ -77,6 +93,10 @@ export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<Loaded
       notes.push(`Unable to parse archived unit report: ${err instanceof Error ? err.message : String(err)}`);
     }
   } else if (ctx.unitReportPath !== undefined) {
+    if (checkFreshness && !(await reportIsFresh(ctx.unitReportPath, roundStartedMs))) {
+      staleReport = true;
+      notes.push('Unit test report is older than roundStartedAt');
+    }
     try {
       testCases = getUnitTestReportAdapter(unitConfig.reportFormat).parseTests(
         await readFile(ctx.unitReportPath, 'utf8'),
@@ -104,6 +124,10 @@ export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<Loaded
         notes.push(`Unable to parse archived coverage report: ${err instanceof Error ? err.message : String(err)}`);
       }
     } else if (ctx.coverageReportPath !== undefined) {
+      if (checkFreshness && !(await reportIsFresh(ctx.coverageReportPath, roundStartedMs))) {
+        staleReport = true;
+        notes.push('Coverage report is older than roundStartedAt');
+      }
       try {
         const parsed = getUnitCoverageAdapter(unitConfig.coverageFormat).parseCoverage(
           await readFile(ctx.coverageReportPath, 'utf8'),
@@ -120,7 +144,7 @@ export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<Loaded
       }
     }
   }
-  return { testCases, coverage, hasUnitReport, hasCoverageReport, notes };
+  return { testCases, coverage, hasUnitReport, hasCoverageReport, staleReport, notes };
 }
 
 export async function evaluateStrictLogicAc(
@@ -164,14 +188,24 @@ export async function evaluateStrictLogicAc(
     notes.push('UI report test attempted to cover a logic acceptance criterion');
   }
 
+  if (logic.staleReport) {
+    addStrictReason(reasons, 'STALE_REPORT');
+  }
+
+  // Failed tests stay failed even when coverage or report freshness leaves the AC unverified.
+  const evalStatus = evaluation?.status ?? 'unverified';
+  const hasBlockingIssue =
+    reasons.includes('MIXED_MODE_EVIDENCE') ||
+    !logic.hasCoverageReport ||
+    sourceFiles.length === 0 ||
+    logic.staleReport;
+  const finalStatus = evalStatus === 'failed' ? 'failed' : hasBlockingIssue ? 'unverified' : evalStatus;
+
   return {
     id: ac.id,
     description: ac.description,
     evidenceMode: 'logic',
-    status:
-      reasons.includes('MIXED_MODE_EVIDENCE') || !logic.hasCoverageReport || sourceFiles.length === 0
-        ? 'unverified'
-        : (evaluation?.status ?? 'unverified'),
+    status: finalStatus,
     reasonCodes: reasons,
     notes,
     screenshots: [],

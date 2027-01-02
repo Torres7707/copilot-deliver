@@ -206,6 +206,7 @@ export async function archiveStrictEvidenceRound(
     reportPath: roundReportPath,
     reportDir: path.dirname(roundReportPath),
     binding,
+    roundStartedAt: input.roundStartedAt,
     config,
     viewports,
     requireAxe,
@@ -461,6 +462,16 @@ export async function verifyStrictEvidenceRound(
     mismatches.push('Re-derived strict AC entries differ from the sealed manifest');
   }
   for (const entry of entries) {
+    for (const code of entry.reasonCodes) addStrictReason(reasonCodes, code);
+  }
+  const nonVerified = manifest.entries.filter((entry) => entry.status !== 'verified');
+  if (nonVerified.length > 0) {
+    addStrictReason(reasonCodes, 'MANIFEST_ENTRY_MISMATCH');
+    mismatches.push(
+      `Sealed manifest has non-verified AC entries: ${nonVerified.map((entry) => `${entry.id}(${entry.status})`).join(', ')}`,
+    );
+  }
+  for (const entry of manifest.entries) {
     for (const code of entry.reasonCodes) addStrictReason(reasonCodes, code);
   }
   return {

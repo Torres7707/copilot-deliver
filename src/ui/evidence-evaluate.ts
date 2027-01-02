@@ -398,6 +398,7 @@ export async function evaluateStrictEntries(
     realRoot: ctx.realRoot,
     config: ctx.config,
     report: ctx.report,
+    ...(ctx.roundStartedAt !== undefined ? { roundStartedAt: ctx.roundStartedAt } : {}),
     ...(ctx.unitReportPath !== undefined ? { unitReportPath: ctx.unitReportPath } : {}),
     ...(ctx.coverageReportPath !== undefined ? { coverageReportPath: ctx.coverageReportPath } : {}),
     ...(!ctx.archiveAttachments
