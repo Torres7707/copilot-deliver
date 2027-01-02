@@ -1,5 +1,6 @@
-import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { UiProtocolError } from './protocol.js';
 import type { HandoffPrefs, ResolveHandoffPrefsOptions } from './handoff-types.js';
@@ -7,6 +8,9 @@ import { HANDOFF_PREFS_FILE_VERSION } from './handoff-types.js';
 
 /** User-side prefs live under HOME only; never in repo files, commits or logs. */
 export const HANDOFF_PREFS_RELATIVE_PATH = path.join('.copilot-deliver', 'ui-prefs.json');
+
+const PREFS_DIR_NAME = '.copilot-deliver';
+const PREFS_FILE_NAME = 'ui-prefs.json';
 
 const WORKTREE_KEY = /^w-[0-9a-f]{16}$/;
 /** Preferences hold model-only fields; trust-anchor-like keys are refused outright. */
@@ -24,8 +28,10 @@ const FORBIDDEN_PREFS_KEYS = new Set(
   ].map((key) => key.toLowerCase()),
 );
 
-function prefsError(message: string, reasonCode: 'POLICY_FORBIDDEN_FIELD' | 'INVALID_INPUT' | 'PARSE_ERROR'): never {
-  throw new UiProtocolError(message, { reasonCode });
+type PrefsReasonCode = 'POLICY_FORBIDDEN_FIELD' | 'INVALID_INPUT' | 'PARSE_ERROR' | 'PRECONDITION_FAILED' | 'UNSAFE_PATH';
+
+function prefsError(message: string, reasonCode: PrefsReasonCode, cause?: unknown): never {
+  throw new UiProtocolError(message, cause === undefined ? { reasonCode } : { reasonCode, cause });
 }
 
 function walkPrefsKeys(value: unknown): void {
@@ -96,10 +102,122 @@ export function resolveHandoffPrefsHome(env: Record<string, string | undefined> 
   return home;
 }
 
+function isInsideRoot(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/** Resolves `target` through its deepest existing ancestor, so symlinked parents are followed. */
+async function resolveThroughExistingAncestor(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  const real = await realpath(resolved).catch(() => null);
+  if (real !== null) {
+    return real;
+  }
+  const parent = path.dirname(resolved);
+  if (parent === resolved) {
+    return resolved;
+  }
+  return path.join(await resolveThroughExistingAncestor(parent), path.basename(resolved));
+}
+
+/** The repository root that owns `cwd`, or null when `cwd` is not inside a repository. */
+async function detectProjectRoot(cwd: string): Promise<string | null> {
+  let current = path.resolve(cwd);
+  for (;;) {
+    const marker = await lstat(path.join(current, '.git')).catch(() => null);
+    if (marker !== null) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+/** Every root that must never contain user-side preferences. */
+async function resolveProjectRoots(options: ResolveHandoffPrefsOptions): Promise<string[]> {
+  const roots: string[] = [];
+  if (options.repoRoot !== undefined) {
+    roots.push(path.resolve(options.repoRoot));
+  }
+  const detected = await detectProjectRoot(options.cwd ?? process.cwd());
+  if (detected !== null) {
+    roots.push(detected);
+  }
+  const resolved: string[] = [];
+  for (const root of roots) {
+    resolved.push(await realpath(root).catch(() => root));
+  }
+  return resolved;
+}
+
+/** True when any component below `home` is a symlink (the `.copilot-deliver` parent chain). */
+async function hasSymlinkedParent(home: string, dirPath: string): Promise<boolean> {
+  const relative = path.relative(path.resolve(home), path.resolve(dirPath));
+  let current = path.resolve(home);
+  for (const part of relative.split(path.sep).filter((entry) => entry.length > 0)) {
+    current = path.join(current, part);
+    const stat = await lstat(current).catch(() => null);
+    if (stat === null) {
+      return false;
+    }
+    if (stat.isSymbolicLink()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface PrefsLocation {
+  ok: boolean;
+  reasonCode: PrefsReasonCode;
+  message: string;
+}
+
+const PREFS_LOCATION_OK: PrefsLocation = { ok: true, reasonCode: 'PRECONDITION_FAILED', message: '' };
+
+/** Checks that the prefs location is user-side state: outside every project and never symlinked. */
+async function checkPrefsLocation(
+  filePath: string,
+  dirPath: string,
+  home: string,
+  options: ResolveHandoffPrefsOptions,
+): Promise<PrefsLocation> {
+  const roots = await resolveProjectRoots(options);
+  const candidates = new Set<string>([path.resolve(filePath), await resolveThroughExistingAncestor(filePath)]);
+  for (const root of roots) {
+    for (const candidate of candidates) {
+      if (isInsideRoot(root, candidate)) {
+        return {
+          ok: false,
+          reasonCode: 'POLICY_FORBIDDEN_FIELD',
+          message: 'Handoff prefs must never be written inside the repository',
+        };
+      }
+    }
+  }
+  if (await hasSymlinkedParent(home, dirPath)) {
+    return {
+      ok: false,
+      reasonCode: 'UNSAFE_PATH',
+      message: 'Refusing to use a symlinked handoff prefs directory',
+    };
+  }
+  return PREFS_LOCATION_OK;
+}
+
+/** Returns null when prefs are missing, unreadable, not a regular file, symlinked, hard-linked or unparsable. */
 async function readPrefsFileIfRegular(filePath: string): Promise<string | null> {
   try {
     const stat = await lstat(filePath);
     if (!stat.isFile() || stat.isSymbolicLink()) {
+      return null;
+    }
+    if (stat.nlink > 1) {
+      // A hard-linked file shares its inode with another path: it is not user-side state.
       return null;
     }
     return await readFile(filePath, 'utf8');
@@ -114,7 +232,13 @@ export async function readHandoffPrefs(options: ResolveHandoffPrefsOptions = {})
   if (home === null) {
     return null;
   }
-  const filePath = path.join(home, HANDOFF_PREFS_RELATIVE_PATH);
+  const dirPath = path.join(home, PREFS_DIR_NAME);
+  const filePath = path.join(dirPath, PREFS_FILE_NAME);
+  // A prefs location inside a project, or behind a symlinked parent, is never user-side state.
+  const location = await checkPrefsLocation(filePath, dirPath, home, options);
+  if (!location.ok) {
+    return null;
+  }
   const text = await readPrefsFileIfRegular(filePath);
   if (text === null) {
     return null;
@@ -126,67 +250,77 @@ export async function readHandoffPrefs(options: ResolveHandoffPrefsOptions = {})
   }
 }
 
-function isInsideRoot(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
+/**
+ * Creates `filePath` with O_CREAT|O_EXCL: an existing file, symlink or hard link is never
+ * clobbered and never followed. The caller owns the cleanup of a failed write.
+ */
+export async function createExclusiveTempFile(filePath: string, contents: string): Promise<void> {
+  const handle = await open(filePath, 'wx', 0o600);
+  try {
+    await handle.writeFile(contents, 'utf8');
+    await handle.sync();
+  } catch (err) {
+    await handle.close().catch(() => undefined);
+    await unlink(filePath).catch(() => undefined);
+    throw err;
+  }
+  await handle.close();
 }
 
-export async function saveHandoffPrefs(
-  prefs: unknown,
-  options: { env?: Record<string, string | undefined>; homeDir?: string; repoRoot?: string } = {},
-): Promise<string> {
+export async function saveHandoffPrefs(prefs: unknown, options: ResolveHandoffPrefsOptions = {}): Promise<string> {
   const valid = validateHandoffPrefs(prefs);
   const home = options.homeDir ?? resolveHandoffPrefsHome(options.env ?? process.env);
   if (home === null) {
     throw new UiProtocolError('HOME is not available for user-side handoff prefs', { reasonCode: 'PRECONDITION_FAILED' });
   }
-  const filePath = path.join(home, HANDOFF_PREFS_RELATIVE_PATH);
-  if (options.repoRoot !== undefined && isInsideRoot(path.resolve(options.repoRoot), path.resolve(filePath))) {
-    throw new UiProtocolError('Handoff prefs must never be written inside the repository', {
-      reasonCode: 'POLICY_FORBIDDEN_FIELD',
-    });
+  const dirPath = path.join(home, PREFS_DIR_NAME);
+  const filePath = path.join(dirPath, PREFS_FILE_NAME);
+
+  const location = await checkPrefsLocation(filePath, dirPath, home, options);
+  if (!location.ok) {
+    prefsError(location.message, location.reasonCode);
   }
+
+  let existing: Stats | null = null;
   try {
-    await realpath(home);
-    if (options.repoRoot !== undefined) {
-      const realRepo = await realpath(options.repoRoot).catch(() => null);
-      const realFile = await realpath(filePath).catch(() => filePath);
-      if (realRepo !== null && isInsideRoot(realRepo, realFile)) {
-        throw new UiProtocolError('Handoff prefs must never be written inside the repository', {
-          reasonCode: 'POLICY_FORBIDDEN_FIELD',
-        });
-      }
-    }
+    existing = await lstat(filePath);
   } catch (err) {
-    if (err instanceof UiProtocolError) {
-      throw err;
-    }
-    throw new UiProtocolError('HOME is not a real directory for handoff prefs', { reasonCode: 'PRECONDITION_FAILED' });
-  }
-  try {
-    const existing = await lstat(filePath);
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new UiProtocolError('Refusing to write handoff prefs through a symlink or non-regular file', {
-        reasonCode: 'UNSAFE_PATH',
-      });
-    }
-  } catch (err) {
-    if (err instanceof UiProtocolError) {
-      throw err;
-      }
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw new UiProtocolError('Unable to inspect handoff prefs file', { reasonCode: 'PRECONDITION_FAILED', cause: err });
+      prefsError('Unable to inspect handoff prefs file', 'PRECONDITION_FAILED', err);
     }
   }
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temp, `${JSON.stringify(valid, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  const handle = await open(temp, fsConstants.O_RDONLY);
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
+  if (existing !== null) {
+    if (existing.isSymbolicLink()) {
+      prefsError('Refusing to write handoff prefs through a symlink', 'UNSAFE_PATH');
+    }
+    if (existing.nlink > 1) {
+      prefsError('Refusing to write handoff prefs over a hard-linked file', 'UNSAFE_PATH');
+    }
+    if (!existing.isFile() && !existing.isDirectory()) {
+      prefsError('Refusing to write handoff prefs over a non-regular file', 'UNSAFE_PATH');
+    }
   }
-  await rename(temp, filePath);
+
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const dirStat = await lstat(dirPath).catch(() => null);
+  if (dirStat === null || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    prefsError('Refusing to write handoff prefs into a non-directory or symlinked directory', 'UNSAFE_PATH');
+  }
+
+  const tempPath = path.join(dirPath, `.${PREFS_FILE_NAME}.${randomUUID()}.tmp`);
+  try {
+    await createExclusiveTempFile(tempPath, `${JSON.stringify(valid, null, 2)}\n`);
+    await rename(tempPath, filePath);
+  } catch (err) {
+    // Exception cleanup: a failed atomic write never leaves a temp file behind.
+    await unlink(tempPath).catch(() => undefined);
+    if (err instanceof UiProtocolError) {
+      throw err;
+    }
+    if (existing !== null && existing.isDirectory()) {
+      prefsError('Refusing to replace a directory at the handoff prefs path', 'UNSAFE_PATH', err);
+    }
+    prefsError('Unable to write handoff prefs', 'PRECONDITION_FAILED', err);
+  }
   return filePath;
 }

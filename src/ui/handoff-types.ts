@@ -159,6 +159,8 @@ export interface ResolveHandoffPrefsOptions {
   env?: Record<string, string | undefined>;
   homeDir?: string;
   repoRoot?: string;
+  /** Base directory the project root is detected from (defaults to the current working directory). */
+  cwd?: string;
 }
 
 

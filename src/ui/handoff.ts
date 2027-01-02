@@ -19,6 +19,7 @@ export type * from './handoff-types.js';
 export {
   HANDOFF_PREFS_RELATIVE_PATH,
   HandoffPrefsSchema,
+  createExclusiveTempFile,
   parseHandoffPrefs,
   readHandoffPrefs,
   resolveHandoffPrefsHome,

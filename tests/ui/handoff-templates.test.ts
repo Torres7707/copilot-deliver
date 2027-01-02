@@ -6,10 +6,12 @@ import {
   HANDOFF_VERIFIER_AGENT_NAME,
   HANDOFF_VERIFIER_AGENT_TEMPLATE_PATH,
   HANDOFF_VERIFIER_PROMPT_PATH,
+  assertHandoffTemplateIdentityHonest,
   assertHandoffTemplatePortable,
   buildHandoffAgentTemplate,
   buildHandoffPromptTemplate,
   buildHandoffTemplateAssets,
+  findHandoffTemplateIdentityPresuppositions,
   findPinnedModelFields,
   hasLegacyHandoffFields,
 } from '../../src/init/agents/handoff-templates.js';
@@ -126,5 +128,59 @@ describe('T14 handoff templates: portable asset module (not registered here)', (
 
   it('button params stay limited to label/agent/model/prompt', () => {
     expect([...NATIVE_CARD_BUTTON_PARAMS_FIELDS]).toEqual(['label', 'agent', 'model', 'prompt']);
+  });
+});
+
+describe('T14 handoff templates: identity honesty and packet-digest gating', () => {
+  it('never presupposes a proven model, a fresh chat or enforced permissions', () => {
+    expect(ALL_TEMPLATE_TEXT).not.toMatch(/you are opened in a fresh chat/i);
+    expect(ALL_TEMPLATE_TEXT).not.toMatch(/you are running on a distinct model/i);
+    expect(findHandoffTemplateIdentityPresuppositions(ALL_TEMPLATE_TEXT)).toEqual([]);
+    expect(assertHandoffTemplateIdentityHonest(HANDOFF_TEMPLATE_ASSETS)).toEqual([]);
+
+    const content = HANDOFF_AGENT_ASSET.content;
+    expect(content).toMatch(/unverified/i);
+    expect(content).toMatch(/not proof of a/i);
+    expect(content).toMatch(/never conclude/i);
+    expect(content).toMatch(/permission/i);
+  });
+
+  it('declares the model identity unverified and never treats a preference as a distinct model', () => {
+    const content = HANDOFF_AGENT_ASSET.content;
+    expect(content).toMatch(/model id, chat freshness and enforced/i);
+    expect(content).toMatch(/prefer/i);
+    expect(content).toMatch(/infer a distinct model from a preference/i);
+    expect(HANDOFF_PROMPT_ASSET.content).toMatch(/not proof of a distinct model/i);
+  });
+
+  it('gates the review on reading the ignored packet and validating its digest', () => {
+    const content = HANDOFF_AGENT_ASSET.content;
+    expect(content).toMatch(/ignored/i);
+    expect(content).toMatch(/packet cannot be read/i);
+    expect(content).toMatch(/digest/i);
+    expect(content).toMatch(/unverified: packet unreadable/i);
+    expect(content).toMatch(/unverified: packet digest mismatch/i);
+    expect(content).toMatch(/stop the review/i);
+    expect(content).toMatch(/report no pass/i);
+    expect(HANDOFF_PROMPT_ASSET.content).toMatch(/does not match the digest above/i);
+    expect(HANDOFF_PROMPT_ASSET.content).toMatch(/report every acceptance criterion as unverified/i);
+  });
+
+  it('flags a template that asserts a distinct model, a fresh chat or a verified identity', () => {
+    expect(findHandoffTemplateIdentityPresuppositions('You are opened in a fresh chat on a distinct model.')).not.toEqual([]);
+    expect(findHandoffTemplateIdentityPresuppositions('You are running on a different model than the implementer.')).not.toEqual([]);
+    expect(findHandoffTemplateIdentityPresuppositions('This is a fresh chat on another model.')).not.toEqual([]);
+    expect(findHandoffTemplateIdentityPresuppositions('Model identity is unverified until proven.')).toEqual([]);
+
+    const violations = assertHandoffTemplateIdentityHonest([
+      { path: 'x.md', content: 'You are opened in a fresh chat on a distinct model.' },
+    ]);
+    expect(violations).not.toEqual([]);
+    expect(violations[0]).toContain('x.md');
+
+    // A template that never states the unverified state is refused as well.
+    const silent = assertHandoffTemplateIdentityHonest([{ path: 'y.md', content: 'read-only reviewer' }]);
+    expect(silent).not.toEqual([]);
+    expect(silent[0]).toContain('unverified');
   });
 });

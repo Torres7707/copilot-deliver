@@ -25,11 +25,34 @@ const VERIFIER_AGENT_LINES: readonly string[] = [
   '',
   '# Read-Only Review Verifier',
   '',
-  'You are opened in a fresh chat on a distinct model that differs from the implementer model.',
-  'Never accept the same model or a same-chat run as independent review.',
-  'You can only read and search: you cannot edit, execute, commit, delegate or write checkpoints.',
-  'The model selection is made by the user in a new chat; this template pins no model and does not',
-  'declare a model id.',
+  'You are the read-only verifier for a sealed copilot-deliver review packet.',
+  '',
+  '## Identity: unverified until proven',
+  '- This prompt proves nothing about which model you run on, whether this chat is fresh, or',
+  '  whether the runtime enforces read-only permissions. Model id, chat freshness and enforced',
+  '  permissions are UNVERIFIED until the evidence you can read proves them.',
+  '- A saved user preference, a handoff request, an agent name or this prompt is not proof of a',
+  '  distinct model: never conclude from a preference alone that you differ from the implementer',
+  '  model. Report the model identity as unverified instead.',
+  '- If the model, the chat or the enforced permissions cannot be confirmed from what you can',
+  '  read, say so explicitly in the report and do not present the review as independent.',
+  '',
+  '## Packet intake: the packet is ignored state, not a committed file',
+  '- The sealed packet lives under `.copilot-deliver/evidence/ui-v1/`; it may be absent, ignored',
+  '  by git, unreadable or truncated.',
+  '- Read the packet and compute the SHA-256 over its sealed bytes before reviewing anything.',
+  '- If the packet cannot be read, or its digest cannot be computed or does not match the external',
+  '  SHA-256 you were given, stop the review: report every acceptance criterion as',
+  '  `Unverified: packet unreadable` or `Unverified: packet digest mismatch`, report no pass, and',
+  '  do not continue with the remaining criteria.',
+  '- Never rebuild the packet from the diff, from memory or from a chat opinion.',
+  '',
+  '## Read-only contract',
+  '- Your intended capability set is read and search only: do not edit, execute, commit,',
+  '  delegate to subagents or write checkpoints.',
+  '- Whether that restriction is actually enforced is unverified as well: a denied write does',
+  '  not prove the model or the chat are distinct.',
+  '- Never accept the same model or a same-chat run as independent review.',
   '',
   '## Inputs (no paths need to be assembled by the user)',
   '- The sealed review packet (`packet.json`) under `.copilot-deliver/evidence/ui-v1/` for the cited run, round and final commit H.',
@@ -39,6 +62,8 @@ const VERIFIER_AGENT_LINES: readonly string[] = [
   '## Do not',
   '- Do not edit files, run shell commands, commit, open PRs or delegate (no subagents).',
   '- Do not accept a chat opinion, an omitted model or a same-model/same-chat run as review evidence.',
+  '- Do not infer a distinct model from a preference, a handoff request or this prompt; report it',
+  '  as unverified instead.',
   '- Do not claim `independent_pass`; the run stays `pending_verifier` until a verifiable receipt exists.',
   '',
   '## Report format',
@@ -48,6 +73,8 @@ const VERIFIER_AGENT_LINES: readonly string[] = [
   '- `Risk:` what could still break;',
   '- `Rollback:` how to revert safely (revert the commit; re-run frozen gates);',
   '- `Unverified:` anything missing or unproven;',
+  '- the model identity, the chat freshness and the enforced permission set, each reported as',
+  '  unverified unless you can prove it from what you read;',
   '- fixes as `file:line` locations.',
   '',
   'Close with overall findings. Your reply is a chat opinion and review input only: it never',
@@ -65,8 +92,13 @@ const VERIFIER_PROMPT_LINES: readonly string[] = [
   '- packet external SHA-256: {{packetSha256}}',
   '',
   'Open the packet under `.copilot-deliver/evidence/ui-v1/` and report, per AC, risk, rollback,',
-  'unverified items and file:line fixes. You are read-only. Do not use subagents. The run remains',
-  '`pending_verifier`; this reply is a chat opinion, not a recorded review or pass.',
+  'unverified items and file:line fixes. Be read-only: use read and search only. Do not use',
+  'subagents. The run remains `pending_verifier`; this reply is a chat opinion, not a recorded',
+  'review or pass.',
+  'If the packet cannot be read, or its SHA-256 does not match the digest above, stop the review:',
+  'report every acceptance criterion as unverified and report no pass.',
+  'This prompt does not prove which model or chat you are running in: report the model identity as',
+  'unverified, and a preference is not proof of a distinct model.',
   '',
 ];
 
@@ -168,6 +200,47 @@ export function assertHandoffTemplatePortable(assets: readonly HandoffTemplateAs
       if (pattern.test(asset.content)) {
         violations.push(`${asset.path}: personal model id (${pattern.source})`);
       }
+    }
+  }
+  return violations;
+}
+
+// ---------------------------------------------------------------------------
+// Identity honesty: a template may never assert a model, chat or permission state
+// that the run has not proven. Everything it cannot show stays explicitly unverified.
+// ---------------------------------------------------------------------------
+
+/** Phrasings that state as fact what only the runtime can prove. */
+const IDENTITY_PRESUPPOSITION_PATTERNS: readonly RegExp[] = [
+  /you are opened in a fresh chat/i,
+  /you have been opened in a fresh chat/i,
+  /you are running on a distinct model/i,
+  /you are running on a different model/i,
+  /you are on a distinct model/i,
+  /you are on a different model/i,
+  /you are a distinct model/i,
+  /you are a different model/i,
+  /your model is (?:distinct|different)/i,
+  /this is a fresh chat/i,
+];
+
+/** Returns the presupposition patterns found in `content`; an empty list means there are none. */
+export function findHandoffTemplateIdentityPresuppositions(content: string): string[] {
+  return IDENTITY_PRESUPPOSITION_PATTERNS.filter((pattern) => pattern.test(content)).map((pattern) => pattern.source);
+}
+
+/**
+ * Returns human-readable violations; an empty list means the template declares its identity as
+ * unverified instead of asserting a proven model, chat or permission state.
+ */
+export function assertHandoffTemplateIdentityHonest(assets: readonly HandoffTemplateAsset[]): string[] {
+  const violations: string[] = [];
+  for (const asset of assets) {
+    for (const source of findHandoffTemplateIdentityPresuppositions(asset.content)) {
+      violations.push(`${asset.path}: presupposes unproven model/chat identity (${source})`);
+    }
+    if (!/unverified/i.test(asset.content)) {
+      violations.push(`${asset.path}: does not declare the unverified identity state`);
     }
   }
   return violations;
