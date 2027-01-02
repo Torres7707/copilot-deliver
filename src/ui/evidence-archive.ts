@@ -106,7 +106,7 @@ async function assertSafeDirectory(
   options: { allowMissing: boolean },
 ): Promise<void> {
   const resolved = path.resolve(targetDir);
-  
+
   // Allow the root itself to be validated
   if (path.normalize(resolved) === path.normalize(realRoot)) {
     const info = await safeLstat(resolved);
@@ -118,12 +118,12 @@ async function assertSafeDirectory(
     }
     return;
   }
-  
+
   // For non-root paths, validate containment
   if (!isContainedWithinRoot(realRoot, resolved)) {
     fail(`${label} escapes the repository root: ${resolved}`);
   }
-  
+
   const parts = path.relative(realRoot, resolved).split(path.sep).filter((part) => part.length > 0);
   let current = realRoot;
   for (const part of parts) {
@@ -253,19 +253,19 @@ export async function isolateEvidenceArtifacts(
     source: path.join(outputDir, name),
     name,
   }));
-  
+
   // Add configured unit test report path
   if (input.config?.evidence.unit.reportPath) {
     const reportPath = path.resolve(realRoot, input.config.evidence.unit.reportPath);
     candidates.push({ source: reportPath, name: 'unit-report-configured' });
   }
-  
+
   // Add configured coverage report path
   if (input.config?.evidence.unit.coverageReportPath && input.config.evidence.unit.coverageFormat !== 'none') {
     const coveragePath = path.resolve(realRoot, input.config.evidence.unit.coverageReportPath);
     candidates.push({ source: coveragePath, name: 'coverage-report-configured' });
   }
-  
+
   candidates.push({ source: path.join(realRoot, 'test-results'), name: 'test-results' });
   candidates.push({ source: roundDir, name: 'round' });
 
@@ -276,12 +276,12 @@ export async function isolateEvidenceArtifacts(
   await mkdir(archiveDir, { recursive: true });
   for (const candidate of candidates) {
     const candidatePath = path.resolve(candidate.source);
-    
+
     // Validate candidate is within root before lstat
     if (!isContainedWithinRoot(realRoot, candidatePath)) {
       continue;
     }
-    
+
     // Validate all path components BEFORE lstat to catch symlinks in parent directories
     await assertSafeDirectory(realRoot, path.dirname(candidatePath), 'candidate parent directory', { allowMissing: true });
 
