@@ -1,8 +1,16 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { recordPreToolAudit } from './pre-tool/audit-log.js';
+import {
+  ARRAY_PATH_KEYS,
+  SEARCH_FIELD_KEYS,
+  SHELL_TOOL_NAMES,
+  SINGLE_PATH_KEYS,
+} from './pre-tool/constants.js';
 import { resolveRepoRoot } from './pre-tool/paths.js';
 import { runHookPreTool as runLegacyHookPreTool } from './pre-tool/payload.js';
+import { buildOutput } from './pre-tool/result.js';
+import { formatArgvCommand } from './pre-tool/shell-wrappers.js';
 import {
   evaluateUiPolicyRoute,
   isRequiredUiEventAllowed,
@@ -14,8 +22,6 @@ import { readOptionalStdin } from './stdin.js';
 import type {
   HookPreToolOptions,
   HookPreToolResult,
-  PreToolDecision,
-  VsCodePreToolOutput,
 } from './pre-tool/types.js';
 
 export type {
@@ -65,6 +71,7 @@ function toLegacyCamelPayload(payload: Record<string, unknown>): Record<string, 
   move('ToolName', 'toolName');
   move('toolInput', 'tool_input');
   move('ToolInput', 'tool_input');
+  move('toolInput', 'tool_input');
   move('Input', 'input');
   move('ToolArgs', 'toolArgs');
   return copy;
@@ -80,18 +87,6 @@ function isPascalPayload(payload: Record<string, unknown>): boolean {
   );
 }
 
-function buildOutput(decision: PreToolDecision, reason: string): VsCodePreToolOutput {
-  return {
-    permissionDecision: decision,
-    permissionDecisionReason: reason,
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: decision,
-      permissionDecisionReason: reason,
-    },
-  };
-}
-
 function denyResult(reason: string): HookPreToolResult {
   return {
     ok: false,
@@ -105,16 +100,16 @@ function denyResult(reason: string): HookPreToolResult {
 
 /**
  * Explicit no-decision: an empty hook payload never becomes an approval or a denial. It is a
- * neutral allow with a distinct reason so the host can tell it apart from a real evaluation.
+ * neutral result with an empty output object so the host cannot mistake it for an authorization.
  */
 function noDecisionResult(reason: string): HookPreToolResult {
   return {
     ok: true,
     exitCode: 0,
-    decision: 'allow',
+    decision: 'no_decision',
     reason,
     stderr: '',
-    output: buildOutput('allow', reason),
+    output: {},
   };
 }
 
@@ -149,36 +144,209 @@ async function auditHookDecision(
   return result;
 }
 
-function collectPayloadCommands(payload: Record<string, unknown>): string[] {
-  const commands: string[] = [];
-  const nested = [
-    payload.tool_input,
-    payload.toolInput,
-    payload.ToolInput,
-    payload.input,
-    payload.Input,
-    payload.toolArgs,
-    payload.ToolArgs,
-  ];
-  for (const key of ['command', 'CommandLine', 'cmd', 'script'] as const) {
-    const candidates: unknown[] = [payload[key]];
-    for (const source of nested) {
-      if (isPlainObject(source)) {
-        candidates.push(source[key]);
-      }
+const TOOL_NAME_ALIASES = ['tool_name', 'toolName', 'ToolName'] as const;
+const INPUT_ALIASES = [
+  'tool_input',
+  'toolInput',
+  'ToolInput',
+  'input',
+  'Input',
+  'toolArgs',
+  'ToolArgs',
+  'tool_args',
+] as const;
+const COMMAND_ALIASES = ['command', 'CommandLine', 'cmd', 'script'] as const;
+const JSON_INPUT_ALIASES: ReadonlySet<string> = new Set(['toolArgs', 'ToolArgs', 'tool_args']);
+const PATH_SEARCH_ALIASES: ReadonlySet<string> = new Set([
+  ...SINGLE_PATH_KEYS,
+  ...ARRAY_PATH_KEYS,
+  ...SEARCH_FIELD_KEYS,
+]);
+
+type ParsedValue<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+function parseInputContainer(key: string, value: unknown): ParsedValue<Record<string, unknown>> {
+  if (isPlainObject(value)) {
+    return { ok: true, value };
+  }
+  if (JSON_INPUT_ALIASES.has(key) && typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return { ok: true, value: {} };
     }
-    for (const value of candidates) {
-      if (typeof value === 'string' && value.trim().length > 0) {
-        commands.push(value);
-      } else if (Array.isArray(value) && value.every((entry) => typeof entry === 'string')) {
-        const formatted = value.join(' ');
-        if (formatted.trim().length > 0) {
-          commands.push(formatted);
-        }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isPlainObject(parsed)) {
+        return { ok: true, value: parsed };
       }
+    } catch {
+      // Fall through to the fail-closed error below.
+    }
+  }
+  return { ok: false, reason: `input alias "${key}" must be an object or JSON object string` };
+}
+
+function commandStringsFromValue(value: unknown): ParsedValue<string[]> {
+  if (typeof value === 'string') {
+    return { ok: true, value: value.trim().length > 0 ? [value] : [] };
+  }
+  if (Array.isArray(value) && value.every((entry) => typeof entry === 'string')) {
+    const formatted = formatArgvCommand(value);
+    return { ok: true, value: formatted.trim().length > 0 ? [formatted] : [] };
+  }
+  return { ok: false, reason: 'command alias must be a string or string array' };
+}
+
+function rawCommandsFromObject(object: Record<string, unknown>): string[] {
+  const commands: string[] = [];
+  for (const key of COMMAND_ALIASES) {
+    if (!Object.hasOwn(object, key) || object[key] === undefined) {
+      continue;
+    }
+    const parsed = commandStringsFromValue(object[key]);
+    if (parsed.ok) {
+      commands.push(...parsed.value);
     }
   }
   return commands;
+}
+
+function collectPayloadCandidateCommands(payload: Record<string, unknown>): string[] {
+  const commands = rawCommandsFromObject(payload);
+  for (const key of INPUT_ALIASES) {
+    if (!Object.hasOwn(payload, key) || payload[key] === undefined) {
+      continue;
+    }
+    const parsed = parseInputContainer(key, payload[key]);
+    if (parsed.ok) {
+      commands.push(...rawCommandsFromObject(parsed.value));
+    }
+  }
+  return commands;
+}
+
+function singleCommandFromObject(
+  object: Record<string, unknown>,
+  context: string,
+): ParsedValue<string> {
+  const commands: string[] = [];
+  const usedAliases: string[] = [];
+  for (const key of COMMAND_ALIASES) {
+    if (!Object.hasOwn(object, key) || object[key] === undefined) {
+      continue;
+    }
+    const parsed = commandStringsFromValue(object[key]);
+    if (!parsed.ok) {
+      return { ok: false, reason: `${context} ${key}: ${parsed.reason}` };
+    }
+    if (parsed.value.length > 0) {
+      usedAliases.push(key);
+      commands.push(...parsed.value);
+    }
+  }
+  if (usedAliases.length > 1 || commands.length > 1) {
+    return {
+      ok: false,
+      reason: `conflicting command aliases (${usedAliases.join(', ')}) cannot use the ui route`,
+    };
+  }
+  const command = commands[0];
+  if (command === undefined) {
+    return { ok: false, reason: `${context} has no command` };
+  }
+  return { ok: true, value: command };
+}
+
+function rejectPathOrSearchAliases(
+  object: Record<string, unknown>,
+  context: string,
+): string | null {
+  for (const key of Object.keys(object)) {
+    if (PATH_SEARCH_ALIASES.has(key)) {
+      return `unexpected ${context} path/search alias "${key}" cannot ride a ui command`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates the complete hook invocation before the narrow ui route may authorize it. Ambiguous,
+ * conflicting, multiple-input, or non-shell payloads are refused instead of being allowed on the
+ * strength of one ui-looking command alias.
+ */
+function validateUiRoutePayloadInvocation(payload: Record<string, unknown>): ParsedValue<string> {
+  const toolNames: string[] = [];
+  for (const key of TOOL_NAME_ALIASES) {
+    if (!Object.hasOwn(payload, key) || payload[key] === undefined) {
+      continue;
+    }
+    const value = payload[key];
+    if (typeof value !== 'string') {
+      return { ok: false, reason: `tool alias "${key}" must be a string` };
+    }
+    if (value.trim().length > 0) {
+      toolNames.push(value.trim().toLowerCase());
+    }
+  }
+  const distinctTools = [...new Set(toolNames)];
+  if (distinctTools.length === 0) {
+    return { ok: false, reason: 'missing tool name for ui route' };
+  }
+  if (distinctTools.length > 1) {
+    return { ok: false, reason: `conflicting tool aliases (${distinctTools.join(', ')})` };
+  }
+  const toolName = distinctTools[0] ?? '';
+  if (!SHELL_TOOL_NAMES.has(toolName)) {
+    return { ok: false, reason: `non-shell tool "${toolName}" cannot use the ui route` };
+  }
+
+  const topLevelAliasProblem = rejectPathOrSearchAliases(payload, 'payload');
+  if (topLevelAliasProblem) {
+    return { ok: false, reason: topLevelAliasProblem };
+  }
+
+  const containers = INPUT_ALIASES.filter(
+    (key) => Object.hasOwn(payload, key) && payload[key] !== undefined,
+  );
+  if (containers.length > 1) {
+    return {
+      ok: false,
+      reason: `multiple tool inputs (${containers.join(', ')}) cannot use the ui route`,
+    };
+  }
+  if (containers.length === 0) {
+    const topCommand = singleCommandFromObject(payload, 'payload');
+    if (!topCommand.ok) {
+      return topCommand;
+    }
+    return { ok: true, value: topCommand.value };
+  }
+
+  const containerKey = containers[0] ?? '';
+  const container = parseInputContainer(containerKey, payload[containerKey]);
+  if (!container.ok) {
+    return container;
+  }
+  const inputAliasProblem = rejectPathOrSearchAliases(container.value, 'tool input');
+  if (inputAliasProblem) {
+    return { ok: false, reason: inputAliasProblem };
+  }
+  const outOfInputCommands = rawCommandsFromObject(payload);
+  if (outOfInputCommands.length > 0) {
+    return {
+      ok: false,
+      reason: 'command aliases outside the tool input conflict with the ui invocation',
+    };
+  }
+  const nestedCommand = singleCommandFromObject(container.value, 'tool input');
+  if (!nestedCommand.ok) {
+    return nestedCommand;
+  }
+  return { ok: true, value: nestedCommand.value };
+}
+
+function isShellToolName(tool: string | undefined): boolean {
+  return tool === undefined || SHELL_TOOL_NAMES.has(tool.trim().toLowerCase());
 }
 
 /**
@@ -248,24 +416,64 @@ export async function runHookPreTool(
   }
 
   // Narrow ui policy route first (only the four ui subcommands, exact stdin redirect, no wrapping).
-  const commands: string[] = [];
-  if (effectiveOptions.command !== undefined && effectiveOptions.command.trim().length > 0) {
-    commands.push(effectiveOptions.command);
-  }
-  if (payloadRecord !== undefined) {
-    commands.push(...collectPayloadCommands(payloadRecord));
-  }
-  const uiCommands = commands.filter((command) => isUiRouteCommand(command));
-  if (uiCommands.length > 0) {
-    const context = await resolveHookContext(options.cwd);
-    for (const command of uiCommands) {
+  // The complete invocation is validated before this fast path may return any decision.
+  if (hasExplicitInput) {
+    const explicitCommand = options.command;
+    if (
+      explicitCommand !== undefined &&
+      explicitCommand.trim().length > 0 &&
+      isUiRouteCommand(explicitCommand)
+    ) {
+      const context = await resolveHookContext(options.cwd);
+      if (!isShellToolName(options.tool)) {
+        return auditHookDecision(
+          context,
+          denyResult('Blocked ui policy route: a non-shell tool cannot use the ui command route.'),
+          { command: explicitCommand },
+        );
+      }
+      if (
+        options.path !== undefined ||
+        (options.paths !== undefined && options.paths.length > 0) ||
+        options.input !== undefined
+      ) {
+        return auditHookDecision(
+          context,
+          denyResult(
+            'Blocked ui policy route: conflicting path or tool input aliases cannot ride a ui command.',
+          ),
+          { command: explicitCommand },
+        );
+      }
       const route = await evaluateUiPolicyRoute({
         cwd: context.realCwd,
-        command,
+        command: explicitCommand,
         context: { cwd: context.realCwd, repoRoot: context.realRepoRoot },
       });
       if (route.result) {
-        return auditHookDecision(context, route.result, { command });
+        return auditHookDecision(context, route.result, { command: explicitCommand });
+      }
+    }
+  } else if (payloadRecord !== undefined) {
+    const candidateCommands = collectPayloadCandidateCommands(payloadRecord);
+    const hasUiCandidate = candidateCommands.some((command) => isUiRouteCommand(command));
+    if (hasUiCandidate) {
+      const context = await resolveHookContext(options.cwd);
+      const validated = validateUiRoutePayloadInvocation(payloadRecord);
+      if (!validated.ok) {
+        return auditHookDecision(
+          context,
+          denyResult(`Blocked ui policy route: ${validated.reason}.`),
+          { command: candidateCommands.find((command) => isUiRouteCommand(command)) },
+        );
+      }
+      const route = await evaluateUiPolicyRoute({
+        cwd: context.realCwd,
+        command: validated.value,
+        context: { cwd: context.realCwd, repoRoot: context.realRepoRoot },
+      });
+      if (route.result) {
+        return auditHookDecision(context, route.result, { command: validated.value });
       }
     }
   }

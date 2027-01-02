@@ -7,11 +7,11 @@ import {
   sanitizeEnvPath,
 } from '../../core/redaction.js';
 import { findForbiddenEnvRef, isForbiddenEnvPath } from './paths.js';
-import type { HookPreToolResult, PreToolDecision } from './types.js';
+import type { HookPreToolResult, PreToolOutcomeDecision } from './types.js';
 
 export interface PreToolAuditEntry {
   ts: string;
-  decision: PreToolDecision;
+  decision: PreToolOutcomeDecision;
   exitCode: number;
   tool: string;
   path?: string;
@@ -47,7 +47,7 @@ export { sanitizeEnvPath };
 export { readCurrentGitBranch };
 
 function isSecretEnvDenial(
-  decision: PreToolDecision,
+  decision: PreToolOutcomeDecision,
   rawPath: string | undefined,
   rawCommand: string | undefined,
   reason: string,

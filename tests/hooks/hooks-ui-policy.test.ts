@@ -1,7 +1,9 @@
 import { mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runCli } from '../../src/cli/index.js';
 import { NodeCommandRunner } from '../../src/core/exec.js';
 import { ExecGitClient } from '../../src/core/git.js';
 import { runHookPreTool, runHookStop } from '../../src/hooks/index.js';
@@ -187,6 +189,148 @@ describe('T11 ui policy route', () => {
     expect((await countEntries()) - before).toBe(2);
   });
 
+  it('allows clean snake/camel/Pascal shell payloads for the narrow ui route', async () => {
+    const repo = await makeRepo();
+    const payloads = [
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+      },
+      {
+        hookEventName: 'PreToolUse',
+        toolName: 'bash',
+        toolArgs: { command: 'copilot-deliver ui report --run run-1 --json' },
+      },
+      {
+        hookEventName: 'PreToolUse',
+        toolName: 'shell',
+        toolArgs: JSON.stringify({ command: 'copilot-deliver ui next --json' }),
+      },
+      {
+        HookEventName: 'PreToolUse',
+        ToolName: 'bash',
+        ToolArgs: JSON.stringify({ command: 'copilot-deliver ui report --run run-1 --json' }),
+      },
+      {
+        HookEventName: 'PreToolUse',
+        ToolName: 'bash',
+        ToolArgs: { command: 'copilot-deliver ui next --json' },
+      },
+    ];
+    for (const payload of payloads) {
+      const res = await runHookPreTool({ cwd: repo, stdinText: JSON.stringify(payload) });
+      expect(res.decision, JSON.stringify(payload)).toBe('allow');
+      expect(res.exitCode, JSON.stringify(payload)).toBe(0);
+      expect(res.reason, JSON.stringify(payload)).toMatch(/ui policy route/i);
+    }
+  });
+
+  it('denies ambiguous ui payloads with conflicting aliases, multiple inputs, or non-shell tools', async () => {
+    const repo = await makeRepo();
+    const deniedPayloads: Record<string, unknown>[] = [
+      // Multiple input containers: the first UI command must not mask the second invocation.
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+        toolArgs: { command: 'git push origin main' },
+      },
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+        input: { command: 'copilot-deliver ui report --run run-1 --json' },
+      },
+      // Conflicting command aliases inside one input object.
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: { command: 'copilot-deliver ui next --json', cmd: 'git push origin main' },
+      },
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: { command: 'copilot-deliver ui next --json', script: 'rm -rf /' },
+      },
+      // Conflicting command aliases between top-level and nested input.
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        command: 'git push origin main',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+      },
+      // Conflicting snake/camel/Pascal tool aliases.
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        toolName: 'edit_file',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+      },
+      {
+        hook_event_name: 'PreToolUse',
+        toolName: 'bash',
+        ToolName: 'edit_file',
+        toolArgs: { command: 'copilot-deliver ui next --json' },
+      },
+      // Path aliases inside the input or at the payload top level cannot ride a UI command.
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: {
+          command: 'copilot-deliver ui next --json',
+          path: 'README.md',
+          file_path: '.env',
+        },
+      },
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'bash',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+        path: '.env',
+      },
+      // Non-shell tools carrying a UI command must not use the shell fast path.
+      {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'edit_file',
+        tool_input: { command: 'copilot-deliver ui next --json' },
+      },
+      {
+        hookEventName: 'PreToolUse',
+        toolName: 'read_file',
+        toolArgs: { command: 'copilot-deliver ui next --json' },
+      },
+      {
+        HookEventName: 'PreToolUse',
+        ToolName: 'write_file',
+        ToolArgs: JSON.stringify({ command: 'copilot-deliver ui next --json' }),
+      },
+    ];
+    for (const payload of deniedPayloads) {
+      const res = await runHookPreTool({ cwd: repo, stdinText: JSON.stringify(payload) });
+      expect(res.decision, JSON.stringify(payload)).toBe('deny');
+      expect(res.exitCode, JSON.stringify(payload)).toBe(2);
+      expect(res.stderr.length, JSON.stringify(payload)).toBeGreaterThan(0);
+    }
+
+    const extraPath = await runHookPreTool({
+      cwd: repo,
+      tool: 'bash',
+      command: 'copilot-deliver ui next --json',
+      path: '.env',
+    });
+    expect(extraPath.decision).toBe('deny');
+    expect(extraPath.exitCode).toBe(2);
+
+    const nonShell = await runHookPreTool({
+      cwd: repo,
+      tool: 'edit_file',
+      command: 'copilot-deliver ui next --json',
+    });
+    expect(nonShell.decision).toBe('deny');
+    expect(nonShell.exitCode).toBe(2);
+  });
+
   it('exposes a narrow route evaluator for the ui subcommand only', async () => {
     const repo = await makeRepo();
     const routed = await evaluateUiPolicyRoute({
@@ -219,9 +363,15 @@ describe('T11 hook payload compatibility and explicit no-decision', () => {
     expect(absent.exitCode).toBe(0);
 
     const fromEmptyObject = await runHookPreTool({ cwd: repo, stdinText: '{}' });
-    expect(fromEmptyObject.decision).toBe('allow');
+    expect(fromEmptyObject.decision).toBe('no_decision');
     expect(fromEmptyObject.exitCode).toBe(0);
-    expect(fromEmptyObject.output.permissionDecision).toBe('allow');
+    expect(fromEmptyObject.output).toEqual({});
+    expect(fromEmptyObject.stderr).toBe('');
+
+    const emptyStdin = await runHookPreTool({ cwd: repo, stdinText: '' });
+    expect(emptyStdin.decision).toBe('no_decision');
+    expect(emptyStdin.exitCode).toBe(0);
+    expect(emptyStdin.output).toEqual({});
 
     const emptyNoDecision = await runHookPreTool({
       cwd: repo,
@@ -229,6 +379,68 @@ describe('T11 hook payload compatibility and explicit no-decision', () => {
     });
     expect(emptyNoDecision.decision).toBe('allow');
     expect(emptyNoDecision.exitCode).toBe(0);
+  });
+
+  it('writes a no-decision audit entry instead of recording allow for empty payloads', async () => {
+    const repo = await makeRepo();
+    const auditPath = path.join(repo, '.copilot-deliver', 'hooks', 'pre-tool.jsonl');
+    for (const stdinText of ['', '{}']) {
+      await runHookPreTool({ cwd: repo, stdinText });
+    }
+    const entries = (await import('node:fs/promises').then((m) => m.readFile(auditPath, 'utf8')))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { decision: string; exitCode: number; reason: string });
+    expect(entries).toHaveLength(2);
+    for (const entry of entries) {
+      expect(entry.decision).toBe('no_decision');
+      expect(entry.decision).not.toBe('allow');
+      expect(entry.exitCode).toBe(0);
+      expect(entry.reason).toMatch(/no-decision/i);
+    }
+  });
+
+  it('CLI hook-pre-tool prints literal {} with exit 0 for empty and empty-object stdin', async () => {
+    const repo = await makeRepo();
+    let stdout = '';
+    let stderr = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderr += String(chunk);
+      return true;
+    });
+    const originalStdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin');
+    const runWithStdin = async (chunks: string[]): Promise<number> => {
+      const stream = Readable.from(chunks);
+      Object.defineProperty(process, 'stdin', {
+        value: stream,
+        configurable: true,
+        enumerable: true,
+      });
+      try {
+        return await runCli(['node', 'copilot-deliver', 'hook-pre-tool', '--cwd', repo]);
+      } finally {
+        if (originalStdinDescriptor) {
+          Object.defineProperty(process, 'stdin', originalStdinDescriptor);
+        }
+      }
+    };
+
+    for (const chunks of [[], ['{}']]) {
+      stdout = '';
+      stderr = '';
+      const exitCode = await runWithStdin(chunks);
+      expect(exitCode).toBe(0);
+      expect(stdout.trim()).toBe('{}');
+      const parsed = JSON.parse(stdout) as Record<string, unknown>;
+      expect(parsed).toEqual({});
+      expect(Object.hasOwn(parsed, 'permissionDecision')).toBe(false);
+      expect(Object.hasOwn(parsed, 'hookSpecificOutput')).toBe(false);
+      expect(stderr).toBe('');
+    }
   });
 
   it('accepts snake_case, camelCase and PascalCase event names without double fire', async () => {
