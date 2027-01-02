@@ -292,7 +292,7 @@ export async function removeFileIfExists(
 
 // The temp file lives next to its target, so its name must also respect the 255-byte
 // file name limit even when the target name is already close to it.
-export function buildAtomicTempFileName(dirPath: string, filePath: string): string {
+export function buildAtomicTempFileName(filePath: string): string {
   const base = path.basename(filePath);
   const candidate = `.tmp-${base}-${process.pid}-${randomUUID()}`;
   if (uiFileNameBytes(candidate) <= UI_MAX_FILENAME_BYTES) {
@@ -331,7 +331,7 @@ export async function atomicWriteFile(
   await assertSafeRegularFile(resolved.filePath, { label });
   const tmpPath = path.join(
     resolved.dirPath,
-    buildAtomicTempFileName(resolved.dirPath, resolved.filePath),
+    buildAtomicTempFileName(resolved.filePath),
   );
   let handle;
   try {

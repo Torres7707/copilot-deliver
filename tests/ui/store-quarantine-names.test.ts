@@ -228,7 +228,7 @@ describe('temporary file names stay inside the filesystem limit', () => {
   it('bounds the temp name used for long record names', () => {
     const dir = path.resolve('/repo/state');
     const target = path.join(dir, `${'x'.repeat(128)}.json`);
-    const tempName = buildAtomicTempFileName(dir, target);
+    const tempName = buildAtomicTempFileName(target);
     expect(bytes(tempName)).toBeLessThanOrEqual(MAX_FILENAME_BYTES);
     expect(tempName.startsWith('.tmp-')).toBe(true);
   });

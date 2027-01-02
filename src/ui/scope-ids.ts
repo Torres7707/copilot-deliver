@@ -4,10 +4,14 @@ import { UiProtocolError } from './protocol.js';
 export const UI_NAMESPACE = 'ui-v1';
 export const UI_WORKTREE_KEY_PATTERN = /^w-[0-9a-f]{16}$/;
 export const UI_SCOPE_PATTERN = /^s-[0-9a-f]{16}$/;
-const UI_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// A token is one path component: ascii word characters plus dot, underscore and hyphen.
+const UI_TOKEN_PATTERN = /^(?:[A-Za-z0-9][A-Za-z0-9._-]*|\.[A-Za-z0-9._-]+)$/;
+const UI_DOT_ONLY_PATTERN = /^\.+$/;
+const UI_RESERVED_TOKEN_PREFIX = '.tmp-';
 const BRANCH_REF_PATTERN = /^refs\/heads\/[^\s]+$/;
 
-// File names derived from identifiers are bounded so they stay inside the filesystem limit.
+// Identifiers are bounded so every derived file name stays inside the filesystem limit.
+export const UI_MAX_ID_LENGTH = 128;
 export const UI_MAX_FILENAME_BYTES = 255;
 const UI_ID_DIGEST_LENGTH = 32;
 
@@ -77,14 +81,17 @@ export function assertScopeId(scope: string): string {
 }
 
 export function assertSafeUiToken(value: string, label: string): string {
+  // A leading dot is only a directory reference when the whole component is dots, so
+  // names such as "..cache" stay legal while "." and ".." remain rejected.
   if (
+    typeof value !== 'string' ||
     value.length === 0 ||
-    value === '.' ||
-    value === '..' ||
-    value.includes('..') ||
+    value.length > UI_MAX_ID_LENGTH ||
+    UI_DOT_ONLY_PATTERN.test(value) ||
     value.includes('/') ||
     value.includes('\\') ||
     value.includes('\0') ||
+    value.startsWith(UI_RESERVED_TOKEN_PREFIX) ||
     !UI_TOKEN_PATTERN.test(value)
   ) {
     throw new UiProtocolError(`Unsafe ${label}: "${value}"`, {

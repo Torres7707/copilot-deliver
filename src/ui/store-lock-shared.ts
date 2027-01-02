@@ -5,6 +5,18 @@ import { isEnoent } from './store-atomic.js';
 
 export const STALE_CLAIM_AGE_MS = 60_000;
 
+// Process ids are 32-bit on every supported platform; anything wider is not a pid.
+export const UI_MAX_PID = 2147483647;
+
+export function isValidUiPid(pid: unknown): pid is number {
+  return (
+    typeof pid === 'number' &&
+    Number.isInteger(pid) &&
+    pid > 0 &&
+    pid <= UI_MAX_PID
+  );
+}
+
 export type Liveness = 'alive' | 'dead' | 'unknown';
 
 export function isSameHost(host: string): boolean {
@@ -13,6 +25,11 @@ export function isSameHost(host: string): boolean {
 
 export function probePidLiveness(host: string, pid: number): Liveness {
   if (!isSameHost(host)) {
+    return 'unknown';
+  }
+  if (!isValidUiPid(pid)) {
+    // An out-of-range pid cannot be probed safely, so liveness stays unknown and callers
+    // keep failing closed.
     return 'unknown';
   }
   try {
@@ -44,9 +61,7 @@ export function parseClaimMeta(raw: string): { host: string; pid: number } | nul
       parsed !== null &&
       typeof parsed.host === 'string' &&
       parsed.host.length > 0 &&
-      typeof parsed.pid === 'number' &&
-      Number.isSafeInteger(parsed.pid) &&
-      parsed.pid > 0
+      isValidUiPid(parsed.pid)
     ) {
       return { host: parsed.host, pid: parsed.pid };
     }
