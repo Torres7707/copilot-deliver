@@ -32,11 +32,7 @@ function normalizeCaseFile(file: string): string {
   return file.replace(/^\.?\/+/, '').replaceAll('\\', '/');
 }
 
-function matchesBinding(
-  item: RedCaseObservation,
-  binding: Stage1BindingEntry,
-  matches: readonly RedCaseObservation[],
-): boolean {
+function matchesBinding(item: RedCaseObservation, binding: Stage1BindingEntry): boolean {
   const file = normalizeCaseFile(item.file);
   const testFile = normalizeCaseFile(binding.testFile);
   const shortTestFile = normalizeCaseFile(binding.testFile.replace(/^tests\//, ''));
@@ -44,25 +40,8 @@ function matchesBinding(
   const sameCase =
     item.caseName === binding.caseName ||
     (item.testId !== undefined && item.testId === binding.testId);
-  const sameProject =
-    binding.projectName === undefined ||
-    item.projectName === undefined ||
-    item.projectName === binding.projectName;
-  const explicitViewport =
-    binding.viewport !== undefined &&
-    matches.some(
-      (candidate) =>
-        candidate.viewport !== undefined &&
-        (normalizeCaseFile(candidate.file) === testFile ||
-          normalizeCaseFile(candidate.file) === shortTestFile) &&
-        (candidate.caseName === binding.caseName ||
-          (candidate.testId !== undefined && candidate.testId === binding.testId)),
-    );
-  const sameViewport = explicitViewport
-    ? item.viewport === binding.viewport
-    : binding.viewport === undefined ||
-      item.viewport === undefined ||
-      item.viewport === binding.viewport;
+  const sameProject = binding.projectName === undefined || item.projectName === binding.projectName;
+  const sameViewport = binding.viewport === undefined || item.viewport === binding.viewport;
   return sameFile && sameCase && sameViewport && sameProject;
 }
 
@@ -105,6 +84,21 @@ export async function verifySliceGreen(
     testFiles: input.record.bindings.map((binding) => binding.testFile),
   });
   if (observation.commandExitCode !== 0) {
+    for (const binding of input.record.bindings) {
+      const boundMatches = observation.cases
+        .filter((item) => item.acId === binding.acId)
+        .filter((item) => matchesBinding(item, binding));
+      if (boundMatches.some((item) => item.status !== 'passed')) {
+        return {
+          ok: false,
+          status: 'GREEN_CASE_NOT_PASSED',
+          exitCode: observation.commandExitCode,
+          cases: observation.cases,
+          commands: observation.commands,
+          acId: binding.acId,
+        };
+      }
+    }
     return {
       ok: false,
       status: 'GREEN_COMMAND_FAILED',
@@ -125,7 +119,7 @@ export async function verifySliceGreen(
         acId: binding.acId,
       };
     }
-    const boundMatches = matches.filter((item) => matchesBinding(item, binding, matches));
+    const boundMatches = matches.filter((item) => matchesBinding(item, binding));
     if (boundMatches.length === 0) {
       return {
         ok: false,

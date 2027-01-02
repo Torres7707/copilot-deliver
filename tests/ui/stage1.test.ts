@@ -211,7 +211,7 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     );
     const result = await applyImplementSlice(recorded.state, {}, ctxOf(f));
     expect(result.phase).toBe('repair');
-    expect(result.facts.status).toBe('GREEN_COMMAND_FAILED');
+    expect(result.facts.status).toBe('GREEN_CASE_NOT_PASSED');
   });
 
   it('accepts a green slice after the production implementation and hands off to the gates', async () => {
@@ -480,6 +480,69 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     });
     expect(result.phase).toBe('repair');
     expect(result.facts).toMatchObject({ status: 'GREEN_CASE_MISMATCH', acId: 'AC-1' });
+  });
+
+  it('rejects a dual-viewport AC when all passing observations omit viewport', async () => {
+    const { f, state } = await recordDualViewportRed();
+    const result = await applyImplementSlice(state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 0,
+        cases: [uiCase('desktop', undefined, 'passed'), uiCase('mobile', undefined, 'passed')],
+      }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_CASE_MISMATCH', acId: 'AC-1' });
+  });
+
+  it('rejects a passing observation without a project name for a project-bound binding', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, ctxOf(f));
+    await writeRepoFile(f.root, UI_TEST, "import test from 'node:test';\n");
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-1', testFile: UI_TEST, caseName: 'AC-1 summary bar', expectedFailure: 'summary count' }] },
+      {
+        ...ctxOf(f),
+        runTests: async () => ({
+          commandExitCode: 1,
+          cases: [uiCase('desktop', '1440x900', 'failed')],
+        }),
+      },
+    );
+    expect(recorded.phase).toBe('stage2');
+    const result = await applyImplementSlice(recorded.state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 0,
+        cases: [uiCase('desktop', '1440x900', 'passed', { projectName: undefined })],
+      }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_CASE_MISMATCH', acId: 'AC-1' });
+  });
+
+  it('reports the bound non-passing case when the command also exits nonzero', async () => {
+    const { f, state } = await recordDualViewportRed();
+    const result = await applyImplementSlice(state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 1,
+        cases: [uiCase('desktop', '1440x900', 'passed'), uiCase('mobile', '390x844', 'failed')],
+      }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_CASE_NOT_PASSED', acId: 'AC-1', exitCode: 1 });
+  });
+
+  it('falls back to command failure when a nonzero exit has no failing bound case', async () => {
+    const { f, state } = await recordDualViewportRed();
+    const result = await applyImplementSlice(state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({ commandExitCode: 1, cases: [] }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_COMMAND_FAILED', exitCode: 1 });
   });
 
   it('replays red on baseline when a shared test helper changes, not only the bound test', async () => {
