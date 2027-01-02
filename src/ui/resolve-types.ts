@@ -1,7 +1,7 @@
 import type { DeliverConfig } from '../core/config.js';
 import type { CommandRunner } from '../core/exec.js';
 import type { GitClient } from '../core/git.js';
-import type { UiChoice, UiResultKind, UiTrust } from './protocol.js';
+import type { UiChoice, UiProtocolError, UiResultKind, UiTrust } from './protocol.js';
 import type { WorktreeScope } from './scope.js';
 import type { UiRunState } from './store.js';
 
@@ -89,4 +89,10 @@ export type UiCandidateResolution =
 
 export type UiInvalidationCheck =
   | { fresh: true; approval: UiApprovalResolution }
-  | { fresh: false; reasons: string[]; approval?: UiApprovalResolution };
+  | {
+      fresh: false;
+      reasons: string[];
+      approval?: UiApprovalResolution;
+      /** Original policy refusal that made the run unfreshable, kept for refusal details. */
+      cause?: UiProtocolError;
+    };

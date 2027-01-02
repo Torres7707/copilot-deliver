@@ -1,5 +1,5 @@
 import { parseSpecMarkdown, type AcceptanceCriterion } from '../core/spec-parser.js';
-import { blankHtmlComments, structuralLines } from './spec-validate-comments.js';
+import { blankHtmlComments, fencedLineMask, structuralLines } from './spec-validate-comments.js';
 
 export interface SpecValidationIssue {
   code: string;
@@ -319,10 +319,16 @@ function collectCriteriaIssues(
   }
 }
 
+interface SectionLine {
+  text: string;
+  /** True when the line belongs to a fenced code block instead of the visible document. */
+  fenced: boolean;
+}
+
 interface UiSection {
   level: number;
   heading: string;
-  body: string[];
+  body: SectionLine[];
 }
 
 const FROZEN_CONTRACT_HEADINGS: ReadonlySet<string> = new Set([
@@ -347,25 +353,12 @@ function normalizeUiHeading(heading: string): string {
     .toLowerCase();
 }
 
-function extractUiSections(lines: string[]): UiSection[] {
+function extractUiSections(lines: string[], fenced: boolean[]): UiSection[] {
   const sections: UiSection[] = [];
   let current: UiSection | null = null;
-  let fence = '';
-  for (const line of lines) {
-    const fenceMatch = FENCE_PATTERN.exec(line);
-    if (fence.length > 0) {
-      if (fenceMatch && fenceMatch[1]?.[0] === fence[0] && (fenceMatch[1]?.length ?? 0) >= fence.length) {
-        fence = '';
-      }
-      current?.body.push(line);
-      continue;
-    }
-    if (fenceMatch) {
-      fence = fenceMatch[1] ?? '';
-      current?.body.push(line);
-      continue;
-    }
-    const headingMatch = HEADING_PATTERN.exec(line);
+  lines.forEach((line, index) => {
+    const isFenced = fenced[index] ?? false;
+    const headingMatch = isFenced ? null : HEADING_PATTERN.exec(line);
     if (headingMatch) {
       if (current) sections.push(current);
       current = {
@@ -373,10 +366,10 @@ function extractUiSections(lines: string[]): UiSection[] {
         heading: normalizeUiHeading(headingMatch[2] ?? ''),
         body: [],
       };
-    } else {
-      current?.body.push(line);
+      return;
     }
-  }
+    current?.body.push({ text: line, fenced: isFenced });
+  });
   if (current) sections.push(current);
   return sections;
 }
@@ -404,8 +397,9 @@ function extractUiOutOfScopeItems(section: UiSection | null): string[] {
     return [];
   }
   return section.body
-    .filter((line) => LIST_ITEM_PATTERN.test(line))
-    .flatMap((line) => visibleBodyLines([line]))
+    .filter((entry) => !entry.fenced)
+    .filter((entry) => LIST_ITEM_PATTERN.test(entry.text))
+    .flatMap((entry) => visibleBodyLines([entry.text]))
     .filter((line) => VISIBLE_TEXT_PATTERN.test(line));
 }
 
@@ -448,10 +442,11 @@ export function validateSpecDraft(
   collectModeIssues(declarationLines, issues);
   collectCriteriaIssues(parsed.acceptanceCriteria, issues, declaredEmptyIds);
 
-  const uiSections = extractUiSections(lines);
+  const uiSections = extractUiSections(lines, fencedLineMask(lines));
   const contractSection = findStrictSection(uiSections, FROZEN_CONTRACT_HEADINGS);
-  const contractText = contractSection?.body.join('\n').trim() ?? '';
-  if (contractSection === null || visibleBodyLines(contractSection.body).length === 0) {
+  const contractBody = contractSection?.body.map((entry) => entry.text) ?? [];
+  const contractText = contractBody.join('\n').trim();
+  if (contractSection === null || visibleBodyLines(contractBody).length === 0) {
     issues.push({
       code: 'MISSING_FROZEN_CONTRACT',
       message: 'Spec must include a non-empty independent frozen contract section.',

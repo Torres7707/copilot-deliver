@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, rename } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  UI_MAX_FILENAME_BYTES,
+  assertUiFileNameLength,
+  uiFileNameBytes,
+  uiIdDigest,
+} from './scope-ids.js';
+import {
   assertSafeRegularFile,
   atomicWriteJson,
   isEnoent,
@@ -17,6 +23,23 @@ export interface QuarantinedRecordInfo {
   reason: string;
   quarantinedAt: string;
   metadata?: Record<string, unknown>;
+}
+
+// The quarantined copy keeps the original base name when it fits, and falls back to a
+// digest otherwise so the stored file name can never exceed the filesystem limit.
+export function buildQuarantineFileName(
+  baseName: string,
+  timestamp: string,
+  unique: string,
+): string {
+  const candidate = `${baseName}-${timestamp}-${unique}.json`;
+  if (uiFileNameBytes(candidate) <= UI_MAX_FILENAME_BYTES) {
+    return candidate;
+  }
+  return assertUiFileNameLength(
+    `${uiIdDigest(baseName)}-${timestamp}-${unique}.json`,
+    'ui quarantine file name',
+  );
 }
 
 export interface QuarantineRecordOptions {
@@ -66,7 +89,7 @@ export async function quarantineRecord(
   const baseName = path.basename(options.filePath, '.json');
   const quarantinePath = path.join(
     quarantineDir,
-    `${baseName}-${timestamp}-${randomUUID().slice(0, 8)}.json`,
+    buildQuarantineFileName(baseName, timestamp, randomUUID().slice(0, 8)),
   );
   const info: QuarantinedRecordInfo = {
     markerPath,

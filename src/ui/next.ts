@@ -10,7 +10,6 @@ import {
 import {
   assertFreshUiRun,
   checkUiRunInvalidation,
-  invalidationError,
   persistUiInvalidation,
   resolveUiCandidates,
   runSpecPath,
@@ -209,14 +208,9 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
 
   return withWorktreeLock(resolved.scope, stateDir, async () => {
     if (resolved.kind === 'active_run') {
-      const approval =
-        resolved.approval ??
-        (await options.resolveApproval({
-          cwd: resolved.scope.identity.worktreeRoot,
-          worktreeKey: resolved.scope.worktreeKey,
-          ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
-        }));
-      return refreshExistingRun(resolved.scope, stateDir, options, resolved.run.runId, approval);
+      // No cached approval: the policy is resolved under the writer lock by the freshness
+      // check, so a §5.2 State B refusal persists `stale` before exiting 2.
+      return refreshExistingRun(resolved.scope, stateDir, options, resolved.run.runId);
     }
     if (resolved.kind !== 'selected') {
       throw new UiProtocolError('Unexpected resolution state', {
@@ -229,6 +223,26 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
       worktreeKey: resolved.scope.worktreeKey,
       ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
     });
+    // §5.4: a persisted stale run is never silently replaced. Restoring a reference does not
+    // un-stale it, so only an explicit redeliver creates a new generation for that spec.
+    const scopeRuns = await listUiRunStates({
+      repoRoot: resolved.scope.identity.worktreeRoot,
+      stateDir,
+      scope: resolved.scope.scope,
+    });
+    const staleRun = scopeRuns.find(
+      (entry) => entry.phase === 'stale' && runSpecPath(entry) === resolved.candidate.specPath,
+    );
+    if (staleRun) {
+      throw new UiProtocolError(
+        `Run ${staleRun.runId} is stale; explicit redeliver creates a new generation`,
+        {
+          reasonCode: 'ACTIVE_RUN',
+          exitCode: 2,
+          details: { staleRunId: staleRun.runId, specPath: resolved.candidate.specPath },
+        },
+      );
+    }
     const run = await createRunFromCandidate(resolved.scope, resolved.candidate, approval, {
       stateDir,
       now: options.now,
@@ -246,31 +260,11 @@ function registeredReason(run: UiRunState): UiReasonCode {
   return run.origin === 'ui_trusted' ? 'TRUSTED_SPEC_REGISTERED' : 'LEGACY_UNVERIFIED';
 }
 
-async function markStaleAndThrow(
-  scope: WorktreeScope,
-  stateDir: string,
-  options: UiResolutionCommonOptions,
-  runId: string,
-  reasons: readonly string[],
-): Promise<never> {
-  const persisted = await persistUiInvalidation({
-    cwd: scope.identity.worktreeRoot,
-    stateDir,
-    scope,
-    commandRunner: options.commandRunner,
-    runId,
-    reasons: [...reasons],
-    now: options.now,
-  });
-  throw invalidationError(runId, reasons, persisted.rev);
-}
-
 async function refreshExistingRun(
   scope: WorktreeScope,
   stateDir: string,
   options: UiResolutionCommonOptions & { resolveApproval: UiApprovalResolver },
   runId: string,
-  cachedApproval?: UiApprovalResolution | null,
 ): Promise<UiEnvelope> {
   const root = scope.identity.worktreeRoot;
   const run = await loadUiRunState({ repoRoot: root, stateDir, scope: scope.scope, runId });
@@ -280,21 +274,19 @@ async function refreshExistingRun(
       exitCode: 1,
     });
   }
-  if (cachedApproval) {
-    const check = await checkUiRunInvalidation({
-      cwd: root,
-      stateDir,
-      run,
-      scope,
-      commandRunner: options.commandRunner,
-      resolveApproval: async () => cachedApproval,
-      now: options.now,
-    });
-    if (!check.fresh) {
-      await markStaleAndThrow(scope, stateDir, options, run.runId, check.reasons);
-    }
-    return envelopeForRun(run, scope, cachedApproval, registeredReason(run));
+  if (run.phase === 'stale') {
+    // §5.4: restoring a reference never un-stales or reuses a persisted stale run.
+    throw new UiProtocolError(
+      `Ui run ${run.runId} is stale and cannot be resumed; explicit redeliver creates a new generation`,
+      {
+        reasonCode: 'INVALID_TRANSITION',
+        exitCode: 2,
+        details: { runId: run.runId, phase: 'stale', invalidation: [...run.invalidation] },
+      },
+    );
   }
+  // The policy is re-resolved here, under the writer lock: a §5.2 State B refusal persists
+  // `stale`, revokes eligibility/evidence/review, records invalidation[], then exits 2.
   const approval = await assertFreshUiRun({
     cwd: root,
     stateDir,
