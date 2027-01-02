@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ProductionFile } from './stage1-snapshot.js';
 import type { UiReceiptRef } from './store-run.js';
 
 export interface Stage1BindingEntry {
@@ -37,6 +38,10 @@ export interface Stage1SliceRecord {
     indexHash: string;
     productionTreeDigest: string;
     testContentHashes: Record<string, string>;
+    /** Production tree captured before the red, used to replay red on the original snapshot. */
+    productionFiles: ProductionFile[];
+    /** Managed directory holding the captured production bytes for the run. */
+    productionSnapshotDir: string;
   };
   bindings: Stage1BindingEntry[];
   implemented: boolean;
@@ -57,6 +62,18 @@ export const Stage1SliceRecordSchema = z
         indexHash: z.string().min(1),
         productionTreeDigest: z.string().min(1),
         testContentHashes: z.record(z.string(), z.string()),
+        productionFiles: z
+          .array(
+            z
+              .object({
+                path: z.string().min(1),
+                hash: z.string().min(1),
+                origin: z.enum(['head', 'snapshot']),
+              })
+              .strict(),
+          )
+          .default([]),
+        productionSnapshotDir: z.string().default(''),
       })
       .strict(),
     bindings: z.array(z.unknown()),

@@ -63,6 +63,7 @@ export function parseTapReport(raw: string): TapTestCase[] {
   const lines = raw.split(/\r?\n/);
   const records: TapTestRecord[] = [];
   let pendingSubtest: string | undefined;
+  let currentFile: string | undefined;
   let current: TapTestRecord | undefined;
   let block: TapBlock | undefined;
   let inYaml = false;
@@ -84,7 +85,13 @@ export function parseTapReport(raw: string): TapTestCase[] {
     const trimmed = line.trim();
     const subtest = /^#\s*Subtest:\s*(.*)$/i.exec(trimmed);
     if (subtest) {
-      pendingSubtest = subtest[1]?.trim();
+      const label = subtest[1]?.trim() ?? '';
+      if (/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(label)) {
+        currentFile = label;
+        pendingSubtest = undefined;
+        continue;
+      }
+      pendingSubtest = label;
       continue;
     }
     const result = /^(not\s+ok|ok)\s+\d+\s*(?:-\s*)?(.*)$/i.exec(trimmed);
@@ -179,7 +186,7 @@ export function parseTapReport(raw: string): TapTestCase[] {
   for (const record of records) {
     if (record.name.length === 0) continue;
     if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(record.name)) continue;
-    const file = record.location?.file ?? record.name2;
+    const file = record.location?.file ?? record.name2 ?? currentFile;
     cases.push({
       fullName: record.name,
       name: record.name,
