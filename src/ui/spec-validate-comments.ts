@@ -81,6 +81,23 @@ function scanLines(lines: string[], blankStructuralInFence: boolean): string[] {
   return result;
 }
 
+/**
+ * Marks every line that belongs to a fenced code block. The fence opener counts as
+ * fenced because it already opens the block; the closing marker does not.
+ */
+export function fencedLineMask(lines: string[]): boolean[] {
+  const mask: boolean[] = [];
+  let mode: ScanMode = 'visible';
+  let fence = '';
+  for (const line of lines) {
+    const scanned = scanLine(line, mode, fence);
+    mode = scanned.mode;
+    fence = scanned.fence;
+    mask.push(mode === 'fence');
+  }
+  return mask;
+}
+
 export function blankHtmlComments(lines: string[]): string[] {
   return scanLines(lines, false);
 }
