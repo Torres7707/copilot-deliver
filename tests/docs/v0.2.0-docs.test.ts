@@ -40,6 +40,75 @@ function countFences(markdown: string): number {
   return (markdown.match(/^```/gm) ?? []).length;
 }
 
+/** Extracts long/short option tokens (including `-o, --output` aliases) from prose or tables. */
+function optionTokens(text: string): string[] {
+  const tokens = new Set<string>();
+  for (const match of text.matchAll(/(?:^|[\s(（、,`[])(--[a-z][a-z0-9-]*|-[a-zA-Z]\b)/g)) {
+    const token = match[1];
+    if (token !== undefined) tokens.add(token);
+  }
+  return [...tokens];
+}
+
+const UI_SUBCOMMANDS = ['draft', 'next', 'step', 'report'] as const;
+
+function recordOptions(
+  entries: Map<string, Set<string>>,
+  command: string,
+  options: readonly string[],
+): void {
+  const existing = entries.get(command) ?? new Set<string>();
+  for (const option of options) existing.add(option);
+  entries.set(command, existing);
+}
+
+/** Parses documented command-to-option pairs from the CLI tables and `ui` sections. */
+function documentedCommandOptions(markdown: string): Map<string, Set<string>> {
+  const entries = new Map<string, Set<string>>();
+  const cliHeading = markdown.search(/^## (?:CLI Reference|CLI 参考)$/m);
+  expect(cliHeading, 'missing CLI reference heading').toBeGreaterThan(-1);
+  const afterCli = markdown.slice(cliHeading);
+  const cliEnd = afterCli.slice(3).search(/\n## /);
+  const cliSection = cliEnd === -1 ? afterCli : afterCli.slice(0, cliEnd + 3);
+  for (const line of cliSection.split('\n')) {
+    const row = line.match(/^\|\s*`([^`]+)`\s*\|(.+)\|\s*$/);
+    if (row === null) continue;
+    const commandCell = (row[1] ?? '').trim();
+    const rest = row[2] ?? '';
+    const flags = optionTokens(rest);
+    if (commandCell.startsWith('ui ')) {
+      const braces = commandCell.match(/\{([^}]+)\}/);
+      const names = braces?.[1]?.split(',').map((name) => name.trim()) ?? [];
+      for (const name of names) recordOptions(entries, `ui ${name}`, flags);
+      continue;
+    }
+    const name = commandCell.split(/\s+/)[0] ?? '';
+    if (name.length > 0 && name !== 'Command') recordOptions(entries, name, flags);
+  }
+  const uiHeading = markdown.match(/^### `ui` (?:subcommands|子命令)$/m);
+  expect(uiHeading, 'missing ui subcommands heading').not.toBeNull();
+  const afterUi = markdown.slice(uiHeading?.index ?? 0);
+  const uiEnd = afterUi.slice(3).search(/\n(?:## |### )/);
+  const uiSection = uiEnd === -1 ? afterUi : afterUi.slice(0, uiEnd + 3);
+  for (const line of uiSection.split('\n')) {
+    for (const span of line.matchAll(/`(ui (?:draft|next|step|report)[^`]*)`/g)) {
+      const spanText = span[1] ?? '';
+      const sub = spanText.split(/\s+/).slice(0, 2).join(' ');
+      recordOptions(entries, sub, optionTokens(spanText));
+    }
+    if (!/(?:all four accept|四个子命令都接受)/.test(line)) continue;
+    const direct = line.split(/the narrow|窄 IDE/)[0] ?? line;
+    const commonMatch = direct.match(
+      /(?:all four accept|四个子命令都接受)\s+([\s\S]*?)(?=(?:[,，]\s*(?:and|且)?\s*`ui next`)|[;.。]|$)/,
+    );
+    const commonFlags = optionTokens(commonMatch?.[1] ?? '');
+    for (const sub of UI_SUBCOMMANDS) recordOptions(entries, `ui ${sub}`, commonFlags);
+    const nextMatch = direct.match(/`ui next` (?:accepts|接受|还接受) `(--[a-z-]+)`/);
+    if (nextMatch?.[1] !== undefined) recordOptions(entries, 'ui next', [nextMatch[1]]);
+  }
+  return entries;
+}
+
 /** Splits prose into sentence-like claims (English and Chinese punctuation). */
 function claims(markdown: string): string[] {
   return markdown
@@ -73,6 +142,22 @@ function longOptions(command: Command): string[] {
     .filter((value): value is string => typeof value === 'string');
 }
 
+function commandTokenSet(command: Command): Set<string> {
+  const tokens = new Set<string>();
+  for (const option of command.options) {
+    if (typeof option.long === 'string') tokens.add(option.long);
+    if (typeof option.short === 'string') tokens.add(option.short);
+  }
+  return tokens;
+}
+
+function resolveDocumentedCommand(program: Command, key: string): Command {
+  if (key.startsWith('ui ')) {
+    return findCommand(findCommand(program, 'ui'), key.slice(3));
+  }
+  return findCommand(program, key);
+}
+
 const TOP_LEVEL_COMMANDS = [
   'doctor',
   'init',
@@ -101,7 +186,12 @@ describe('v0.2.0 T18 documentation alignment', () => {
     const zh = readDoc('README.zh-CN.md');
     expect(headings(en, 2).length).toBeGreaterThanOrEqual(12);
     expect(headings(zh, 2).length).toBe(headings(en, 2).length);
+    expect(headings(zh, 3).length).toBe(headings(en, 3).length);
     expect(countFences(zh)).toBe(countFences(en));
+    const fenceLanguages = (markdown: string): string[] =>
+      [...markdown.matchAll(/^```(\S*)$/gm)].map((match) => match[1] ?? '');
+    expect(fenceLanguages(zh)).toEqual(fenceLanguages(en));
+    expect((zh.match(/^\|/gm) ?? []).length).toBe((en.match(/^\|/gm) ?? []).length);
     const requiredTargets = [
       'docs/trust-boundaries.md',
       'docs/v0.2.0/experiments/p0-approval.md',
@@ -324,6 +414,107 @@ describe('v0.2.0 T18 documentation alignment', () => {
   });
 });
 
+describe('v0.2.0 review hardening (B1-B3, N1-N3)', () => {
+  it('qualifies the verifier read-only role as instructed-only while host enforcement is unverified (B1)', () => {
+    const en = readDoc('README.md');
+    const zh = readDoc('README.zh-CN.md');
+    const trust = readDoc('docs/trust-boundaries.md');
+    const changelog = readDoc('CHANGELOG.md');
+    expect(en).toContain('instructed to work read-only');
+    expect(en).toContain('host-level read-only tool enforcement remains unverified');
+    expect(en).toContain('readOnly: "unknown"');
+    expect(en).not.toMatch(/\bVerification is read-only\b/i);
+    expect(en).not.toContain('read-only verification → pull request');
+    expect(zh).toContain('按指令以只读方式执行');
+    expect(zh).toContain('宿主级只读工具强制仍未验证');
+    expect(zh).toContain('readOnly: "unknown"');
+    expect(zh).not.toContain('只读完成');
+    expect(trust).toContain('host-level read-only tool enforcement remains unverified');
+    expect(trust).toContain('readOnly: "unknown"');
+    expect(trust).toContain('instructed and intended only');
+    expect(changelog).toContain('host-level read-only tool enforcement remains unverified');
+    expect(changelog).toContain('readOnly: "unknown"');
+  });
+
+  it('documents the actual legacy handoff and send-line upgrade blocker (B2)', () => {
+    for (const doc of ['README.md', 'README.zh-CN.md', 'docs/trust-boundaries.md', 'CHANGELOG.md']) {
+      const text = readDoc(doc);
+      expect(text, `${doc} missing handoffs trigger`).toContain('handoffs:');
+      expect(text, `${doc} missing send false`).toContain('send: false');
+      expect(text, `${doc} missing send true`).toContain('send: true');
+      expect(text, `${doc} missing explicit-model caveat`).toMatch(/even if|即使/);
+      expect(text, doc).not.toMatch(/legacy handoff entries without an explicit model/i);
+      expect(text, doc).not.toMatch(/缺少显式模型的旧交接条目/);
+      expect(text, doc).not.toMatch(/model-less handoff/i);
+    }
+    for (const doc of ['README.md', 'docs/trust-boundaries.md']) {
+      expect(readDoc(doc), doc).toContain('non-blocking hazard');
+    }
+    expect(readDoc('README.zh-CN.md')).toContain('非阻断风险');
+  });
+
+  it('scopes rollback integrity without claiming manifest authentication (B3)', () => {
+    for (const doc of ['README.md', 'README.zh-CN.md', 'docs/trust-boundaries.md', 'CHANGELOG.md']) {
+      const text = readDoc(doc);
+      expect(text, doc).not.toMatch(/forged manifest/i);
+      expect(text, doc).not.toMatch(/伪造[^\n]{0,20}manifest|manifest[^\n]{0,20}伪造/i);
+      expect(text, doc).not.toMatch(/content\/digest integrity/i);
+      expect(text, doc).toMatch(
+        /does not cryptographically authenticate|不会对 manifest 或 `beforeContent` 做密码学认证/,
+      );
+      expect(text, `${doc} missing afterContent`).toContain('afterContent');
+      expect(text, `${doc} missing afterSha256`).toContain('afterSha256');
+    }
+  });
+
+  it('keeps the run and resume shell examples executable (N1)', () => {
+    for (const doc of ['README.md', 'README.zh-CN.md']) {
+      const text = readDoc(doc);
+      expect(text).toContain("copilot-deliver run '#42' --driver copilot-cli");
+      expect(text).toContain(
+        'copilot-deliver run docs/specs/my-feature.md --resume <runId> --answer "answer"',
+      );
+      expect(text, doc).not.toMatch(/copilot-deliver run #42/);
+      expect(text, doc).not.toMatch(/copilot-deliver run --resume/);
+    }
+  });
+
+  it('distinguishes direct CLI flags from the narrow ui-policy hook route (N2)', () => {
+    for (const doc of ['README.md', 'README.zh-CN.md', 'docs/trust-boundaries.md']) {
+      const text = readDoc(doc);
+      expect(text, `${doc} missing UI_ALLOWED_FLAGS`).toContain('UI_ALLOWED_FLAGS');
+      const units = claims(text).filter(
+        (unit) => unit.includes('UI_ALLOWED_FLAGS') && unit.includes('--redeliver'),
+      );
+      expect(units.length, doc).toBeGreaterThan(0);
+      expect(
+        units.some((unit) => /(?:den(?:y|ies|ied)|omit|拒绝|省略)/i.test(unit)),
+        doc,
+      ).toBe(true);
+      expect(text, doc).toMatch(/direct CLI|direct-CLI|直接调用 CLI/);
+    }
+  });
+
+  it('states the watch lock-skip exception next to legacy preservation (N3)', () => {
+    const enLegacy = claims(readDoc('README.md')).find((unit) =>
+      unit.includes('legacy CLI and Local Auto-Runner'),
+    );
+    expect(enLegacy).toBeDefined();
+    expect(enLegacy).toContain('watch');
+    expect(enLegacy).toContain('active UI lock');
+    expect(enLegacy).toContain('skips a polling cycle');
+    expect(enLegacy).not.toMatch(/preserved unchanged/i);
+    const zhLegacy = claims(readDoc('README.zh-CN.md')).find((unit) =>
+      unit.includes('旧 CLI 与本地自动 Runner'),
+    );
+    expect(zhLegacy).toBeDefined();
+    expect(zhLegacy).toContain('活动 UI 锁');
+    expect(zhLegacy).toContain('跳过');
+    expect(zhLegacy).not.toContain('完全保持不变');
+    expect(readDoc('CHANGELOG.md')).toMatch(/`watch` skips a UI-locked worktree/);
+  });
+});
+
 describe('v0.2.0 anti-overclaim guards', () => {
   it('never claims independent_pass is active, enabled, or reachable', () => {
     const patterns = [
@@ -430,7 +621,7 @@ describe('v0.2.0 live CLI drift check', () => {
       'hook-stop': ['--cwd', '--run', '--json'],
       'hook-pre-tool': ['--cwd', '--tool', '--path', '--command', '--json'],
       checkpoint: ['--run', '--stage', '--cwd', '--json'],
-      logs: ['--cwd', '--errors', '--hooks', '--export', '--json'],
+      logs: ['--cwd', '--errors', '--hooks', '--export', '--output', '--json'],
     };
     for (const [name, flags] of Object.entries(expectedFlags)) {
       expect(longOptions(findCommand(program, name)), name).toEqual(expect.arrayContaining(flags));
@@ -474,6 +665,8 @@ describe('v0.2.0 live CLI drift check', () => {
       '--errors',
       '--hooks',
       '--export',
+      '--output',
+      '-o',
       '--check',
     ];
     for (const doc of ['README.md', 'README.zh-CN.md']) {
@@ -484,6 +677,56 @@ describe('v0.2.0 live CLI drift check', () => {
       for (const flag of documentedFlags) {
         expect(text, `${doc} missing flag ${flag}`).toContain(flag);
       }
+    }
+  });
+
+  it('maps every documented command-option pair, including short aliases, to Commander', () => {
+    const program = createProgram();
+    const en = documentedCommandOptions(readDoc('README.md'));
+    const zh = documentedCommandOptions(readDoc('README.zh-CN.md'));
+    const sortedEntries = (entries: Map<string, Set<string>>): Record<string, string[]> =>
+      Object.fromEntries(
+        [...entries.entries()]
+          .map(([command, options]) => [command, [...options].sort()] as const)
+          .sort(([left], [right]) => left.localeCompare(right)),
+      );
+    expect(sortedEntries(zh)).toEqual(sortedEntries(en));
+
+    const expectedKeys = [
+      ...TOP_LEVEL_COMMANDS.filter((name) => name !== 'ui'),
+      ...UI_SUBCOMMANDS.map((name) => `ui ${name}`),
+    ].sort();
+    expect([...en.keys()].sort()).toEqual(expectedKeys);
+
+    for (const [key, options] of en) {
+      const command = resolveDocumentedCommand(program, key);
+      const registered = commandTokenSet(command);
+      expect(options.size, `${key} documents no options`).toBeGreaterThan(0);
+      for (const option of options) {
+        expect(registered.has(option), `${key} documents unregistered option ${option}`).toBe(true);
+      }
+    }
+
+    const logsOptions = en.get('logs') ?? new Set<string>();
+    expect(logsOptions.has('-o')).toBe(true);
+    expect(logsOptions.has('--output')).toBe(true);
+    expect(commandTokenSet(findCommand(program, 'logs')).has('-o')).toBe(true);
+
+    const uiDraftOptions = en.get('ui draft') ?? new Set<string>();
+    for (const option of ['--prepare-input', '--target', '--action', '--input', '--cwd', '--json']) {
+      expect(uiDraftOptions.has(option), `ui draft missing ${option}`).toBe(true);
+    }
+    const uiNextOptions = en.get('ui next') ?? new Set<string>();
+    for (const option of ['--spec', '--run', '--redeliver', '--cwd', '--json']) {
+      expect(uiNextOptions.has(option), `ui next missing ${option}`).toBe(true);
+    }
+    const uiStepOptions = en.get('ui step') ?? new Set<string>();
+    for (const option of ['--run', '--rev', '--action', '--op', '--input', '--cwd', '--json']) {
+      expect(uiStepOptions.has(option), `ui step missing ${option}`).toBe(true);
+    }
+    const uiReportOptions = en.get('ui report') ?? new Set<string>();
+    for (const option of ['--run', '--cwd', '--json']) {
+      expect(uiReportOptions.has(option), `ui report missing ${option}`).toBe(true);
     }
   });
 });

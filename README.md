@@ -4,7 +4,7 @@ English | [简体中文](./README.zh-CN.md)
 
 Tutorial site (English / 中文): https://torres7707.github.io/copilot-deliver-guide/
 
-**copilot-deliver turns GitHub Copilot Agent work into a gated delivery pipeline for software teams: spec → controlled implementation → read-only verification → pull request.**
+**copilot-deliver turns GitHub Copilot Agent work into a gated delivery pipeline for software teams: spec → controlled implementation → instructed read-only verification (host read-only enforcement unverified) → pull request.**
 
 See [CHANGELOG.md](./CHANGELOG.md) for release notes.
 
@@ -13,14 +13,14 @@ spec / issue
   -> Stage 0: clarify blockers
   -> Stage 1: check the contract and add failing AC tests
   -> Stage 2: guarded implementation (3 identical failures -> BLOCKED.md)
-  -> Stage 3: evidence + fresh, cross-model read-only verifier
+  -> Stage 3: evidence + fresh, cross-model verifier instructed to work read-only
   -> PR traceability: AC <-> Test <-> Evidence <-> Status
 ```
 
 **Why it’s different**
 - Fail-closed gates reject ambiguity and explain how to proceed.
 - Safety does not depend on an agent choosing to behave.
-- Verification is read-only in a fresh chat on a distinct concrete model; the default UI never claims `independent_pass`.
+- Verification is instructed to work read-only in a fresh chat on a distinct concrete model; host-level read-only tool enforcement remains unverified while P1 is `BLOCKED` and P2 records `readOnly: "unknown"`; the default UI never claims `independent_pass`.
 - No MCP server or VS Code extension is required.
 
 ## Quickstart
@@ -111,12 +111,12 @@ The implementation stops at `pending_verifier`. Handoff uses a manual fresh chat
 
 ```sh
 copilot-deliver run docs/specs/my-feature.md
-copilot-deliver run #42 --driver copilot-cli
-copilot-deliver run --resume <runId> --answer "answer"
+copilot-deliver run '#42' --driver copilot-cli
+copilot-deliver run docs/specs/my-feature.md --resume <runId> --answer "answer"
 copilot-deliver watch --once --label ready-for-ai
 ```
 
-The legacy CLI and Local Auto-Runner are preserved unchanged: `run`, `watch`, the `mock` driver, `--resume`, `--answer`, `evidence`, `audit`, `verify`, `logs`, `checkpoint`, `hook-pre-tool`, and `hook-stop` keep their existing behavior and exit semantics. Headless runs require distinct `runner.implementerModel` and `runner.verifierModel` in `.copilot-deliver.json`. The default `vscode-agent` driver uses `code chat`; `copilot-cli` is optional. UI runs never cross namespaces with `run --resume`, and `watch` skips a UI-locked worktree.
+The legacy CLI and Local Auto-Runner are preserved with one intentional exception: `watch` skips a polling cycle when a worktree holds an active UI lock. `run`, `watch`, the `mock` driver, `--resume`, `--answer`, `evidence`, `audit`, `verify`, `logs`, `checkpoint`, `hook-pre-tool`, and `hook-stop` keep their existing behavior and exit semantics. Headless runs require distinct `runner.implementerModel` and `runner.verifierModel` in `.copilot-deliver.json`. The default `vscode-agent` driver uses `code chat`; `copilot-cli` is optional. UI runs never cross namespaces with `run --resume`.
 
 ## Two First-Class Modes
 
@@ -194,16 +194,16 @@ copilot-deliver evidence --check --spec docs/specs/my-feature.md
 
 - Non-destructive v0.1.2 → v0.2.0 upgrade: preview with `copilot-deliver init --upgrade --dry-run`, apply with `copilot-deliver init --upgrade --yes`. A second run is idempotent and writes nothing.
 - Preserves custom config, custom skills (same-name team-owned skills are skipped, never overwritten), `.vscode/settings.json`, hook order, user CODEOWNERS lines, feature-map entries, and existing runs/tests.
-- Blocking hazard refusal: upgrade apply stops even with `--yes` and performs zero writes when blocking hazards are present — overbroad terminal auto-approve, legacy handoff entries without an explicit model (model-less handoff), a pinned verifier or agent model, an unsupported `hooks.json` version, or half-migrated mixed v0.1.2/v0.2.0 assets. A plain legacy `stop`-only hook is preserved in order and reported as a non-blocking hazard.
-- Verified rollback: preview with `copilot-deliver init --rollback --dry-run`, restore with `copilot-deliver init --rollback --yes`. Rollback reads `.copilot-deliver/upgrade-rollback.json`, validates its manifest entries fail-closed (managed paths plus content/digest integrity), and restores only managed files that still match the upgraded bytes; files edited afterwards are preserved.
+- Blocking hazard refusal: upgrade apply stops even with `--yes` and performs zero writes when blocking hazards are present — overbroad terminal auto-approve, a legacy `deliver` agent containing any `handoffs:` list item or any `send: false` / `send: true` line (even if the handoff already names a `model:`), a pinned `model:` in an agent template (including `deliver-verifier`), an unsupported `hooks.json` version, or half-migrated mixed v0.1.2/v0.2.0 assets. A plain legacy `stop`-only hook is preserved in order and reported as a non-blocking hazard.
+- Rollback: preview with `copilot-deliver init --rollback --dry-run`, restore with `copilot-deliver init --rollback --yes`. Rollback reads `.copilot-deliver/upgrade-rollback.json`, validates the manifest schema and managed-path containment, and acts only while current on-disk bytes still equal the recorded `afterContent` (`create` entries also verify `afterSha256` before removal; files modified after upgrade are skipped and preserved). It does not cryptographically authenticate the manifest or `beforeContent` against tampering.
 
 ### `ui` subcommands
 
 - `ui draft --prepare-input` creates an ignored single-use stdin input file. `ui draft --target <path> --action <create|adopt> [--input -]` validates the template, freezes the bytes, and saves an ignored draft only; `create` reads the body from stdin (`--input -`) and argv bodies are forbidden. A draft never becomes an approval.
-- `ui next [--spec <path>] [--run <id>] [--redeliver]` resolves or resumes the single run (explicit target first, then active run, then unconsumed valid approval; no filename/mtime guessing); `--redeliver` starts a new generation after a stale run.
+- `ui next [--spec <path>] [--run <id>] [--redeliver]` resolves or resumes the single run (explicit target first, then active run, then unconsumed valid approval; no filename/mtime guessing); `--redeliver` starts a new generation after a stale run and is accepted on direct CLI invocations.
 - `ui step --run <id> --rev <n> --action <action> --op <opId> [--input -]` applies one fixed, journaled transition under the per-worktree lock; `--rev` is compare-and-swap and `--op` is the idempotent op id.
 - `ui report [--run <id>]` is pure read-only: it returns persisted facts plus the sealed round packet path and external final-byte SHA-256, writes nothing, and cannot remember a restored drift.
-- All four accept `--cwd` and `--json`. There is no public `ui approve` command; self-approval or override flags (for example `--approved`, `--verdict`, `--model`, `--waive`, `--config`, `--shell`, `--force`) exit `2`. Exit codes: `0` handled (not success), `1` execution/data error, `2` policy refusal, `3` breaker tripped or contract conflict (`BLOCKED.md`).
+- When invoking the CLI directly, all four accept `--cwd` and `--json`, and `ui next` accepts `--redeliver`; the narrow IDE `preToolUse` `ui-policy` hook route (`UI_ALLOWED_FLAGS`) omits both `--cwd` and `--redeliver` and denies them fail-closed inside IDE agent tool calls. There is no public `ui approve` command; self-approval or override flags (for example `--approved`, `--verdict`, `--model`, `--waive`, `--config`, `--shell`, `--force`) exit `2`. Exit codes: `0` handled (not success), `1` execution/data error, `2` policy refusal, `3` breaker tripped or contract conflict (`BLOCKED.md`).
 
 ## Explicit Non-Goals
 

@@ -4,7 +4,7 @@
 
 教程网站（中文 / English）: https://torres7707.github.io/copilot-deliver-guide/
 
-**copilot-deliver 将 GitHub Copilot Agent 工作变成面向软件团队的有门禁交付流水线：规格 → 受控实现 → 只读验证 → Pull Request。**
+**copilot-deliver 将 GitHub Copilot Agent 工作变成面向软件团队的有门禁交付流水线：规格 → 受控实现 → 要求以只读角色验证（宿主只读强制未验证）→ Pull Request。**
 
 发布说明见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -13,14 +13,14 @@ spec / issue
   -> Stage 0：消除阻塞性歧义
   -> Stage 1：校验契约并添加带 AC 标记的失败测试
   -> Stage 2：受控实现（连续 3 次相同失败 -> BLOCKED.md）
-  -> Stage 3：证据 + 全新上下文、跨模型只读验证
+  -> Stage 3：证据 + 全新上下文、跨模型验证者（按指令只读）
   -> PR 追溯：AC <-> Test <-> Evidence <-> Status
 ```
 
 **差异**
 - Fail-closed 门禁：遇到不确定或格式错误的操作就拒绝，并给出可执行指引。
 - 安全不依赖 Agent 自觉遵守。
-- 验证在全新聊天中由具体不同的模型只读完成；默认 UI 绝不宣称 `independent_pass`。
+- 验证在全新聊天中由具体不同的模型按指令以只读方式执行；在 P1 为 `BLOCKED` 且 P2 记录 `readOnly: "unknown"` 期间，宿主级只读工具强制仍未验证；默认 UI 绝不宣称 `independent_pass`。
 - 不需要 MCP server 或 VS Code 扩展。
 
 ## 快速开始
@@ -111,12 +111,12 @@ v0.2.0 协议尚未达到理想的一步创建加独立复核流程：
 
 ```sh
 copilot-deliver run docs/specs/my-feature.md
-copilot-deliver run #42 --driver copilot-cli
-copilot-deliver run --resume <runId> --answer "answer"
+copilot-deliver run '#42' --driver copilot-cli
+copilot-deliver run docs/specs/my-feature.md --resume <runId> --answer "answer"
 copilot-deliver watch --once --label ready-for-ai
 ```
 
-旧 CLI 与本地自动 Runner 完全保持不变：`run`、`watch`、`mock` 驱动、`--resume`、`--answer`、`evidence`、`audit`、`verify`、`logs`、`checkpoint`、`hook-pre-tool`、`hook-stop` 保留既有行为与退出语义。无头运行要求在 `.copilot-deliver.json` 配置互不相同的 `runner.implementerModel` 和 `runner.verifierModel`。默认 `vscode-agent` 驱动使用 `code chat`；`copilot-cli` 为可选。UI 运行绝不与 `run --resume` 跨命名空间，`watch` 会跳过被 UI 锁定的 worktree。
+旧 CLI 与本地自动 Runner 除一处有意例外外保持不变：当 worktree 持有活动 UI 锁时，`watch` 跳过一次轮询周期。`run`、`watch`、`mock` 驱动、`--resume`、`--answer`、`evidence`、`audit`、`verify`、`logs`、`checkpoint`、`hook-pre-tool`、`hook-stop` 保留既有行为与退出语义。无头运行要求在 `.copilot-deliver.json` 配置互不相同的 `runner.implementerModel` 和 `runner.verifierModel`。默认 `vscode-agent` 驱动使用 `code chat`；`copilot-cli` 为可选。UI 运行绝不与 `run --resume` 跨命名空间。
 
 ## 两种一等执行模式
 
@@ -194,16 +194,16 @@ copilot-deliver evidence --check --spec docs/specs/my-feature.md
 
 - 非破坏性 v0.1.2 → v0.2.0 升级：用 `copilot-deliver init --upgrade --dry-run` 预览，用 `copilot-deliver init --upgrade --yes` 应用。第二次运行幂等且不写文件。
 - 保留自定义配置、自定义技能（同名团队技能跳过、绝不覆盖）、`.vscode/settings.json`、Hook 顺序、用户 CODEOWNERS 行、feature-map 条目以及既有运行/测试。
-- 阻断性风险拒绝：存在阻断性风险时即使带 `--yes` 也停止且零写入 —— 过宽的终端 auto-approve、缺少显式模型的旧交接条目（model-less handoff）、固定验证器或 Agent 模型、不支持的 `hooks.json` 版本，或只迁移了一半的 v0.1.2/v0.2.0 混合资产。纯旧 `stop`-only Hook 会按原顺序保留并作为非阻断风险报告。
-- 可验证回滚：用 `copilot-deliver init --rollback --dry-run` 预览，用 `copilot-deliver init --rollback --yes` 恢复。回滚读取 `.copilot-deliver/upgrade-rollback.json`，以 fail-closed 方式校验 manifest 条目（受管路径加内容/摘要完整性），只恢复仍与升级后字节匹配的受管文件；之后被编辑过的文件会保留。
+- 阻断性风险拒绝：存在阻断性风险时即使带 `--yes` 也停止且零写入 —— 过宽的终端 auto-approve、旧 `deliver` Agent 含有任何 `handoffs:` 列表项或任何 `send: false` / `send: true` 行（即使该交接已经写明 `model:`）、Agent 模板（包括 `deliver-verifier`）中固定的 `model:`、不支持的 `hooks.json` 版本，或只迁移了一半的 v0.1.2/v0.2.0 混合资产。纯旧 `stop`-only Hook 会按原顺序保留并作为非阻断风险报告。
+- 回滚：用 `copilot-deliver init --rollback --dry-run` 预览，用 `copilot-deliver init --rollback --yes` 恢复。回滚读取 `.copilot-deliver/upgrade-rollback.json`，校验 manifest schema 与受管路径范围，并且仅在当前磁盘字节仍等于记录的 `afterContent` 时执行（`create` 条目在移除前还会校验 `afterSha256`；升级后被修改过的文件会跳过并保留）。它不会对 manifest 或 `beforeContent` 做密码学认证，因此无法防止篡改。
 
 ### `ui` 子命令
 
 - `ui draft --prepare-input` 创建被忽略的一次性 stdin 输入文件。`ui draft --target <path> --action <create|adopt> [--input -]` 校验模板、冻结字节并只保存被忽略的草稿；`create` 只从 stdin 读取正文（`--input -`），禁止 argv 正文。草稿绝不会成为批准。
-- `ui next [--spec <path>] [--run <id>] [--redeliver]` 解析或恢复唯一运行（顺序：显式目标、活动运行、未消费的有效批准；不做文件名/mtime 猜测）；`--redeliver` 在 stale 运行后开启新一代。
+- `ui next [--spec <path>] [--run <id>] [--redeliver]` 解析或恢复唯一运行（顺序：显式目标、活动运行、未消费的有效批准；不做文件名/mtime 猜测）；`--redeliver` 在 stale 运行后开启新一代，仅在直接调用 CLI 时接受。
 - `ui step --run <id> --rev <n> --action <action> --op <opId> [--input -]` 在 per-worktree 锁下应用一个固定、带日志的转换；`--rev` 为 compare-and-swap，`--op` 为幂等 op id。
 - `ui report [--run <id>]` 纯只读：返回持久化 facts 以及封存轮次包路径与外部最终字节 SHA-256，不写任何内容，也不能记住已恢复的漂移。
-- 四个子命令都接受 `--cwd` 与 `--json`。不存在公开的 `ui approve` 命令；自批准或覆盖类参数（例如 `--approved`、`--verdict`、`--model`、`--waive`、`--config`、`--shell`、`--force`）以 `2` 退出。退出码：`0` 已处理（不是成功）、`1` 执行/数据错误、`2` 策略拒绝、`3` 熔断触发或契约冲突（`BLOCKED.md`）。
+- 直接调用 CLI 时，四个子命令都接受 `--cwd` 与 `--json`，且 `ui next` 接受 `--redeliver`；窄 IDE `preToolUse` `ui-policy` 路由（`UI_ALLOWED_FLAGS`）省略了 `--cwd` 与 `--redeliver`，并在 IDE Agent 工具调用中按 fail-closed 拒绝这两个参数。不存在公开的 `ui approve` 命令；自批准或覆盖类参数（例如 `--approved`、`--verdict`、`--model`、`--waive`、`--config`、`--shell`、`--force`）以 `2` 退出。退出码：`0` 已处理（不是成功）、`1` 执行/数据错误、`2` 策略拒绝、`3` 熔断触发或契约冲突（`BLOCKED.md`）。
 
 ## 明确的非目标
 
