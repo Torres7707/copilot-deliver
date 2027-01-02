@@ -1,4 +1,7 @@
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { isContainedWithinRoot } from '../evidence/helpers.js';
 import { type DeliverConfig, DEFAULT_COVERAGE_THRESHOLDS } from '../core/config.js';
 import type { AcceptanceCriterion } from '../core/spec-parser.js';
 import type { StrictEvidenceAcEntry, StrictEvidenceReasonCode } from './evidence-manifest.js';
@@ -19,6 +22,9 @@ export interface LogicEvidenceContext {
   report: ParsedPlaywrightReport;
   unitReportPath?: string;
   coverageReportPath?: string;
+  /** Sealed-round mode: read archived unit/coverage files, never live paths. */
+  sealedArchives?: { unit?: ArchivedLogicArtifact; coverage?: ArchivedLogicArtifact };
+  roundDir?: string;
 }
 
 export interface ArchivedLogicArtifact {
@@ -34,6 +40,22 @@ export interface LoadedLogicInputs {
   notes: string[];
 }
 
+function sha256Hex(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+async function readArchivedText(roundDir: string, artifact: ArchivedLogicArtifact): Promise<string> {
+  const resolved = path.resolve(roundDir, artifact.relPath);
+  if (!isContainedWithinRoot(path.resolve(roundDir), resolved)) {
+    throw new Error(`Archived artifact escapes the sealed round: ${artifact.relPath}`);
+  }
+  const bytes = await readFile(resolved);
+  if (sha256Hex(bytes) !== artifact.sha256) {
+    throw new Error(`Archived artifact sha256 mismatch: ${artifact.relPath}`);
+  }
+  return bytes.toString('utf8');
+}
+
 export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<LoadedLogicInputs> {
   const notes: string[] = [];
   const unitConfig = ctx.config.evidence.unit;
@@ -42,7 +64,19 @@ export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<Loaded
   let hasUnitReport = false;
   let hasCoverageReport = false;
 
-  if (ctx.unitReportPath !== undefined) {
+  const unitSource = ctx.sealedArchives?.unit;
+  const coverageSource = ctx.sealedArchives?.coverage;
+  if (ctx.sealedArchives !== undefined && unitSource === undefined && ctx.unitReportPath !== undefined) {
+    notes.push('MISSING_ARCHIVED_ATTACHMENT: unit report');
+  } else if (unitSource !== undefined && ctx.roundDir !== undefined) {
+    try {
+      const archived = await readArchivedText(ctx.roundDir, unitSource);
+      testCases = getUnitTestReportAdapter(unitConfig.reportFormat).parseTests(archived, unitSource.relPath);
+      hasUnitReport = true;
+    } catch (err) {
+      notes.push(`Unable to parse archived unit report: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (ctx.unitReportPath !== undefined) {
     try {
       testCases = getUnitTestReportAdapter(unitConfig.reportFormat).parseTests(
         await readFile(ctx.unitReportPath, 'utf8'),
@@ -53,20 +87,37 @@ export async function loadLogicInputs(ctx: LogicEvidenceContext): Promise<Loaded
       notes.push(`Unable to parse unit report: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  if (ctx.coverageReportPath !== undefined && unitConfig.coverageFormat !== 'none') {
-    try {
-      const parsed = getUnitCoverageAdapter(unitConfig.coverageFormat).parseCoverage(
-        await readFile(ctx.coverageReportPath, 'utf8'),
-        ctx.coverageReportPath,
-      );
-      if (parsed) {
-        coverage = relativizeCoverageKeys(parsed, ctx.realRoot);
-        hasCoverageReport = true;
-      } else {
-        notes.push('Coverage report contains no usable data');
+  if (unitConfig.coverageFormat !== 'none') {
+    if (ctx.sealedArchives !== undefined && coverageSource === undefined && ctx.coverageReportPath !== undefined) {
+      notes.push('MISSING_ARCHIVED_ATTACHMENT: coverage report');
+    } else if (coverageSource !== undefined && ctx.roundDir !== undefined) {
+      try {
+        const raw = await readArchivedText(ctx.roundDir, coverageSource);
+        const parsed = getUnitCoverageAdapter(unitConfig.coverageFormat).parseCoverage(raw, coverageSource.relPath);
+        if (parsed) {
+          coverage = relativizeCoverageKeys(parsed, ctx.realRoot);
+          hasCoverageReport = true;
+        } else {
+          notes.push('Coverage report contains no usable data');
+        }
+      } catch (err) {
+        notes.push(`Unable to parse archived coverage report: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err) {
-      notes.push(`Unable to parse coverage report: ${err instanceof Error ? err.message : String(err)}`);
+    } else if (ctx.coverageReportPath !== undefined) {
+      try {
+        const parsed = getUnitCoverageAdapter(unitConfig.coverageFormat).parseCoverage(
+          await readFile(ctx.coverageReportPath, 'utf8'),
+          ctx.coverageReportPath,
+        );
+        if (parsed) {
+          coverage = relativizeCoverageKeys(parsed, ctx.realRoot);
+          hasCoverageReport = true;
+        } else {
+          notes.push('Coverage report contains no usable data');
+        }
+      } catch (err) {
+        notes.push(`Unable to parse coverage report: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
   return { testCases, coverage, hasUnitReport, hasCoverageReport, notes };

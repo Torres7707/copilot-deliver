@@ -20,7 +20,9 @@ import {
   type ParsedPlaywrightReport,
 } from '../evidence/playwright-parser.js';
 import { evaluateStrictLogicAc, loadLogicInputs } from './evidence-logic.js';
+import { firstLogicArchive, type SealedAttachmentIndex } from './evidence-index.js';
 import { assertFreshReportPath, copyArchivedArtifact } from './evidence-archive.js';
+import { isContainedWithinRoot } from '../evidence/helpers.js';
 import type { EvidenceBindingResult } from './bindings.js';
 import type { EvidenceBoundTest } from '../evidence/schema.js';
 import { normalizeRepoPath } from './bindings-mapping.js';
@@ -45,6 +47,7 @@ export interface StrictEvaluateInput {
   axeReportPath?: string;
   /** true while sealing a new round; false while re-verifying an existing sealed round. */
   archiveAttachments: boolean;
+  sealed?: SealedAttachmentIndex;
 }
 
 interface AttachmentResult {
@@ -79,12 +82,35 @@ function boundTestKey(test: EvidenceBoundTest): string {
 }
 
 async function attachment(input: {
-  sourcePath: string;
+  sourcePath?: string;
+  archivedRelPath?: string;
+  archivedSha256?: string;
   fileName: string;
   requireImageExtension: boolean;
+  kind?: 'image' | 'axe' | 'unit' | 'coverage';
+  reportFormat?: string;
+  coverageFormat?: string;
   ctx: StrictEvaluateInput;
 }): Promise<AttachmentResult> {
   const { ctx } = input;
+  if (!ctx.archiveAttachments) {
+    if (input.archivedRelPath === undefined || input.archivedSha256 === undefined) {
+      throw new Error(`No sealed archived attachment recorded for ${input.fileName}`);
+    }
+    const archived = path.resolve(ctx.roundDir, input.archivedRelPath);
+    if (!isContainedWithinRoot(ctx.roundDir, archived)) {
+      throw new Error(`Archived attachment escapes the sealed round: ${input.archivedRelPath}`);
+    }
+    const archivedBytes = await readFile(archived);
+    const actual = computeSha256(archivedBytes);
+    if (actual !== input.archivedSha256) {
+      throw new Error(`Archived attachment sha256 mismatch: ${input.archivedRelPath}`);
+    }
+    return { relPath: input.archivedRelPath, sha256: actual, bytes: archivedBytes };
+  }
+  if (input.sourcePath === undefined) {
+    throw new Error(`No source path for current-round attachment ${input.fileName}`);
+  }
   const resolved = await resolveArtifactPath(
     input.sourcePath,
     ctx.cwd,
@@ -95,23 +121,16 @@ async function attachment(input: {
   if (!resolved.ok) {
     throw new Error(resolved.reason);
   }
-  const safeName = path.basename(input.fileName).replace(/[^A-Za-z0-9._-]/g, '_');
-  const bytes = await readFile(resolved.realPath);
-  const sha256 = computeSha256(bytes);
-  const relPath = path.posix.join('attachments', sha256.slice(0, 16) + '-' + safeName);
-  if (ctx.archiveAttachments) {
-    return copyArchivedArtifact({
-      sourcePath: resolved.realPath,
-      roundDir: ctx.roundDir,
-      realRoot: ctx.realRoot,
-      fileName: input.fileName,
-    });
-  }
-  const archivedBytes = await readFile(path.join(ctx.roundDir, relPath));
-  if (computeSha256(archivedBytes) !== sha256) {
-    throw new Error(`Archived attachment sha256 mismatch: ${relPath}`);
-  }
-  return { relPath, sha256, bytes: archivedBytes };
+  return copyArchivedArtifact({
+    sourcePath: resolved.realPath,
+    roundDir: ctx.roundDir,
+    realRoot: ctx.realRoot,
+    fileName: input.fileName,
+    requireImageExtension: input.requireImageExtension,
+    ...(input.kind !== undefined ? { kind: input.kind } : {}),
+    ...(input.reportFormat !== undefined ? { reportFormat: input.reportFormat } : {}),
+    ...(input.coverageFormat !== undefined ? { coverageFormat: input.coverageFormat } : {}),
+  });
 }
 
 interface AxeSnapshot {
@@ -123,22 +142,59 @@ interface AxeSnapshot {
 
 async function collectAxeForTest(
   test: PlaywrightReporterTestEntry,
+  testId: string,
   ctx: StrictEvaluateInput,
+  attachmentsOut: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }>,
 ): Promise<AxeSnapshot> {
   const snapshot: AxeSnapshot = { sawSource: false, violations: 0, notes: [], failed: false };
+  const sealed = ctx.sealed?.axe.get(testId);
+  const sealedMode = !ctx.archiveAttachments;
+  if (sealedMode) {
+    if (sealed === undefined) {
+      if (test.axe.length === 0) {
+        return snapshot;
+      }
+      snapshot.failed = true;
+      snapshot.notes.push(`Missing archived axe attachment for case ${testId}`);
+      return snapshot;
+    }
+    try {
+      const file = await attachment({
+        archivedRelPath: sealed.path,
+        archivedSha256: sealed.sha256,
+        fileName: path.basename(sealed.path),
+        requireImageExtension: false,
+        kind: 'axe',
+        ctx,
+      });
+      const payload = JSON.parse(file.bytes.toString('utf8')) as unknown;
+      const parsed =
+        typeof payload === 'object' && payload !== null
+          ? parseAxeAttachmentBody(payload as Record<string, unknown>)
+          : undefined;
+      if (parsed?.violationCount === undefined) {
+        snapshot.failed = true;
+        snapshot.notes.push(`Invalid axe attachment format: ${sealed.path}`);
+      } else {
+        snapshot.sawSource = true;
+        snapshot.violations += parsed.violationCount;
+        attachmentsOut.push({ path: file.relPath, sha256: file.sha256, testId, ...(sealed.sourcePath !== undefined ? { sourcePath: sealed.sourcePath } : {}) });
+      }
+    } catch (err) {
+      snapshot.failed = true;
+      snapshot.notes.push(err instanceof Error ? err.message : String(err));
+    }
+    return snapshot;
+  }
+
   for (const item of test.axe) {
-    if (item.violationCount !== undefined) {
-      snapshot.sawSource = true;
-      snapshot.violations += item.violationCount;
-    } else if (Array.isArray(item.violations)) {
-      snapshot.sawSource = true;
-      snapshot.violations += item.violations.length;
-    } else if (item.path) {
+    if (item.path) {
       try {
         const file = await attachment({
           sourcePath: item.path,
           fileName: path.basename(item.path),
           requireImageExtension: false,
+          kind: 'axe',
           ctx,
         });
         const payload = JSON.parse(file.bytes.toString('utf8')) as unknown;
@@ -152,11 +208,21 @@ async function collectAxeForTest(
         } else {
           snapshot.sawSource = true;
           snapshot.violations += parsed.violationCount;
+          attachmentsOut.push({
+            path: file.relPath,
+            sha256: file.sha256,
+            testId,
+            ...(ctx.archiveAttachments ? { sourcePath: item.path } : {}),
+          });
         }
       } catch (err) {
         snapshot.failed = true;
         snapshot.notes.push(err instanceof Error ? err.message : String(err));
       }
+    } else if (item.violationCount !== undefined || Array.isArray(item.violations)) {
+      // Inline counts are not a sealed attachment: reject them in current-round mode as well.
+      snapshot.failed = true;
+      snapshot.notes.push('Inline axe attachment has no archived evidence file');
     }
   }
   return snapshot;
@@ -205,6 +271,7 @@ async function evaluateStrictUiAc(
   let sawAxeSource = false;
   let failed = false;
   let incomplete = reasons.length > 0;
+  const axeAttachmentsOut: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }> = [];
 
   if (binding.status !== 'bound' || binding.tests.length === 0) {
     return { ...emptyEntry(ac, reasons, notes), testBindings: binding.tests, screenshots };
@@ -238,10 +305,14 @@ async function evaluateStrictUiAc(
     }
     for (const image of raw.images) {
       try {
+        const sealedShot = ctx.sealed?.screenshots.get(bound.testId);
         const file = await attachment({
-          sourcePath: image.path,
+          ...(sealedShot !== undefined
+            ? { archivedRelPath: sealedShot.path, archivedSha256: sealedShot.sha256 }
+            : { sourcePath: image.path }),
           fileName: path.basename(image.path),
           requireImageExtension: true,
+          kind: 'image',
           ctx,
         });
         screenshots.push({
@@ -259,14 +330,16 @@ async function evaluateStrictUiAc(
         notes.push(err instanceof Error ? err.message : String(err));
       }
     }
-    const axe = await collectAxeForTest(raw, ctx);
+    const axeAttachments: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }> = [];
+    const axe = await collectAxeForTest(raw, bound.testId, ctx, axeAttachments);
+    axeAttachmentsOut.push(...axeAttachments);
     if (axe.sawSource) sawAxeSource = true;
     axeViolations += axe.violations;
     notes.push(...axe.notes);
     if (axe.failed || axe.violations > 0) failed = true;
   }
 
-  if (externalAxe !== undefined) {
+  if (externalAxe !== undefined && ctx.archiveAttachments) {
     const byAc = externalAxe.byAc.get(ac.id);
     if (byAc !== undefined || externalAxe.globalViolations !== undefined) {
       sawAxeSource = true;
@@ -308,6 +381,7 @@ async function evaluateStrictUiAc(
     viewports: [...viewports],
     axeViolations,
     axeVerified: sawAxeSource,
+    ...(axeAttachmentsOut.length > 0 ? { axeAttachments: axeAttachmentsOut } : {}),
   };
 }
 
@@ -326,6 +400,15 @@ export async function evaluateStrictEntries(
     report: ctx.report,
     ...(ctx.unitReportPath !== undefined ? { unitReportPath: ctx.unitReportPath } : {}),
     ...(ctx.coverageReportPath !== undefined ? { coverageReportPath: ctx.coverageReportPath } : {}),
+    ...(!ctx.archiveAttachments
+      ? {
+          roundDir: ctx.roundDir,
+          sealedArchives: {
+            unit: firstLogicArchive(ctx.sealed, 'unitEvidence'),
+            coverage: firstLogicArchive(ctx.sealed, 'coverage'),
+          },
+        }
+      : {}),
   };
   const logic = await loadLogicInputs(logicContext);
   let timingProblem = false;
@@ -336,7 +419,7 @@ export async function evaluateStrictEntries(
     timingProblem = reportStarted < roundStarted || reportGenerated < reportStarted;
   }
   let externalAxe: ParsedAxeReport | undefined;
-  if (ctx.axeReportPath !== undefined) {
+  if (ctx.axeReportPath !== undefined && ctx.archiveAttachments) {
     externalAxe = parseAxeReportPayload(
       JSON.parse(await readFile(ctx.axeReportPath, 'utf8')) as unknown,
       ctx.axeReportPath,
@@ -346,10 +429,15 @@ export async function evaluateStrictEntries(
   let unitArchive: AttachmentResult | undefined;
   if (ctx.unitReportPath !== undefined) {
     try {
+      const sealedUnit = ctx.sealed?.logic.get('unitEvidence');
       unitArchive = await attachment({
-        sourcePath: ctx.unitReportPath,
+        ...(sealedUnit !== undefined
+          ? { archivedRelPath: sealedUnit.path, archivedSha256: sealedUnit.sha256 }
+          : { sourcePath: ctx.unitReportPath }),
         fileName: `unit-results.${unitConfig.reportFormat === 'junit' ? 'xml' : 'json'}`,
         requireImageExtension: false,
+        kind: 'unit',
+        reportFormat: unitConfig.reportFormat,
         ctx,
       });
     } catch {
@@ -359,10 +447,15 @@ export async function evaluateStrictEntries(
   let coverageArchive: AttachmentResult | undefined;
   if (ctx.coverageReportPath !== undefined) {
     try {
+      const sealedCoverage = ctx.sealed?.logic.get('coverage');
       coverageArchive = await attachment({
-        sourcePath: ctx.coverageReportPath,
+        ...(sealedCoverage !== undefined
+          ? { archivedRelPath: sealedCoverage.path, archivedSha256: sealedCoverage.sha256 }
+          : { sourcePath: ctx.coverageReportPath }),
         fileName: 'coverage-summary.json',
         requireImageExtension: false,
+        kind: 'coverage',
+        coverageFormat: unitConfig.coverageFormat,
         ctx,
       });
     } catch {
