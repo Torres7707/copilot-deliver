@@ -2,7 +2,6 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureUiDeliveryBranch } from '../../src/ui/branch.js';
-import { UiProtocolError } from '../../src/ui/protocol.js';
 import { resolveWorktreeScope } from '../../src/ui/scope.js';
 import { sha256Hex } from '../../src/ui/resolve.js';
 import {
@@ -366,23 +365,28 @@ describe('T06 one-time delivery branch binding', () => {
       worktreeKey: repo.scope.worktreeKey,
       instance: lock2.record.instance,
     });
-    await ensureUiDeliveryBranch({
-      cwd: repo.root,
-      stateDir: STATE_DIR,
-      runId: run.runId,
-      expectedRev: recovered.state.rev,
-      opId: unknownOpId,
-      inputHash: unknownHash,
-      resolveApproval: approval.resolveApproval,
-    }).then(
-      (result) => {
-        expect(result.replayed).toBe(true);
-      },
-      (err) => {
-        expect(err).toBeInstanceOf(UiProtocolError);
-        expect(err.reasonCode).toBe('OP_RECONCILIATION_REQUIRED');
-      },
+    // Moving HEAD after the binding is an anchor change: reconciliation must refuse with exit 2
+    // and persist stale instead of replaying the old authorization.
+    await expectUiError(
+      ensureUiDeliveryBranch({
+        cwd: repo.root,
+        stateDir: STATE_DIR,
+        runId: run.runId,
+        expectedRev: recovered.state.rev,
+        opId: unknownOpId,
+        inputHash: unknownHash,
+        resolveApproval: approval.resolveApproval,
+      }),
+      'POLICY_REFUSED',
+      2,
     );
+    const staleRun = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: repo.scope.scope,
+      runId: run.runId,
+    });
+    expect(staleRun?.phase).toBe('stale');
     const opPath = uiOpFilePath(
       repo.root,
       STATE_DIR,
