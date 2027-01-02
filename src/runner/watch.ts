@@ -19,6 +19,7 @@ import {
   listRunStates,
   parseIssueNumber,
 } from './state.js';
+import { isUiLockActiveForWorktree } from './ui-lock-skip.js';
 
 const SKIP_STATUSES: ReadonlySet<RunStatus> = new Set([
   'succeeded',
@@ -28,6 +29,8 @@ const SKIP_STATUSES: ReadonlySet<RunStatus> = new Set([
 ]);
 
 const DEFAULT_SPECS_DIR = 'docs/specs';
+
+export { isUiLockActiveForWorktree };
 
 function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
@@ -230,6 +233,18 @@ export async function runWatch(options: WatchOptions): Promise<WatchResult> {
       while (!stopped) {
         iterations += 1;
         const resumedIssueNumbers = new Set<number>();
+        // UI-locked worktrees are skipped for the whole cycle: the old Runner never dispatches a
+        // delivery (and never writes a Runner stop signal) while the UI exclusive writer lock is
+        // active. The check is read-only and fails closed on corrupt/unreadable locks.
+        if (await isUiLockActiveForWorktree(repoRoot, commandRunner)) {
+          if (maxIterations !== undefined && iterations >= maxIterations) {
+            break;
+          }
+          if (!stopped) {
+            await sleep(intervalSeconds * 1000);
+          }
+          continue;
+        }
         const ghAuthed = await github.isAuthenticated(repoRoot);
 
         // 1. Auto-resume paused GitHub issue runs once a human replies.
