@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { readdir } from 'node:fs/promises';
 import { NodeCommandRunner } from '../core/exec.js';
 import {
   UiProtocolError,
@@ -11,6 +13,7 @@ import {
   assertFreshUiRun,
   checkUiRunInvalidation,
   persistUiInvalidation,
+  isActiveUiRun,
   resolveUiCandidates,
   runSpecPath,
   runSpecSha,
@@ -29,6 +32,7 @@ import {
   releaseWorktreeLock,
   type UiRunState,
 } from './store.js';
+import { assertScopeRepairBudget } from './repair.js';
 import type {
   UiApprovalCandidate,
   UiApprovalResolution,
@@ -151,6 +155,7 @@ async function createRunFromCandidate(
   const headSha = head.exitCode === 0 ? head.stdout.trim() : undefined;
   const specPath = candidate.specPath;
   const trusted = candidate.origin === 'ui_trusted';
+  const maxRepairRounds = (approval.config?.runner?.maxRepairRounds as number | undefined) ?? 3;
   return createUiRunState({
     repoRoot: root,
     stateDir: options.stateDir,
@@ -169,6 +174,8 @@ async function createRunFromCandidate(
       ...(headSha ? { startHead: headSha } : {}),
       policyDigest: approval.policyDigest,
       autoSelectable: false,
+      maxRepairRounds,
+      generation: scope.generation,
       now: options.now,
     },
   });
@@ -182,6 +189,8 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
     return runExplicitRun(options, stateDir);
   }
 
+  // Pre-lock resolution: get scope, preflight check, and check for active runs.
+  // Policy/candidate validation happens inside the lock to ensure consistent state.
   const resolved = await resolveUiCandidates({
     cwd: options.cwd,
     stateDir,
@@ -219,33 +228,50 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
         exitCode: 1,
       });
     }
-    // Re-validate candidate and policy under the lock: if State B now occurs,
-    // it is persisted as stale before the refusal. A→valid C or A→another valid A must not
-    // re-use old trusted credentials for new creation.
-    let approval: UiApprovalResolution;
-    try {
-      approval = await options.resolveApproval({
-        cwd: resolved.scope.identity.worktreeRoot,
-        worktreeKey: resolved.scope.worktreeKey,
-        ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
-      });
-    } catch (err) {
-      if (!(err instanceof UiProtocolError)) {
-        throw err;
-      }
-      // Policy resolution failure persists `stale` and records invalidation.
-      // Note: this is new run creation; no run exists yet to persist. State B prevents
-      // creation with rejected/exit 2. Only resume (refreshExistingRun) persists stale.
-      throw err;
-    }
-    // §5.4: a persisted stale run is never silently replaced. Restoring a reference does not
-    // un-stale it, so only an explicit redeliver creates a new generation for that spec.
-    const scopeRuns = await listUiRunStates({
+    // Blocker 1: Inside lock for new run creation, re-list runs to detect concurrent ACTIVE_RUN creation
+    // that may have been created by another caller while we were waiting for the lock.
+    const allRuns = await listUiRunStates({
       repoRoot: resolved.scope.identity.worktreeRoot,
       stateDir,
       scope: resolved.scope.scope,
     });
-    const staleRun = scopeRuns.find(
+    const activeRuns = allRuns.filter((r) => isActiveUiRun(r));
+    if (activeRuns.length > 0) {
+      throw new UiProtocolError('Concurrent active unfinished run detected inside lock', {
+        reasonCode: 'ACTIVE_RUN',
+        exitCode: 2,
+        details: { runIds: activeRuns.map((r) => r.runId) },
+      });
+    }
+
+    // Inside lock: re-validate approval and check candidates are still valid.
+    // State A→C (empty) or A→different A blocks creation. Only lock-validated candidates create.
+    const approval = await options.resolveApproval({
+      cwd: resolved.scope.identity.projectRoot,
+      worktreeKey: resolved.scope.worktreeKey,
+      ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
+    });
+    // Re-check that candidate still exists in updated approval with exact match
+    // on specPath, specDigest, and origin (Blocker 1: exact match validation)
+    const stillAvailable = approval.candidates.find(
+      (c) =>
+        c.specPath === resolved.candidate.specPath &&
+        c.specDigest === resolved.candidate.specDigest &&
+        c.origin === resolved.candidate.origin,
+    );
+    if (!stillAvailable) {
+      throw new UiProtocolError(
+        `Candidate no longer available after policy re-validation: ${resolved.candidate.specPath}`,
+        {
+          reasonCode: 'NO_CANDIDATE',
+          exitCode: 2,
+          details: { specPath: resolved.candidate.specPath, availableCount: approval.candidates.length },
+        },
+      );
+    }
+    // §5.4: a persisted stale run is never silently replaced. Restoring a reference does not
+    // un-stale it, so only an explicit redeliver creates a new generation for that spec.
+    const staleRun = allRuns.find(
       (entry) => entry.phase === 'stale' && runSpecPath(entry) === resolved.candidate.specPath,
     );
     if (staleRun) {
@@ -258,6 +284,12 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
         },
       );
     }
+    // Blocker 3: Assert scope repair budget inside lock before creating new run
+    await assertScopeRepairBudget({
+      repoRoot: resolved.scope.identity.worktreeRoot,
+      stateDir,
+      scope: resolved.scope.scope,
+    });
     const run = await createRunFromCandidate(resolved.scope, resolved.candidate, approval, {
       stateDir,
       now: options.now,
@@ -346,10 +378,12 @@ async function runExplicitRun(options: RunUiNextOptions, stateDir: string): Prom
  * its approval evidence, receipts, review, round, or branch binding. The generation is incremented.
  */
 export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEnvelope> {
+  const runner = options.commandRunner ?? new NodeCommandRunner();
+  const stateDir = options.stateDir ?? '.copilot-deliver/state';
   const resolved = await resolveUiCandidates({
     cwd: options.cwd,
-    stateDir: options.stateDir ?? '.copilot-deliver/state',
-    commandRunner: options.commandRunner,
+    stateDir,
+    commandRunner: runner,
     ...(options.preflight ? { preflight: options.preflight } : {}),
     ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
     resolveApproval: options.resolveApproval,
@@ -375,8 +409,35 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
       details: { choices: resolved.choices },
     });
   }
-  const stateDir = options.stateDir ?? '.copilot-deliver/state';
   return withWorktreeLock(resolved.scope, stateDir, async () => {
+    // For blocker 4: compute next generation by scanning all scopes for this worktreeKey + branchRef
+    // We need to list all runs across all scopes to find the maximum generation
+    const stateRoot = path.join(resolved.scope.identity.worktreeRoot, stateDir, 'ui-v1');
+    let allRunsForKey: UiRunState[] = [];
+    try {
+      const scopeDirs = await readdir(stateRoot);
+      for (const scopeDir of scopeDirs) {
+        try {
+          const runs = await listUiRunStates({
+            repoRoot: resolved.scope.identity.worktreeRoot,
+            stateDir,
+            scope: scopeDir,
+          });
+          // All runs in the same scope have the same branchRef, so include all from all scopes
+          allRunsForKey.push(...runs);
+        } catch {
+          // Skip scopes we can't read
+        }
+      }
+    } catch {
+      // If we can't list scope dirs, just use the current scope
+      allRunsForKey = await listUiRunStates({
+        repoRoot: resolved.scope.identity.worktreeRoot,
+        stateDir,
+        scope: resolved.scope.scope,
+      });
+    }
+
     const runs = await listUiRunStates({
       repoRoot: resolved.scope.identity.worktreeRoot,
       stateDir,
@@ -393,12 +454,24 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
         },
       );
     }
+    // Blocker 4: Compute next generation by finding max existing generation for this worktreeKey + branchRef
+    const maxExistingGeneration = Math.max(
+      0,
+      ...allRunsForKey.map((r) => {
+        if (typeof r.generation === 'number') {
+          return r.generation;
+        }
+        return 0;
+      }),
+    );
+    const nextGeneration = maxExistingGeneration + 1;
+
     // Re-validate policy under the lock; State B persists stale on existing runs,
     // but new redeliver generation is unaffected by prior stale state.
     let approval: UiApprovalResolution;
     try {
       approval = await options.resolveApproval({
-        cwd: resolved.scope.identity.worktreeRoot,
+        cwd: resolved.scope.identity.projectRoot,
         worktreeKey: resolved.scope.worktreeKey,
         ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
       });
@@ -409,20 +482,28 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
       // Policy failure prevents new run creation.
       throw err;
     }
+    // Create a new scope with incremented generation
+    const newScope: WorktreeScope = {
+      ...resolved.scope,
+      generation: nextGeneration,
+      scope: computeScopeKey(resolved.scope.worktreeKey, resolved.scope.branchRef, nextGeneration),
+    };
     const freshRun = await createRunFromCandidate(
-      resolved.scope,
+      newScope,
       resolved.candidate,
       approval,
       { stateDir, now: options.now },
     );
     return envelopeForRun(
       freshRun,
-      resolved.scope,
+      newScope,
       approval,
       freshRun.origin === 'ui_trusted' ? 'TRUSTED_SPEC_REGISTERED' : 'LEGACY_UNVERIFIED',
     );
   });
 }
+
+import { computeScopeKey } from './scope-ids.js';
 
 export { checkUiRunInvalidation, persistUiInvalidation };
 export type { UiChoice, UiPreflightRunner };
