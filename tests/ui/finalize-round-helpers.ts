@@ -127,6 +127,8 @@ export const REPORT_PRODUCER = [
   '};',
   "mkdirSync('reports', { recursive: true });",
   "writeFileSync('reports/playwright-report.json', JSON.stringify(report, null, 2) + '\\n');",
+  "writeFileSync('reports/unit-results.json', JSON.stringify({ testResults: [{ name: 'tests/export.test.ts', assertionResults: [{ fullName: 'summary renders count AC-1', status: 'passed' }] }] }));",
+  "writeFileSync('reports/coverage-summary.json', JSON.stringify({ total: { lines: { total: 10, covered: 10, pct: 100 }, branches: { total: 4, covered: 4, pct: 100 } }, 'src/export.ts': { lines: { total: 10, covered: 10, pct: 100 }, branches: { total: 4, covered: 4, pct: 100 } } }));",
 ].join('\n');
 
 export interface RoundFixture {
