@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, readdir, symlink } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkUpgradeAssets } from '../../src/init/flow-copy.js';
@@ -211,6 +211,7 @@ const CUSTOM_SETTINGS = `${JSON.stringify(
   null,
   2,
 )}\n`;
+const REMEDIATED_SETTINGS = `${JSON.stringify({ 'editor.tabSize': 4 }, null, 2)}\n`;
 const CUSTOM_GRILL = '---\nname: grill-spec\ndescription: team-owned interview flow\n---\n# Team Grill\n';
 const CUSTOM_SEAMS = '---\nname: deliver-spec-seams\ndescription: older team skill\n---\n# Team seams\n';
 const LEGACY_HOOKS = `${JSON.stringify(
@@ -260,7 +261,7 @@ async function seedLegacy012Project(): Promise<LegacySeed> {
 }
 
 describe('Scenario 2 — 0.1.2 upgrade', { timeout: 90_000 }, () => {
-  it('preserves custom config, legacy stop, personal settings, same-name Skill and old runs; second dry-run zero diff; rollback restores exact state', async () => {
+  it('refuses hazardous 0.1.2 upgrades even with --yes, then clean upgrade preserves custom files; second dry-run zero diff; rollback restores remediated baseline', async () => {
     const { dir, before } = await seedLegacy012Project();
 
     const dry = await runCliProcess(['init', '--cwd', dir, '--upgrade', '--dry-run', '--json']);
@@ -293,18 +294,20 @@ describe('Scenario 2 — 0.1.2 upgrade', { timeout: 90_000 }, () => {
     expect(warnings).toMatch(/custom-skill|custom .*team-owned/i);
     expect(await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] })).toEqual(before);
 
-    // Hazardous/mixed assets stop an unconfirmed upgrade without writing anything.
-    const unconfirmed = await runCliProcess(['init', '--cwd', dir, '--upgrade', '--json']);
-    expect(unconfirmed.code).toBe(1);
-    const refused = JSON.parse(unconfirmed.stdout) as {
+    // BR1: blocking hazards stop the upgrade even with --yes; exit 1, ok false, nothing written, no manifest.
+    const refused = await runCliProcess(['init', '--cwd', dir, '--upgrade', '--yes', '--json']);
+    expect(refused.code).toBe(1);
+    const refusedPayload = JSON.parse(refused.stdout) as {
       ok: boolean;
       writtenFiles: string[];
       plan: { warnings: string[] };
     };
-    expect(refused.ok).toBe(false);
-    expect(refused.writtenFiles).toEqual([]);
-    expect(refused.plan.warnings.join('\n')).toMatch(/mixed.?assets/i);
+    expect(refusedPayload.ok).toBe(false);
+    expect(refusedPayload.writtenFiles).toEqual([]);
+    expect(refusedPayload.plan.warnings.join('\n')).toMatch(/overbroad-allow/i);
+    expect(refusedPayload.plan.warnings.join('\n')).toMatch(/model-less-handoff/i);
     expect(await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] })).toEqual(before);
+    expect(await pathExists(path.join(dir, '.copilot-deliver/upgrade-rollback.json'))).toBe(false);
 
     const issues = await checkUpgradeAssets(dir);
     expect(issues.map((issue) => issue.kind)).toEqual(
@@ -316,6 +319,61 @@ describe('Scenario 2 — 0.1.2 upgrade', { timeout: 90_000 }, () => {
         'custom-skill',
       ]),
     );
+    expect(
+      issues
+        .filter((issue) => issue.blocking === true)
+        .map((issue) => issue.kind)
+        .sort(),
+    ).toEqual(['model-less-handoff', 'overbroad-allow']);
+
+    // Remediate ONLY the two blocking hazards: drop rm -rf auto-approve (keep editor.tabSize) and
+    // remove the legacy deliver agent. Everything else stays exactly as seeded.
+    await writeFileAt(dir, '.vscode/settings.json', REMEDIATED_SETTINGS);
+    await rm(path.join(dir, '.github/agents/deliver.agent.md'));
+    const remediatedBefore = await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] });
+    expect(remediatedBefore['.vscode/settings.json']).not.toBe(before['.vscode/settings.json']);
+    expect(remediatedBefore['.github/agents/deliver.agent.md']).toBeUndefined();
+    const remediatedIssues = await checkUpgradeAssets(dir);
+    expect(remediatedIssues.filter((issue) => issue.blocking === true)).toEqual([]);
+    expect(remediatedIssues.map((issue) => issue.kind)).toEqual(
+      expect.arrayContaining(['legacy-stop', 'mixed-assets', 'custom-skill']),
+    );
+
+    const cleanDry = await runCliProcess(['init', '--cwd', dir, '--upgrade', '--dry-run', '--json']);
+    expect(cleanDry.code, cleanDry.stderr).toBe(0);
+    const cleanPlan = JSON.parse(cleanDry.stdout) as {
+      ok: boolean;
+      dryRun: boolean;
+      writtenFiles: string[];
+      plan: {
+        actions: Array<{ path: string; action: string }>;
+        warnings: string[];
+        preservedCustomSkills: string[];
+      };
+    };
+    expect(cleanPlan.ok).toBe(true);
+    expect(cleanPlan.dryRun).toBe(true);
+    expect(cleanPlan.writtenFiles).toEqual([]);
+    expect(cleanPlan.plan.preservedCustomSkills).toEqual(
+      expect.arrayContaining([
+        '.github/skills/grill-spec/SKILL.md',
+        '.github/skills/deliver-spec-seams/SKILL.md',
+      ]),
+    );
+    expect(
+      cleanPlan.plan.actions.some(
+        (action) => action.path === '.vscode/settings.json' && action.action !== 'skip',
+      ),
+    ).toBe(false);
+    expect(cleanPlan.plan.actions.map((action) => action.path)).toContain(
+      '.vscode/settings.copilot-deliver.recommended.json',
+    );
+    const cleanWarnings = cleanPlan.plan.warnings.join('\n');
+    expect(cleanWarnings).toMatch(/mixed assets/i);
+    expect(cleanWarnings).toMatch(/legacy-stop|legacy stop/i);
+    expect(cleanWarnings).toMatch(/custom-skill|custom .*team-owned/i);
+    expect(cleanWarnings).not.toMatch(/overbroad-allow|model-less-handoff/i);
+    expect(await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] })).toEqual(remediatedBefore);
 
     const applied = await runCliProcess(['init', '--cwd', dir, '--upgrade', '--yes', '--json']);
     expect(applied.code, applied.stderr).toBe(0);
@@ -327,9 +385,11 @@ describe('Scenario 2 — 0.1.2 upgrade', { timeout: 90_000 }, () => {
     expect(appliedPayload.ok).toBe(true);
     expect(appliedPayload.writtenFiles.length).toBeGreaterThan(0);
     expect(appliedPayload.writtenFiles).not.toContain('.github/skills/grill-spec/SKILL.md');
+    expect(appliedPayload.writtenFiles).not.toContain('.vscode/settings.json');
+    expect(appliedPayload.writtenFiles).toContain('.github/agents/deliver.agent.md');
     expect(appliedPayload.writtenFiles).toContain('.github/prompts/deliver-verifier.prompt.md');
 
-    // Custom files and old run state survive byte-for-byte.
+    // Custom files and old run state survive byte-for-byte against the remediated baseline.
     for (const rel of [
       '.copilot-deliver.json',
       '.vscode/settings.json',
@@ -341,8 +401,11 @@ describe('Scenario 2 — 0.1.2 upgrade', { timeout: 90_000 }, () => {
       '.copilot-deliver/state/runs/run-old-012.json',
       '.copilot-deliver/signals/stop-old.json',
     ]) {
-      expect(await fileSha256(path.join(dir, rel)), rel).toBe(before[rel]);
+      expect(await fileSha256(path.join(dir, rel)), rel).toBe(remediatedBefore[rel]);
     }
+    expect(await readJsonAt<Record<string, unknown>>(dir, '.vscode/settings.json')).toEqual({
+      'editor.tabSize': 4,
+    });
     expect(await readFileAt(dir, '.github/CODEOWNERS')).toBe('package.json @acme/owners\n');
     expect(await readFileAt(dir, 'docs/feature-map.md')).toBe('# Team Feature Map\n\nKeep our rows.\n');
 
@@ -383,13 +446,13 @@ describe('Scenario 2 — 0.1.2 upgrade', { timeout: 90_000 }, () => {
     expect(secondPlan.plan.actions.filter((action) => action.action !== 'skip')).toEqual([]);
     expect(await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] })).toEqual(afterUpgrade);
 
-    // Rollback restores exact prior state (including custom files and old run state).
+    // Rollback restores exact prior state (matching the remediated baseline snapshot).
     const rolled = await runCliProcess(['init', '--cwd', dir, '--rollback', '--yes', '--json']);
     expect(rolled.code, rolled.stderr).toBe(0);
     const rolledPayload = JSON.parse(rolled.stdout) as { ok: boolean; writtenFiles: string[] };
     expect(rolledPayload.ok).toBe(true);
     expect([...rolledPayload.writtenFiles].sort()).toEqual([...appliedPayload.writtenFiles].sort());
-    expect(await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] })).toEqual(before);
+    expect(await snapshotFiles(dir, { ignore: ['.copilot-deliver/logs'] })).toEqual(remediatedBefore);
     expect(await pathExists(path.join(dir, '.copilot-deliver/upgrade-rollback.json'))).toBe(false);
   });
 });
@@ -491,11 +554,34 @@ describe('Scenario 3 — demo order export snapshot', { timeout: 120_000 }, () =
     expect(red.nextAction).toBe('implement_slice');
     expect(red.facts.status).toBe('real_red');
 
+    // Stage 1 red observation already carries REAL dual-viewport bindings (desktop + mobile).
+    const stage1RedReport = await readJsonAt<{
+      tests: Array<{ status: string; viewport: string; projectName: string }>;
+    }>(dir, 'reports/playwright-report.json');
+    expect(stage1RedReport.tests).toHaveLength(8);
+    expect(stage1RedReport.tests.every((entry) => entry.status === 'failed')).toBe(true);
+    expect(new Set(stage1RedReport.tests.map((entry) => entry.viewport))).toEqual(
+      new Set(['1440x900', '390x844']),
+    );
+    expect(new Set(stage1RedReport.tests.map((entry) => entry.projectName))).toEqual(
+      new Set(['desktop', 'mobile']),
+    );
+
     await writeFileAt(dir, 'src/order-export.mjs', ORDER_GREEN_SRC);
     const implemented = await step('implement_slice', {});
     expect(implemented.facts.status).toBe('slice_implemented');
     expect(implemented.phase).toBe('stage2');
     expect(implemented.nextAction).toBe('run_gates');
+
+    // Stage 1 green verification accepted every bound dual-viewport case.
+    const stage1GreenReport = await readJsonAt<{
+      tests: Array<{ status: string; viewport: string; projectName: string }>;
+    }>(dir, 'reports/playwright-report.json');
+    expect(stage1GreenReport.tests).toHaveLength(8);
+    expect(stage1GreenReport.tests.every((entry) => entry.status === 'passed')).toBe(true);
+    expect(new Set(stage1GreenReport.tests.map((entry) => entry.viewport))).toEqual(
+      new Set(['1440x900', '390x844']),
+    );
 
     const gated = await step('run_gates', {});
     expect(gated.phase).toBe('pending_commit');

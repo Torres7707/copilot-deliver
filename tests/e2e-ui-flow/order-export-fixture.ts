@@ -141,10 +141,7 @@ const lineOf = (ac) => {
   const index = source.findIndex((line) => line.includes("test('" + ac));
   return index >= 0 ? index + 1 : 1;
 };
-// Stage 1 binds one case per AC (the current green verifier picks the first passed case);
-// clean-H gate/finalize execution carries treeSha and emits both required viewports.
-const finalEvidence = typeof ctx.treeSha === 'string' && ctx.treeSha.length > 0;
-const projects = finalEvidence ? [['desktop', '1440x900'], ['mobile', '390x844']] : [['desktop', '1440x900']];
+const projects = [['desktop', '1440x900'], ['mobile', '390x844']];
 const tests = [];
 for (const ac of ['AC-1', 'AC-2', 'AC-3', 'AC-4']) {
   const result = results.get(ac) ?? { passed: false };

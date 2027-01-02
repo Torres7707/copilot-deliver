@@ -34,8 +34,8 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-09-11.test.ts
   `dynamic routing`, wildcard, whitespace), and same model as implementer (`SAME_MODEL`).
 - Platform denials `no_button`, `policy_denied`, `tool_denied`, `model_removed` suppress card params and
   degrade to `manual_fresh_chat`; forged `nativeCardEnabled`/`p1Decision: PASS` cannot show the card.
-- Defect/limit noted in README: a multi-viewport Stage 1 report hits the Stage 1 green binding gap; this
-  scenario's sealed fixture works through the gate/finalize dual-viewport path.
+- Defect status in README: the multi-viewport Stage 1 green binding gap was fixed in base `918b952d`;
+  Scenario 3 now exercises dual-viewport cases through Stage 1 red, Stage 1 green and gate/finalize.
 
 ## Target-machine gap (`V`)
 

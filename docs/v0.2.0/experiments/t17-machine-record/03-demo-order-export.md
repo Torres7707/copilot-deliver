@@ -25,10 +25,14 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-01-03.test.ts
 - **Read-only adopt:** before/after spec bytes, inode, mode, `nlink === 1`, and `docs/specs/` listing are
   identical; regular file at `B` and worktree both hash to registry SHA; no write/copy occurs.
 - Stage 0 clear enters Stage 1 on `main`; `prepare_tests` creates `deliver/order-export` exactly once from
-  baseline `HEAD`; `record_red` reports `real_red` against all 4 ACs (summary/local additions/filter,
-  CSV header/order, comma/quote/newline escaping, empty/loading/403/500 states); green
-  `implement_slice`; `run_gates` reaches `pending_commit`; whitelist `commit` produces `H` whose parent is
-  `B` and whose changed paths are only `src/order-export.mjs` + the acceptance test (spec unchanged).
+  baseline `HEAD`. The Stage 1 report emitted by the fixture already carries real dual-viewport cases:
+  8 tests (4 ACs × `desktop` `1440x900` + `mobile` `390x844`), all failed. `record_red` reports
+  `real_red` against all 4 ACs (summary/local additions/filter, CSV header/order, comma/quote/newline
+  escaping, empty/loading/403/500 states) across both viewports; `implement_slice` then runs the same
+  8 dual-viewport cases all passing and the fixed `verifySliceGreen` (base `918b952d`) accepts every
+  bound case, reaching `run_gates`; `run_gates` reaches `pending_commit`; whitelist `commit` produces `H`
+  whose parent is `B` and whose changed paths are only `src/order-export.mjs` + the acceptance test
+  (spec unchanged).
 - `ui step finalize` runs clean-`H` gates/evidence and seals canonical immutable
   `<evidence>/ui-v1/<scope>/<runId>/round-1/{packet.json,report.md,attachments/,evidence.json}` plus
   `current.json`.
@@ -38,8 +42,10 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-01-03.test.ts
 - Packet external SHA-256 equals SHA-256 of final bytes on disk, is not embedded in `packet.json`, and is
   present in `report.md`, run state metadata and `current.json`. State stays `pending_verifier` with
   `reviewOpinion/receipt: missing` and `modelIdentity/context/readOnly: unknown`.
-- Defect noted in README: Stage 1 green verification accepts only one binding per AC; the fixture reports
-  one viewport during Stage 1 and dual viewports at gate/finalize execution (where `treeSha` is supplied).
+- Base `918b952d` fixes `verifySliceGreen` to match every binding per AC by file/case/testId/project and
+  viewport; the earlier single-viewport Stage 1 workaround is gone, so Stage 1 red, Stage 1 green and
+  gate/finalize all exercise the same real dual-viewport report. See README defect status; no live VS
+  Code execution is claimed.
 
 ## Target-machine gap (`V`)
 
