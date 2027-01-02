@@ -3,6 +3,7 @@ import path from 'node:path';
 import { UiProtocolError } from './protocol.js';
 import {
   UI_NAMESPACE,
+  assertSafeUiRunId,
   assertSafeUiToken,
   assertScopeId,
   assertUiFileNameLength,
@@ -25,7 +26,7 @@ export function uiRunFilePath(
 ): string {
   return path.join(
     uiScopeDir(repoRoot, stateDir, scope),
-    `${assertSafeUiToken(runId, 'runId')}.json`,
+    `${assertSafeUiRunId(runId)}.json`,
   );
 }
 
@@ -37,7 +38,7 @@ export function uiRunOpsDir(
 ): string {
   return path.join(
     uiScopeDir(repoRoot, stateDir, scope),
-    assertSafeUiToken(runId, 'runId'),
+    assertSafeUiRunId(runId),
     'ops',
   );
 }
@@ -114,7 +115,7 @@ export function uiRunQuarantineMarkerPath(
   runId: string,
 ): string {
   const fileName = assertUiFileNameLength(
-    `run--${uiIdDigest(assertSafeUiToken(runId, 'runId'))}.marker.json`,
+    `run--${uiIdDigest(assertSafeUiRunId(runId))}.marker.json`,
     'ui quarantine marker name',
   );
   return path.join(uiQuarantineDir(repoRoot, stateDir, scope), fileName);
@@ -127,7 +128,7 @@ export function uiOpQuarantineMarkerPath(
   runId: string,
   opId: string,
 ): string {
-  const runDigest = uiIdDigest(assertSafeUiToken(runId, 'runId'));
+  const runDigest = uiIdDigest(assertSafeUiRunId(runId));
   const opDigest = uiIdDigest(assertSafeUiToken(opId, 'opId'));
   const fileName = assertUiFileNameLength(
     `op--${runDigest}--${opDigest}.marker.json`,
@@ -173,7 +174,7 @@ export function uiRoundDir(
   return path.join(
     uiEvidenceRoot(repoRoot, evidenceOutputDir),
     assertScopeId(scope),
-    assertSafeUiToken(runId, 'runId'),
+    assertSafeUiRunId(runId),
     `round-${round}`,
   );
 }
@@ -217,7 +218,7 @@ export function uiCurrentPointerPath(
   return path.join(
     uiEvidenceRoot(repoRoot, evidenceOutputDir),
     assertScopeId(scope),
-    assertSafeUiToken(runId, 'runId'),
+    assertSafeUiRunId(runId),
     'current.json',
   );
 }

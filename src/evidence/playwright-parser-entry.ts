@@ -1,9 +1,13 @@
 import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import {
+  collectAnnotationModes,
   collectExplicitAcIds,
   extractSpecBindingFromAnnotations,
   mergeSpecAttribution,
+  modeAmbiguousInAnnotations,
   parseAnnotationArray,
+  resolveAttributionAxis,
+  sameAcIdSet,
   type SpecBindingFromAnnotations,
 } from './playwright-reporter-provenance.js';
 import {
@@ -11,6 +15,7 @@ import {
   sanitizeFailures,
 } from './playwright-reporter-sanitize.js';
 import type {
+  PlaywrightAnnotationLike,
   PlaywrightReporterFailure,
   PlaywrightReporterFailureLocation,
   PlaywrightReporterTestEntry,
@@ -36,6 +41,20 @@ function optionalNonEmptyString(rec: Record<string, unknown>, key: string): stri
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function singleAnnotationMode(
+  annotations: readonly PlaywrightAnnotationLike[] | undefined,
+): EvidenceMode | undefined {
+  if (annotations === undefined) {
+    return undefined;
+  }
+  const modes = collectAnnotationModes(annotations);
+  return modes.length === 1 ? modes[0] : undefined;
+}
+
+function nonEmptyAcIds(ids: readonly string[] | undefined): string[] | undefined {
+  return ids !== undefined && ids.length > 0 ? [...ids] : undefined;
 }
 
 function optionalNonNegativeInt(rec: Record<string, unknown>, key: string): number | undefined {
@@ -160,18 +179,10 @@ export function applyExtendedEntryFields(
   const projectName = optionalNonEmptyString(rec, 'projectName');
   if (projectName !== undefined) entry.projectName = projectName;
 
-  const mode = normalizeModeValue(rec.mode);
-  if (mode !== undefined) entry.mode = mode;
-
   const annotations = Array.isArray(rec.annotations)
     ? sanitizeAnnotations(parseAnnotationArray(rec.annotations))
     : undefined;
   if (annotations !== undefined) entry.annotations = annotations;
-
-  const explicit =
-    parseExplicitAcIds(rec.explicitAcIds) ??
-    (annotations !== undefined ? collectExplicitAcIds(annotations) : undefined);
-  if (explicit !== undefined) entry.explicitAcIds = explicit;
 
   const specFromAnnotations: SpecBindingFromAnnotations =
     annotations !== undefined
@@ -179,22 +190,43 @@ export function applyExtendedEntryFields(
       : EMPTY_SPEC_BINDING;
   const flatSpecPath = optionalNonEmptyString(rec, 'specPath');
   const flatSpecSha256 = optionalNonEmptyString(rec, 'specSha256');
-  const attribution = mergeSpecAttribution(
+  const specAttribution = mergeSpecAttribution(
     {
       ...(flatSpecPath !== undefined ? { specPath: flatSpecPath } : {}),
       ...(flatSpecSha256 !== undefined ? { specSha256: flatSpecSha256 } : {}),
     },
     specFromAnnotations,
   );
-  if (rec.bindingAmbiguous === true || attribution.conflict || attribution.ambiguous) {
+
+  // Every attribution axis uses the same conflict rule: a flat field that
+  // disagrees with the annotations is rejected instead of silently winning.
+  const modeAttribution = resolveAttributionAxis(
+    normalizeModeValue(rec.mode),
+    singleAnnotationMode(annotations),
+    (left, right) => left === right,
+    annotations !== undefined && modeAmbiguousInAnnotations(annotations),
+  );
+  const acAttribution = resolveAttributionAxis(
+    nonEmptyAcIds(parseExplicitAcIds(rec.explicitAcIds)),
+    nonEmptyAcIds(
+      annotations !== undefined ? collectExplicitAcIds(annotations) : undefined,
+    ),
+    sameAcIdSet,
+  );
+
+  const conflict =
+    specAttribution.conflict || modeAttribution.conflict || acAttribution.conflict;
+  const ambiguous =
+    specAttribution.ambiguous || modeAttribution.ambiguous || acAttribution.ambiguous;
+  if (rec.bindingAmbiguous === true || conflict || ambiguous) {
     entry.bindingAmbiguous = true;
   }
-  // A path or digest that stays unambiguous survives a mode-only conflict, so a
-  // foreign spec keeps its attribution instead of silently joining this spec.
-  if (!attribution.conflict && !attribution.pathAmbiguous && !attribution.shaAmbiguous) {
-    if (attribution.specPath !== undefined) entry.specPath = attribution.specPath;
-    if (attribution.specSha256 !== undefined) entry.specSha256 = attribution.specSha256;
+  if (specAttribution.specPath !== undefined) entry.specPath = specAttribution.specPath;
+  if (specAttribution.specSha256 !== undefined) {
+    entry.specSha256 = specAttribution.specSha256;
   }
+  if (modeAttribution.value !== undefined) entry.mode = modeAttribution.value;
+  if (acAttribution.value !== undefined) entry.explicitAcIds = acAttribution.value;
 
   const viewportSource = rec.viewportSource;
   if (

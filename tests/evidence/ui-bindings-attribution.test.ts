@@ -230,3 +230,193 @@ describe('spec attribution isolation', () => {
     expect(result.acs['AC-1']?.tests.map((test) => test.testId)).toEqual(['flat-agree']);
   });
 });
+
+describe('attribution conflict handling', () => {
+  it('keeps the determined foreign path when only the digests conflict', () => {
+    const result = bind([
+      baseTest({
+        testId: 'target-last-retry',
+        status: 'failed',
+        retry: 0,
+        attempt: 1,
+        failures: [
+          {
+            message: 'target first attempt failed',
+            location: { file: 'tests/e2e/order-export.spec.ts', line: 10, column: 1 },
+          },
+        ],
+      }),
+      baseTest({
+        testId: 'target-last-retry',
+        status: 'failed',
+        retry: 1,
+        attempt: 2,
+        failures: [
+          {
+            message: 'target last retry failed',
+            location: { file: 'tests/e2e/order-export.spec.ts', line: 12, column: 1 },
+          },
+        ],
+      }),
+      baseTest({
+        testId: 'foreign-digest-conflict',
+        title: 'foreign digest conflict',
+        file: 'tests/e2e/other.spec.ts',
+        specPath: CONSOLE_SPEC_PATH,
+        specSha256: consoleSha,
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'spec', description: CONSOLE_SPEC_PATH },
+          { type: 'spec-sha256', description: 'f'.repeat(64) },
+        ],
+        status: 'failed',
+        retry: 0,
+        attempt: 1,
+        failures: [
+          {
+            message: 'foreign digest conflict failure',
+            location: { file: 'tests/e2e/other.spec.ts', line: 30, column: 2 },
+          },
+        ],
+      }),
+    ]);
+
+    const ac1 = result.acs['AC-1'];
+    expect(ac1?.status).toBe('bound');
+    expect(ac1?.allPassed).toBe(false);
+    expect(ac1?.tests.map((test) => test.testId)).toEqual(['target-last-retry']);
+    expect(ac1?.tests[0]?.attempt).toBe(2);
+    const messages = (ac1?.failureAssertions ?? []).map((assertion) => assertion.message);
+    expect(messages).toContain('target last retry failed');
+    expect(messages).not.toContain('foreign digest conflict failure');
+    expect(result.unboundTests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          testId: 'foreign-digest-conflict',
+          reasonCodes: expect.arrayContaining(['SPEC_MISMATCH']),
+        }),
+      ]),
+    );
+  });
+
+  it('rejects a flat evidence mode that conflicts with the mode annotation', () => {
+    const result = bind([
+      baseTest({
+        testId: 'mode-conflict',
+        mode: 'ui',
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'mode', description: 'logic' },
+        ],
+      }),
+    ]);
+    expect(result.acs['AC-1']?.status).toBe('unverified');
+    expect(result.acs['AC-1']?.tests).toEqual([]);
+    expect(result.acs['AC-1']?.reasonCodes).toContain('BINDING_CONFLICT');
+  });
+
+  it('rejects flat explicit AC ids that conflict with the AC annotation', () => {
+    const result = bind([
+      baseTest({
+        testId: 'ac-conflict',
+        explicitAcIds: ['AC-1'],
+        annotations: [{ type: 'ac', description: 'AC-2' }],
+      }),
+    ]);
+    expect(result.acs['AC-1']?.status).toBe('unverified');
+    expect(result.acs['AC-1']?.tests).toEqual([]);
+    expect(result.acs['AC-1']?.reasonCodes).toContain('BINDING_CONFLICT');
+  });
+
+  it('rejects every combination of conflicting attribution fields', () => {
+    const cases: Array<{ name: string; overrides: RawTestLike }> = [
+      {
+        name: 'path',
+        overrides: {
+          specPath: CONSOLE_SPEC_PATH,
+          annotations: [
+            { type: 'ac', description: 'AC-1' },
+            { type: 'spec', description: EXPORT_SPEC_PATH },
+          ],
+        },
+      },
+      {
+        name: 'digest',
+        overrides: {
+          specSha256: consoleSha,
+          annotations: [
+            { type: 'ac', description: 'AC-1' },
+            { type: 'spec-sha256', description: exportSha },
+          ],
+        },
+      },
+      {
+        name: 'mode',
+        overrides: {
+          mode: 'ui',
+          annotations: [
+            { type: 'ac', description: 'AC-1' },
+            { type: 'mode', description: 'logic' },
+          ],
+        },
+      },
+      {
+        name: 'ac-ids',
+        overrides: {
+          explicitAcIds: ['AC-1'],
+          annotations: [{ type: 'ac', description: 'AC-2' }],
+        },
+      },
+      {
+        name: 'path+digest',
+        overrides: {
+          specPath: CONSOLE_SPEC_PATH,
+          specSha256: consoleSha,
+          annotations: [
+            { type: 'ac', description: 'AC-1' },
+            { type: 'spec', description: EXPORT_SPEC_PATH },
+            { type: 'spec-sha256', description: exportSha },
+          ],
+        },
+      },
+      {
+        name: 'mode+ac-ids',
+        overrides: {
+          mode: 'ui',
+          explicitAcIds: ['AC-1'],
+          annotations: [
+            { type: 'ac', description: 'AC-2' },
+            { type: 'mode', description: 'logic' },
+          ],
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const result = bind([
+        baseTest({ testId: `combo-${testCase.name}`, ...testCase.overrides }),
+      ]);
+      expect(result.acs['AC-1']?.status, testCase.name).toBe('unverified');
+      expect(result.acs['AC-1']?.tests, testCase.name).toEqual([]);
+      expect(result.acs['AC-1']?.reasonCodes, testCase.name).toContain('BINDING_CONFLICT');
+    }
+  });
+
+  it('keeps binding when every attribution field agrees with its annotation', () => {
+    const result = bind([
+      baseTest({
+        testId: 'all-agree',
+        mode: 'ui',
+        explicitAcIds: ['AC-1'],
+        annotations: [
+          { type: 'ac', description: 'AC-1' },
+          { type: 'mode', description: 'ui' },
+          { type: 'spec', description: EXPORT_SPEC_PATH },
+          { type: 'spec-sha256', description: exportSha },
+        ],
+      }),
+    ]);
+    expect(result.acs['AC-1']).toMatchObject({ status: 'bound', allPassed: true });
+    expect(result.acs['AC-1']?.tests.map((test) => test.testId)).toEqual(['all-agree']);
+  });
+});

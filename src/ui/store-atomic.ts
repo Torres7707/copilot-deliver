@@ -9,6 +9,11 @@ import {
   uiFileNameBytes,
   uiIdDigest,
 } from './scope-ids.js';
+import { toUiIoError } from './store-io.js';
+
+// A concurrent writer can take the temp file name before it is opened, so the write is
+// retried under a fresh name; every other failure fails closed.
+const MAX_TEMP_NAME_ATTEMPTS = 3;
 
 export function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
@@ -101,7 +106,7 @@ export async function resolveSafeDirPath(
       stats = await lstat(next);
     } catch (err) {
       if (!isEnoent(err)) {
-        throw err;
+        throw toUiIoError(err, 'stat ui directory', { path: next });
       }
       if (options?.create !== true) {
         return { path: path.join(canonicalRoot, relative), exists: false };
@@ -110,10 +115,14 @@ export async function resolveSafeDirPath(
         await mkdir(next, { mode: 0o700 });
       } catch (mkdirErr) {
         if ((mkdirErr as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw mkdirErr;
+          throw toUiIoError(mkdirErr, 'create ui directory', { path: next });
         }
       }
-      stats = await lstat(next);
+      try {
+        stats = await lstat(next);
+      } catch (lstatErr) {
+        throw toUiIoError(lstatErr, 'stat ui directory', { path: next });
+      }
     }
     if (stats.isSymbolicLink()) {
       throw new UiProtocolError(`${label} must not contain symlinks or junctions`, {
@@ -146,7 +155,7 @@ export async function assertSafeRegularFile(
     if (isEnoent(err)) {
       return { exists: false };
     }
-    throw err;
+    throw toUiIoError(err, 'stat ui record', { path: filePath });
   }
   if (stats.isSymbolicLink()) {
     throw unsafePathError(`${label} must not be a symlink`, filePath);
@@ -200,7 +209,7 @@ export async function pathExists(filePath: string): Promise<boolean> {
     if (isEnoent(err)) {
       return false;
     }
-    throw err;
+    throw toUiIoError(err, 'stat ui path', { path: filePath });
   }
 }
 
@@ -224,7 +233,7 @@ export async function readFileIfExists(
       if (isEnoent(err)) {
         return null;
       }
-      throw err;
+      throw toUiIoError(err, 'stat ui parent directory', { path: resolved.dirPath });
     }
     if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
       throw unsafePathError('Parent directory must not be a symlink', resolved.dirPath);
@@ -243,7 +252,8 @@ export async function readFileIfExists(
     if (code === 'ELOOP' || code === 'EMLINK' || code === 'EISDIR') {
       throw unsafePathError(`${label} must not be a symlink or directory`, resolved.filePath);
     }
-    throw err;
+    // Any other open failure is an unexpected filesystem error and fails closed.
+    throw toUiIoError(err, `open ${label}`, { path: resolved.filePath });
   }
   try {
     const stats = await handle.stat();
@@ -256,6 +266,11 @@ export async function readFileIfExists(
       });
     }
     return await handle.readFile({ encoding: 'utf8' });
+  } catch (err) {
+    if (err instanceof UiProtocolError) {
+      throw err;
+    }
+    throw toUiIoError(err, `read ${label}`, { path: resolved.filePath });
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -286,7 +301,7 @@ export async function removeFileIfExists(
     if (isEnoent(err)) {
       return false;
     }
-    throw err;
+    throw toUiIoError(err, 'remove ui record', { path: resolved.filePath });
   }
 }
 
@@ -323,30 +338,55 @@ export async function atomicWriteFile(
       }
     } catch (err) {
       if (!isEnoent(err)) {
-        throw err;
+        if (err instanceof UiProtocolError) {
+          throw err;
+        }
+        throw toUiIoError(err, 'stat parent directory', { path: resolved.dirPath });
       }
-      await mkdir(resolved.dirPath, { recursive: true });
+      await mkdir(resolved.dirPath, { recursive: true }).catch((mkdirErr: unknown) => {
+        throw toUiIoError(mkdirErr, 'create parent directory', { path: resolved.dirPath });
+      });
     }
   }
   await assertSafeRegularFile(resolved.filePath, { label });
-  const tmpPath = path.join(
-    resolved.dirPath,
-    buildAtomicTempFileName(resolved.filePath),
-  );
-  let handle;
-  try {
-    handle = await open(tmpPath, 'wx', 0o600);
-    await handle.writeFile(content, 'utf8');
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await rename(tmpPath, resolved.filePath);
-  } catch (err) {
-    if (handle) {
-      await handle.close().catch(() => undefined);
+  // A concurrent writer can take the temp file name before it is opened; only that
+  // race is retried, every other failure fails closed.
+  for (let attempt = 0; attempt < MAX_TEMP_NAME_ATTEMPTS; attempt += 1) {
+    const tmpPath = path.join(
+      resolved.dirPath,
+      buildAtomicTempFileName(resolved.filePath),
+    );
+    let handle;
+    let created = false;
+    try {
+      handle = await open(tmpPath, 'wx', 0o600);
+      created = true;
+      await handle.writeFile(content, 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      await rename(tmpPath, resolved.filePath);
+      break;
+    } catch (err) {
+      if (handle) {
+        await handle.close().catch(() => undefined);
+      }
+      // Only remove a temp file that this attempt actually created; a name collision
+      // belongs to another writer and must stay untouched.
+      if (created) {
+        await rm(tmpPath, { force: true }).catch(() => undefined);
+      }
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
+        // The target may be a symlink that appeared since it was checked.
+        throw unsafePathError(`${label} must not be a symlink`, resolved.filePath);
+      }
+      if (!created && code === 'EEXIST' && attempt < MAX_TEMP_NAME_ATTEMPTS - 1) {
+        continue;
+      }
+      // Everything else fails closed as an explicit io error instead of a raw node error.
+      throw toUiIoError(err, `atomic write ${label}`, { path: resolved.filePath });
     }
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw err;
   }
   try {
     const dirHandle = await open(resolved.dirPath, 'r');
