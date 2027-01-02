@@ -605,3 +605,133 @@ describe('Code containers that cannot impersonate document structure', () => {
     }
   });
 });
+
+describe('Fence closing markers respect relative indentation and containers', () => {
+  const OUT_OF_SCOPE_BLOCK = '## Out of Scope\n\n- Scheduled exports.\n';
+
+  function validateReplacement(lines: string[]) {
+    return validateSpecDraft(
+      VALID_SPEC.replace(OUT_OF_SCOPE_BLOCK, `${lines.join('\n')}\n`),
+    );
+  }
+
+  function expectOutOfScope(
+    result: ReturnType<typeof validateSpecDraft>,
+    expected: string[] | null,
+  ): void {
+    if (expected === null) {
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.issues.map((issue) => issue.code)).toEqual(['MISSING_OUT_OF_SCOPE']);
+      }
+    } else {
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.spec.outOfScope).toEqual(expected);
+      }
+    }
+  }
+
+  it('rejects the four-line list-item example with a four-column relative fence closer', () => {
+    const result = validateReplacement([
+      '## Out of Scope',
+      '',
+      '- ```text',
+      '      ```',
+      '  - Example only.',
+      '  ```',
+    ]);
+    expectOutOfScope(result, null);
+  });
+
+  it('keeps the four-line list-item example out of the validated scope list', () => {
+    const result = validateReplacement([
+      '## Out of Scope',
+      '',
+      '- ```text',
+      '      ```',
+      '  - Example only.',
+      '  ```',
+      '',
+      '- Scheduled exports.',
+    ]);
+    expectOutOfScope(result, ['Scheduled exports.']);
+  });
+
+  it('closes a plain fence only when indented at most three spaces', () => {
+    for (const { closer, expected } of [
+      { closer: '   ```', expected: ['Scheduled exports.'] },
+      { closer: '    ```', expected: null },
+    ]) {
+      expectOutOfScope(
+        validateReplacement([
+          '## Out of Scope',
+          '',
+          '```text',
+          '- Example only.',
+          closer,
+          '- Scheduled exports.',
+        ]),
+        expected,
+      );
+    }
+  });
+
+  it('closes a list-item fence relative to the innermost list content column', () => {
+    for (const { closer, expected } of [
+      { closer: '     ```', expected: ['Scheduled exports.'] },
+      { closer: '      ```', expected: null },
+    ]) {
+      expectOutOfScope(
+        validateReplacement([
+          '## Out of Scope',
+          '',
+          '- ```text',
+          '  - Example only.',
+          closer,
+          '- Scheduled exports.',
+        ]),
+        expected,
+      );
+    }
+  });
+
+  it('closes a nested list-item fence relative to the innermost list item', () => {
+    for (const { closer, expected } of [
+      { closer: '       ```', expected: ['Outer item', 'Scheduled exports.'] },
+      { closer: '        ```', expected: ['Outer item'] },
+    ]) {
+      expectOutOfScope(
+        validateReplacement([
+          '## Out of Scope',
+          '',
+          '- Outer item',
+          '  - ```text',
+          '    - Example only.',
+          closer,
+          '- Scheduled exports.',
+        ]),
+        expected,
+      );
+    }
+  });
+
+  it('closes a quoted fence relative to its quote container', () => {
+    for (const { closer, expected } of [
+      { closer: '>    ```', expected: ['Scheduled exports.'] },
+      { closer: '>     ```', expected: null },
+    ]) {
+      expectOutOfScope(
+        validateReplacement([
+          '## Out of Scope',
+          '',
+          '> ```text',
+          '> - Example only.',
+          closer,
+          '- Scheduled exports.',
+        ]),
+        expected,
+      );
+    }
+  });
+});

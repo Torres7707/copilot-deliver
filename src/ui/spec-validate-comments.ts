@@ -2,15 +2,14 @@ const FENCE_MARKER_SOURCE = '`{3,}|~{3,}';
 const LIST_MARKER_SOURCE = '(?:[-*+]|\\d{1,9}[.)])';
 /** A fence marker may follow blockquote markers, list markers, and up to three spaces. */
 const FENCE_MARKER_PATTERN = new RegExp(`^[ \\t]{0,3}(${FENCE_MARKER_SOURCE})`);
-/** A closing fence marker stands alone, optionally behind blockquote markers. */
-const FENCE_CLOSER_PATTERN = new RegExp(
-  `^(?:[ \\t]*>[ \\t]*)*[ \\t]*(${FENCE_MARKER_SOURCE})[ \\t]*$`,
-);
+/** A closing fence marker stands alone after its containers. */
+const FENCE_CLOSER_PATTERN = new RegExp(`^(${FENCE_MARKER_SOURCE})[ \\t]*$`);
 const LIST_MARKER_PATTERN = new RegExp(`^(${LIST_MARKER_SOURCE})([ \\t]+)`);
-const QUOTE_PREFIX_PATTERN = /^(?:[ \t]*>[ \t]*)*/;
+const QUOTE_PREFIX_PATTERN = /^(?:[ \t]*>[ \t]?)*/;
 const LEADING_WHITESPACE_PATTERN = /^[ \t]*/;
 const HEADING_START_PATTERN = /^#{1,6}\s+\S/;
 const INDENTED_CODE_INDENT = 4;
+const FENCE_CLOSER_MAX_INDENT = 3;
 
 const STRUCTURAL_LINE_PATTERNS: readonly RegExp[] = [
   /^#{1,6}\s+\S/,
@@ -120,8 +119,17 @@ function scanVisible(line: string): { text: string; mode: ScanMode } {
 
 function scanLine(line: string, state: ScanState): MarkdownLine {
   if (state.mode === 'fence') {
-    const closer = FENCE_CLOSER_PATTERN.exec(line);
-    if (closer && matchesFence(closer[1] ?? '', state.fence)) {
+    const containers = parseContainers(line);
+    const closer = FENCE_CLOSER_PATTERN.exec(containers.content);
+    const relativeIndent = containers.indent - listBaseIndent(state.listStack);
+    if (
+      closer &&
+      containers.listMarker === null &&
+      containers.quoteDepth === state.quoteDepth &&
+      relativeIndent >= 0 &&
+      relativeIndent <= FENCE_CLOSER_MAX_INDENT &&
+      matchesFence(closer[1] ?? '', state.fence)
+    ) {
       state.mode = 'visible';
       state.fence = '';
     }
