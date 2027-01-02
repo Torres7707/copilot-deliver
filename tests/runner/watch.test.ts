@@ -494,6 +494,59 @@ describe('headless runner model validation (watch and edge cases)', () => {
     ).rejects.toThrow(/runner\.verifierModel/);
   });
 
+  it('skips a UI-locked worktree without dispatching or writing a Runner stop signal', async () => {
+    const { repoRoot, initialSha } = await createTempRepo();
+    await writeFile(
+      path.join(repoRoot, 'docs/specs/locked-spec.md'),
+      '# Locked Spec\n\n- AC-1: Must not be dispatched while UI lock is active\n',
+      'utf8',
+    );
+    await git.addAllAndCommit(repoRoot, 'add locked spec');
+    const gitDir = (await commandRunner.run('git', ['rev-parse', '--absolute-git-dir'], { cwd: repoRoot })).stdout.trim();
+    const lockDir = path.join(path.resolve(gitDir), 'copilot-deliver', 'ui-v1');
+    await mkdir(lockDir, { recursive: true });
+    await writeFile(
+      path.join(lockDir, 'worktree.lock'),
+      JSON.stringify({
+        version: 1,
+        worktreeKey: 'w-0123456789abcdef',
+        host: os.hostname(),
+        pid: process.pid,
+        instance: 'ui-test-lock',
+        lease: {
+          acquiredAt: new Date().toISOString(),
+          renewedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          ttlMs: 60_000,
+        },
+      }),
+      'utf8',
+    );
+
+    const driver = new MockCopilotDriver({
+      handler: () => ({
+        stdout: JSON.stringify({ status: 'clear', summary: 'Clear' }),
+      }),
+    });
+    const result = await runWatch({
+      cwd: repoRoot,
+      once: true,
+      copilotDriver: driver,
+      git,
+      github: new MockGitHubClient({ authenticated: true }),
+      runtime: new LocalWorktreeRuntime(git),
+      commandRunner,
+      runVerifyFn: async (opts) => passingVerify(opts.cwd ?? repoRoot),
+      runAuditFn: async () => passingAudit(),
+      runEvidenceFn: async (opts) => passingEvidence(opts.specPath, initialSha),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.processed).toHaveLength(0);
+    await expect(
+      import('node:fs/promises').then((m) => m.access(path.join(repoRoot, '.copilot-deliver/signals'))),
+    ).rejects.toThrow();
+  });
+
   it('fails a watch cycle without models even when the queue is empty', async () => {
     const { repoRoot } = await createTempRepo();
     await writeFile(
