@@ -153,6 +153,8 @@ export interface HandoffOptions {
   platformDenial?: PlatformDenial;
   sameChat?: boolean;
   env?: Record<string, string | undefined>;
+  /** Optional local model catalog; when supplied, aliases must resolve to one concrete entry. */
+  availableModels?: readonly string[];
 }
 
 export interface ResolveHandoffPrefsOptions {
