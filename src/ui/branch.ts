@@ -139,7 +139,13 @@ async function runLocked(input: BindingInput): Promise<EnsureUiDeliveryBranchRes
   return {
     state: committed.state,
     scope: commitScope,
-    envelope: bindingEnvelope(committed.state, scope, committed.state.rev, target, options.opId),
+    envelope: bindingEnvelope(
+      committed.state,
+      { ...scope, scope: commitScope },
+      committed.state.rev,
+      target,
+      options.opId,
+    ),
     branchRef: target.branchRef,
     sourceRef: target.sourceRef,
     startHead: target.startHead,

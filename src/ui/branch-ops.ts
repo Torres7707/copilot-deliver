@@ -260,7 +260,13 @@ export async function replayResult(
     startHead: binding.startHead ?? '',
     created: kind === 'recovered',
   };
-  const envelope = bindingEnvelope(observedState, input.scope, rev, target, opId);
+  const envelope = bindingEnvelope(
+    observedState,
+    { ...input.scope, scope: input.opScopeId },
+    rev,
+    target,
+    opId,
+  );
   return {
     state: observedState,
     scope: input.opScopeId,

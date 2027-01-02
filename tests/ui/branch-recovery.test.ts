@@ -2,6 +2,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureUiDeliveryBranch, type EnsureUiDeliveryBranchResult } from '../../src/ui/branch.js';
+import { replayResult } from '../../src/ui/branch-ops.js';
 import { runUiNext } from '../../src/ui/next.js';
 import { resolveWorktreeScope, type WorktreeScope } from '../../src/ui/scope.js';
 import { sha256Hex } from '../../src/ui/resolve.js';
@@ -23,6 +24,7 @@ import {
   makeApprovalResolver,
   makeUiRepo,
   readyPreflight,
+  runner,
   seedRun,
   trustedCandidate,
   writeSpec,
@@ -218,6 +220,7 @@ describe('T06 crash recovery - pre-checkout vs post-checkout', () => {
       resolveApproval: approval.resolveApproval,
     });
     expect(result.created).toBe(true);
+    expect(result.envelope.scope).toBe(result.scope);
     expect(result.state.branchBinding?.opId).toBe(opId);
     expect(result.state.branchBinding?.consumed).toBe(true);
     expect(await git(repo.root, ['symbolic-ref', '-q', 'HEAD'])).toBe('refs/heads/deliver/order-export');
@@ -274,6 +277,7 @@ describe('T06 crash recovery - pre-checkout vs post-checkout', () => {
     const branchScope = await resolveWorktreeScope({ cwd: repo.root });
     expect(branchScope.branchRef).toBe('refs/heads/deliver/order-export');
     expect(recovered.scope).toBe(branchScope.scope);
+    expect(recovered.envelope.scope).toBe(recovered.scope);
     const completed = await uiOpRecord({
       root: repo.root,
       scope: branchScope.scope,
@@ -310,6 +314,7 @@ describe('T06 crash recovery - pre-checkout vs post-checkout', () => {
       resolveApproval: approval.resolveApproval,
     });
     expect(replayed.replayed).toBe(true);
+    expect(replayed.envelope.scope).toBe(replayed.scope);
     expect(replayed.branchRef).toBe('refs/heads/deliver/order-export');
     expect(replayed.state.branchBinding?.opId).toBe(opId);
     expect(replayed.state.rev).toBe(recovered.state.rev);
@@ -528,5 +533,55 @@ describe('T06 locked policy/anchor/digest validation before replay', () => {
     });
     expect(stale?.phase).toBe('stale');
     expect(JSON.stringify(stale?.invalidation)).toContain('branch binding drift');
+  });
+});
+
+describe('T06 replay envelope scope alignment', () => {
+  it('reports the op scope key on the replayed envelope', async () => {
+    const fixture = await makeBranchFixture();
+    const { repo, run, approval, head } = fixture;
+    const recordedScope = 's-1111111111111111';
+    const currentScope = { ...repo.scope, scope: 's-2222222222222222' };
+    await seedRun(repo.root, recordedScope, {
+      runId: run.runId,
+      phase: 'stage1',
+      stage: 'stage-1-contract-tests',
+      branchBinding: {
+        branchRef: 'refs/heads/deliver/order-export',
+        sourceRef: 'refs/heads/main',
+        targetRef: 'refs/heads/deliver/order-export',
+        startHead: head,
+        opId: 'op-replay-scope',
+        boundAt: '2027-01-01T00:00:00.000Z',
+        consumed: true,
+        consumedAt: '2027-01-01T00:00:00.000Z',
+      },
+    });
+    const result = await replayResult(
+      {
+        runner,
+        root: repo.root,
+        stateDir: STATE_DIR,
+        scope: currentScope,
+        opScopeId: recordedScope,
+        foundBranchRef: 'refs/heads/main',
+        run,
+        options: {
+          cwd: repo.root,
+          stateDir: STATE_DIR,
+          runId: run.runId,
+          expectedRev: run.rev,
+          opId: 'op-replay-scope',
+          inputHash: opInput('prepare_tests', run.runId, run.rev),
+          resolveApproval: approval.resolveApproval,
+        },
+        branchPrefix: 'deliver/',
+      },
+      'replay',
+      'op-replay-scope',
+      run.rev + 1,
+    );
+    expect(result.scope).toBe(recordedScope);
+    expect(result.envelope.scope).toBe(result.scope);
   });
 });

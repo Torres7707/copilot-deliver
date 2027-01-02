@@ -297,6 +297,14 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
       branchRef: resolved.scope.branchRef,
     });
     const allRunsForKey = generationEntries.flatMap((entry) => entry.runs);
+    const activeRuns = allRunsForKey.filter((r) => isActiveUiRun(r));
+    if (activeRuns.length > 0) {
+      throw new UiProtocolError('Concurrent active unfinished run detected inside lock', {
+        reasonCode: 'ACTIVE_RUN',
+        exitCode: 2,
+        details: { runIds: activeRuns.map((r) => r.runId) },
+      });
+    }
     const existingStale = allRunsForKey.find((run) => run.phase === 'stale');
     if (existingStale && !options.redeliver) {
       throw new UiProtocolError(
@@ -334,11 +342,27 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
       // Policy failure prevents new run creation.
       throw err;
     }
+    const stillAvailable = approval.candidates.find(
+      (c) =>
+        c.specPath === resolved.candidate.specPath &&
+        c.specDigest === resolved.candidate.specDigest &&
+        c.origin === resolved.candidate.origin,
+    );
+    if (!stillAvailable) {
+      throw new UiProtocolError(
+        `Candidate no longer available after policy re-validation: ${resolved.candidate.specPath}`,
+        {
+          reasonCode: 'NO_CANDIDATE',
+          exitCode: 2,
+          details: { specPath: resolved.candidate.specPath, availableCount: approval.candidates.length },
+        },
+      );
+    }
     // Create a new scope with incremented generation
     const newScope = scopeForGeneration(resolved.scope, nextGeneration);
     const freshRun = await createRunFromCandidate(
       newScope,
-      resolved.candidate,
+      stillAvailable,
       approval,
       { stateDir, now: options.now },
     );
