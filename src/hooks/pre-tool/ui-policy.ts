@@ -117,6 +117,10 @@ const DANGEROUS_WRAPPERS: ReadonlySet<string> = new Set([
   'timeout',
   'nice',
   'nohup',
+  'command',
+  'exec',
+  'time',
+  'builtin',
 ]);
 
 const UI_ROUTE_MARKER =
@@ -259,20 +263,26 @@ async function isSafePreparedRedirectTarget(
   return { ok: true };
 }
 
-function normalizedCommandTokens(segment: ParsedShellSegment): string[] {
-  const rawValues = segment.tokens.map((tok) => tok.value);
-  const split = splitLeadingEnvAssignments(rawValues);
-  const unwrapped = unwrapDangerWrappers(split.rest);
-  return stripPipelinePrefixKeywords(unwrapped.tokens);
+interface NormalizedUiSegment {
+  tokens: string[];
+  /** Description of a stripped env assignment or wrapper prefix, or null for a direct command. */
+  prefix: string | null;
 }
 
-function hasDangerousWrapperInRaw(tokens: readonly string[]): string | null {
-  const raw = tokens[0];
-  if (!raw) {
-    return null;
+function normalizeUiSegment(segment: ParsedShellSegment): NormalizedUiSegment {
+  const rawValues = segment.tokens.map((tok) => tok.value);
+  const envSplit = splitLeadingEnvAssignments(rawValues);
+  const unwrapped = unwrapDangerWrappers(envSplit.rest);
+  const tokens = stripPipelinePrefixKeywords(unwrapped.tokens);
+  let prefix: string | null = null;
+  if (envSplit.rest.length < rawValues.length || envSplit.hasDangerousEnvVar) {
+    prefix = 'leading environment assignment';
+  } else if (unwrapped.tokens.length < envSplit.rest.length) {
+    prefix = `shell wrapper "${extractCommandBasename(envSplit.rest[0] ?? '')}"`;
+  } else if (tokens.length < unwrapped.tokens.length) {
+    prefix = `shell prefix "${extractCommandBasename(unwrapped.tokens[0] ?? '')}"`;
   }
-  const base = extractCommandBasename(raw);
-  return DANGEROUS_WRAPPERS.has(base) ? base : null;
+  return { tokens, prefix };
 }
 
 async function resolveRouteContext(cwd: string): Promise<UiPolicyRouteContext> {
@@ -308,12 +318,36 @@ export async function evaluateUiPolicyRoute(
     return reject('empty ui command');
   }
 
+  const parsedSegments = segments.map((segment) => {
+    const normalized = normalizeUiSegment(segment);
+    const rawBase = extractCommandBasename(segment.tokens[0]?.value ?? '');
+    return {
+      segment,
+      tokens: normalized.tokens,
+      prefix: normalized.prefix,
+      rawBase,
+      invocation: parseUiInvocation(normalized.tokens),
+    };
+  });
+
+  // Scan every parsed segment before deciding this is not the ui route: a ui invocation hidden
+  // after `&&`, `|`, `;`, a subshell, an env assignment, or a wrapper must never fall back to
+  // the legacy evaluator. Shell wrappers stay route-triggering even when the payload is only a
+  // quoted string, because legacy evaluation cannot be trusted to catch them everywhere.
+  const hasUiRouteTrigger = parsedSegments.some(
+    (entry) => entry.invocation !== null || DANGEROUS_WRAPPERS.has(entry.rawBase),
+  );
+  if (!hasUiRouteTrigger) {
+    return notUi();
+  }
+
   let hasUiSegment = false;
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index];
-    if (!segment) {
+  for (let index = 0; index < parsedSegments.length; index += 1) {
+    const entry = parsedSegments[index];
+    if (!entry) {
       continue;
     }
+    const { segment } = entry;
     if (segment.hasUnclosedQuote) {
       return reject('unclosed quote or substitution');
     }
@@ -327,25 +361,22 @@ export async function evaluateUiPolicyRoute(
       return reject('chained shell commands are forbidden; run exactly one ui command');
     }
 
-    const tokens = normalizedCommandTokens(segment);
+    const { tokens } = entry;
     if (tokens.length === 0) {
       return reject('empty ui segment');
     }
-    const rawFirst = segment.tokens[0]?.value ?? '';
-    const rawBase = extractCommandBasename(rawFirst);
-    if (DANGEROUS_WRAPPERS.has(rawBase)) {
-      return reject(`dangerous shell wrapper "${rawBase}" is not allowed in the narrow ui route`);
+    if (DANGEROUS_WRAPPERS.has(entry.rawBase)) {
+      return reject(`dangerous shell wrapper "${entry.rawBase}" is not allowed in the narrow ui route`);
+    }
+    if (entry.prefix !== null) {
+      return reject(`${entry.prefix} is not allowed in the narrow ui route`);
     }
     const unsafeToken = hasUnsafeUiToken(tokens);
     if (unsafeToken) {
       return reject(unsafeToken);
     }
-    const dangerWrapper = hasDangerousWrapperInRaw(tokens);
-    if (dangerWrapper && dangerWrapper !== extractCommandBasename(tokens[0] ?? '')) {
-      return reject(`dangerous shell wrapper "${dangerWrapper}" is not allowed in the narrow ui route`);
-    }
 
-    const invocation = parseUiInvocation(segment.tokens.map((tok) => tok.value));
+    const invocation = entry.invocation;
     if (invocation === null) {
       if (hasUiSegment) {
         return reject('secondary non-ui shell command is not allowed in the narrow ui route');
@@ -353,7 +384,7 @@ export async function evaluateUiPolicyRoute(
       if (index > 0) {
         return reject('commands before a ui command are forbidden; run exactly one ui command');
       }
-      return notUi();
+      return reject('compound shell command invoking copilot-deliver ui is forbidden; run exactly one ui command');
     }
     if (invocation.action === null) {
       return reject(
@@ -364,7 +395,7 @@ export async function evaluateUiPolicyRoute(
     if (segment.separatorAfter !== null && segment.separatorAfter !== '\n') {
       return reject('chained shell commands are forbidden; run exactly one ui command');
     }
-    if (index !== segments.length - 1) {
+    if (index !== parsedSegments.length - 1) {
       return reject('commands after a ui command are forbidden; run exactly one ui command');
     }
 

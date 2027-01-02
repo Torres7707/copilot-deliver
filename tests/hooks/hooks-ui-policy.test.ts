@@ -591,6 +591,40 @@ describe('T11 hook payload compatibility and explicit no-decision', () => {
   });
 });
 
+describe('T11 ui route bypass regressions', () => {
+  it('denies compound, piped, wrapped, and env-prefixed ui invocations fail-closed', async () => {
+    const repo = await makeRepo();
+    const bypasses = [
+      'echo hi && copilot-deliver ui next --approved --json',
+      'cat foo.txt | copilot-deliver ui step --run r1 --rev 1 --action finalize --op o1 --approved --verdict pass',
+      'command copilot-deliver ui approve --json',
+      'FOO=1 copilot-deliver ui next --approved --json',
+      'exec copilot-deliver ui next --json',
+      'time copilot-deliver ui next --json',
+      'echo ok; copilot-deliver ui next --json',
+      // Wrapped/prefixed forms with otherwise legitimate flags must still fail closed.
+      'FOO=1 copilot-deliver ui next --json',
+      'env FOO=1 copilot-deliver ui next --json',
+      'builtin copilot-deliver ui next --json',
+      'sudo copilot-deliver ui next --json',
+      'nohup copilot-deliver ui next --json',
+      'nice copilot-deliver ui next --json',
+      'sh -c "copilot-deliver ui next --json"',
+      'bash -c "copilot-deliver ui next --json"',
+      '(copilot-deliver ui next --json)',
+    ];
+    for (const command of bypasses) {
+      const route = await evaluateUiPolicyRoute({ cwd: repo, command });
+      expect(route.kind, `expected route deny for: ${command}`).toBe('deny');
+      expect(route.decision, `expected route deny decision for: ${command}`).toBe('deny');
+      expect(route.result?.exitCode, `expected route exit 2 for: ${command}`).toBe(2);
+      const res = await runHookPreTool({ cwd: repo, tool: 'bash', command });
+      expect(res.decision, `expected hook deny for: ${command} (${res.reason})`).toBe('deny');
+      expect(res.exitCode, `expected hook exit 2 for: ${command}`).toBe(2);
+    }
+  });
+});
+
 describe('T11 Stop hook isolation', () => {
   it('keeps the legacy Runner stop payload on the legacy path', async () => {
     const repo = await makeRepo();
