@@ -14,6 +14,7 @@ import {
   WEAKENED_CSV_TEST,
   writeRepoFile,
 } from './stage1-helpers.js';
+import type { RedCaseObservation } from '../../src/ui/red.js';
 import { readStage1SliceRecord } from '../../src/ui/slices.js';
 import { loadUiRunState } from '../../src/ui/store.js';
 import type { Stage1Fixture } from './stage1-helpers.js';
@@ -36,6 +37,52 @@ function ctxOf(f: Stage1Fixture) {
 }
 
 const CSV_TEST = 'tests/csv.test.mjs';
+const UI_TEST = 'tests/ui/ac1.spec.mjs';
+
+function uiCase(
+  project: string,
+  viewport: string | undefined,
+  status: 'passed' | 'failed',
+  overrides: Partial<RedCaseObservation> = {},
+): RedCaseObservation {
+  return {
+    acId: 'AC-1',
+    mode: 'ui',
+    file: UI_TEST,
+    caseName: `AC-1 summary bar ${project}`,
+    testId: `e2e-${project}`,
+    projectName: project,
+    ...(viewport !== undefined ? { viewport } : {}),
+    state: 'loaded',
+    status,
+    failures:
+      status === 'failed'
+        ? [{ message: 'Expected: 3 Received: 0', location: { file: UI_TEST, line: 3, column: 5 }, expected: '3', actual: '0' }]
+        : [],
+    ...overrides,
+  };
+}
+
+async function recordDualViewportRed() {
+  const f = await createStage1Fixture();
+  const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, ctxOf(f));
+  await writeRepoFile(f.root, UI_TEST, "import test from 'node:test';\n");
+  const recorded = await applyRecordRed(
+    prepared.state,
+    { cases: [{ acId: 'AC-1', testFile: UI_TEST, caseName: 'AC-1 summary bar', expectedFailure: 'summary count' }] },
+    {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 1,
+        cases: [uiCase('desktop', '1440x900', 'failed'), uiCase('mobile', '390x844', 'failed')],
+      }),
+    },
+  );
+  expect(recorded.phase).toBe('stage2');
+  const record = readStage1SliceRecord(recorded.state.receiptRefs);
+  expect(record?.bindings).toHaveLength(2);
+  return { f, state: recorded.state };
+}
 
 describe('T09 Stage 1 orchestration (real git + node:test)', () => {
   it('rejects prepare_tests before a persisted stage0_clear receipt', async () => {
@@ -353,6 +400,86 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     expect(reentered.phase).toBe('stage1');
     expect(reentered.nextAction).toBe('record_red');
     expect(reentered.facts.status).toBe('tests_prepared');
+  });
+
+  it('requires every bound viewport to pass for a dual-viewport AC', async () => {
+    const { f, state } = await recordDualViewportRed();
+    const result = await applyImplementSlice(state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 0,
+        cases: [uiCase('desktop', '1440x900', 'passed'), uiCase('mobile', '390x844', 'passed')],
+      }),
+    });
+    expect(result.phase).toBe('stage2');
+    expect(result.facts).toMatchObject({ status: 'slice_implemented', allGreen: true });
+  });
+
+  it('rejects a dual-viewport AC when one bound viewport fails', async () => {
+    const { f, state } = await recordDualViewportRed();
+    const result = await applyImplementSlice(state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 0,
+        cases: [uiCase('desktop', '1440x900', 'passed'), uiCase('mobile', '390x844', 'failed')],
+      }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_CASE_NOT_PASSED', acId: 'AC-1' });
+  });
+
+  it('rejects a green observation whose passing case is not the bound case or file', async () => {
+    const { f, state } = await recordDualViewportRed();
+    const result = await applyImplementSlice(state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 0,
+        cases: [
+          uiCase('desktop', '1440x900', 'passed', {
+            file: 'tests/ui/other.spec.mjs',
+            caseName: 'AC-1 other summary',
+            testId: 'e2e-other',
+          }),
+        ],
+      }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_CASE_MISMATCH', acId: 'AC-1' });
+  });
+
+  it('does not let a viewport-less passed case mask a mismatched viewport binding', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, ctxOf(f));
+    await writeRepoFile(f.root, UI_TEST, "import test from 'node:test';\n");
+    const caseName = 'AC-1 summary bar';
+    const redCase = { acId: 'AC-1', mode: 'ui' as const, file: UI_TEST, caseName, testId: 'e2e-shared', state: 'loaded', status: 'failed' as const, failures: [{ message: 'Expected: 3 Received: 0', location: { file: UI_TEST, line: 3 }, expected: '3', actual: '0' }] };
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-1', testFile: UI_TEST, caseName, expectedFailure: 'summary count' }] },
+      {
+        ...ctxOf(f),
+        runTests: async () => ({
+          commandExitCode: 1,
+          cases: [
+            { ...redCase, projectName: 'desktop', viewport: '1440x900' },
+            { ...redCase, projectName: 'mobile', viewport: '390x844' },
+          ],
+        }),
+      },
+    );
+    expect(recorded.phase).toBe('stage2');
+    const result = await applyImplementSlice(recorded.state, {}, {
+      ...ctxOf(f),
+      runTests: async () => ({
+        commandExitCode: 0,
+        cases: [
+          { ...redCase, status: 'passed', failures: [], projectName: 'desktop' },
+          { ...redCase, status: 'passed', failures: [], projectName: 'mobile', viewport: '390x844' },
+        ],
+      }),
+    });
+    expect(result.phase).toBe('repair');
+    expect(result.facts).toMatchObject({ status: 'GREEN_CASE_MISMATCH', acId: 'AC-1' });
   });
 
   it('replays red on baseline when a shared test helper changes, not only the bound test', async () => {

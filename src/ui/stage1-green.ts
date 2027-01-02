@@ -5,7 +5,7 @@ import { evaluateRedObservation, type RedCaseObservation } from './red.js';
 import { materializeBaselineTree } from './stage1-snapshot.js';
 import { defaultStage1Runner, type Stage1EvidenceMode } from './stage1-runner.js';
 import type { Stage1Context, Stage1TestRunner } from './stage1-shared.js';
-import type { Stage1SliceRecord } from './slices.js';
+import type { Stage1BindingEntry, Stage1SliceRecord } from './slices.js';
 import type { UiRunState } from './store-run.js';
 
 export interface Stage1SuiteContext {
@@ -30,6 +30,40 @@ export interface GreenVerification {
 
 function normalizeCaseFile(file: string): string {
   return file.replace(/^\.?\/+/, '').replaceAll('\\', '/');
+}
+
+function matchesBinding(
+  item: RedCaseObservation,
+  binding: Stage1BindingEntry,
+  matches: readonly RedCaseObservation[],
+): boolean {
+  const file = normalizeCaseFile(item.file);
+  const testFile = normalizeCaseFile(binding.testFile);
+  const shortTestFile = normalizeCaseFile(binding.testFile.replace(/^tests\//, ''));
+  const sameFile = file === testFile || file === shortTestFile;
+  const sameCase =
+    item.caseName === binding.caseName ||
+    (item.testId !== undefined && item.testId === binding.testId);
+  const sameProject =
+    binding.projectName === undefined ||
+    item.projectName === undefined ||
+    item.projectName === binding.projectName;
+  const explicitViewport =
+    binding.viewport !== undefined &&
+    matches.some(
+      (candidate) =>
+        candidate.viewport !== undefined &&
+        (normalizeCaseFile(candidate.file) === testFile ||
+          normalizeCaseFile(candidate.file) === shortTestFile) &&
+        (candidate.caseName === binding.caseName ||
+          (candidate.testId !== undefined && candidate.testId === binding.testId)),
+    );
+  const sameViewport = explicitViewport
+    ? item.viewport === binding.viewport
+    : binding.viewport === undefined ||
+      item.viewport === undefined ||
+      item.viewport === binding.viewport;
+  return sameFile && sameCase && sameViewport && sameProject;
 }
 
 async function runSuite(
@@ -91,27 +125,21 @@ export async function verifySliceGreen(
         acId: binding.acId,
       };
     }
-    const passed = matches.find((item) => item.status === 'passed');
-    if (passed === undefined) {
+    const boundMatches = matches.filter((item) => matchesBinding(item, binding, matches));
+    if (boundMatches.length === 0) {
       return {
         ok: false,
-        status: 'GREEN_CASE_NOT_PASSED',
+        status: 'GREEN_CASE_MISMATCH',
         exitCode: observation.commandExitCode,
         cases: observation.cases,
         commands: observation.commands,
         acId: binding.acId,
       };
     }
-    const sameFile =
-      normalizeCaseFile(passed.file) === normalizeCaseFile(binding.testFile) ||
-      normalizeCaseFile(passed.file) === normalizeCaseFile(binding.testFile.replace(/^tests\//, ''));
-    const sameCase =
-      passed.caseName === binding.caseName ||
-      (passed.testId !== undefined && passed.testId === binding.testId);
-    if (!sameFile || !sameCase) {
+    if (!boundMatches.every((item) => item.status === 'passed')) {
       return {
         ok: false,
-        status: 'GREEN_CASE_MISMATCH',
+        status: 'GREEN_CASE_NOT_PASSED',
         exitCode: observation.commandExitCode,
         cases: observation.cases,
         commands: observation.commands,
