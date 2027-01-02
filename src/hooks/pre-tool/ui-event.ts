@@ -110,4 +110,3 @@ export function isUiPolicyEmptyPayload(payload: unknown): boolean {
   }
   return true;
 }
-
