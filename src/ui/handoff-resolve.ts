@@ -180,7 +180,11 @@ function evaluatePreference(
       continue;
     }
     const canonical = entry.trim();
-    if (canonical.length === 0) {
+    if (
+      canonical.length === 0 ||
+      !isConcreteModelName(canonical) ||
+      isCompoundModelName(canonical)
+    ) {
       continue;
     }
     const entryNorm = normalizeModelIdentity(canonical);
@@ -188,7 +192,7 @@ function evaluatePreference(
       catalog.set(entryNorm, canonical);
     }
   }
-  if (catalog.size > 0) {
+  if (options.availableModels !== undefined) {
     const matches = [...catalog.entries()].filter(
       ([entryNorm]) =>
         entryNorm === normalized || (entryNorm.split('/').at(-1) ?? '') === normalized,

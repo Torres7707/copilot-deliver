@@ -279,6 +279,30 @@ describe('T14 handoff: omitted, ambiguous, dynamic and same model never produce 
     expect(result.fallback).toBeNull();
   });
 
+  it('fails closed for an explicitly empty availableModels catalog', async () => {
+    const result = await resolveHandoff(
+      sealedInput(),
+      prefsWith('Vendor-B/Model-2'),
+      { availableModels: [] },
+    );
+    expect(result.cardParams).toBeNull();
+    expect(result.fallback).toBeNull();
+    expect(result.reasonCode).toBe('MODEL_OMITTED');
+    expect(result.nativeCard.status).toBe('omitted_model');
+  });
+
+  it('fails closed when every availableModels entry is blank or non-concrete', async () => {
+    const result = await resolveHandoff(
+      sealedInput(),
+      prefsWith('Vendor-B/Model-2'),
+      { availableModels: ['   ', 'Auto'] },
+    );
+    expect(result.cardParams).toBeNull();
+    expect(result.fallback).toBeNull();
+    expect(result.reasonCode).toBe('MODEL_OMITTED');
+    expect(result.nativeCard.status).toBe('omitted_model');
+  });
+
   it('rejects ambiguous alias preferences instead of guessing', async () => {
     const prefs = {
       version: 1,
