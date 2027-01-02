@@ -480,3 +480,67 @@ describe('Markdown visibility state machine and Unicode text', () => {
     expect(codes).toContain('MISSING_OUT_OF_SCOPE');
   });
 });
+
+describe('Out-of-scope structural list items versus fenced examples', () => {
+  const OUT_OF_SCOPE_BLOCK = '## Out of Scope\n\n- Scheduled exports.\n';
+
+  it('rejects an out-of-scope section whose only list item sits inside a code fence', () => {
+    const fencedItem = VALID_SPEC.replace(
+      OUT_OF_SCOPE_BLOCK,
+      '## Out of Scope\n\n```markdown\n- Scheduled exports.\n```\n',
+    );
+    const codes = issueCodes(fencedItem);
+    expect(codes).toContain('MISSING_OUT_OF_SCOPE');
+    expect(codes).not.toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('rejects fenced out-of-scope items for tilde fences and numbered lists', () => {
+    for (const fenced of [
+      '## Out of Scope\n\n~~~\n- Scheduled exports.\n~~~\n',
+      '## Out of Scope\n\n```\n1. Scheduled exports.\n```\n',
+    ]) {
+      expect(issueCodes(VALID_SPEC.replace(OUT_OF_SCOPE_BLOCK, fenced))).toContain(
+        'MISSING_OUT_OF_SCOPE',
+      );
+    }
+  });
+
+  it('keeps a visible out-of-scope list item valid while ignoring a fenced one', () => {
+    const mixed = VALID_SPEC.replace(
+      OUT_OF_SCOPE_BLOCK,
+      '## Out of Scope\n\n```markdown\n- Fenced non-goal.\n```\n\n- Scheduled exports.\n',
+    );
+    const result = validateSpecDraft(mixed);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.outOfScope).toEqual(['Scheduled exports.']);
+    }
+  });
+
+  it('does not leak fenced out-of-scope items into the validated scope list', () => {
+    const fencedOnly = VALID_SPEC.replace(
+      OUT_OF_SCOPE_BLOCK,
+      '## Out of Scope\n\n```markdown\n- Scheduled exports.\n```\n',
+    );
+    const result = validateSpecDraft(fencedOnly);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.map((issue) => issue.code)).toEqual(['MISSING_OUT_OF_SCOPE']);
+    }
+  });
+
+  it('keeps a fenced contract example visible while a fenced out-of-scope item is rejected', () => {
+    const fencedContract = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '```yaml\nGET /api/orders:\n  response: Order[]\n```',
+    ).replace(
+      OUT_OF_SCOPE_BLOCK,
+      '## Out of Scope\n\n```markdown\n- Scheduled exports.\n```\n',
+    );
+    const result = validateSpecDraft(fencedContract);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.map((issue) => issue.code)).toEqual(['MISSING_OUT_OF_SCOPE']);
+    }
+  });
+});

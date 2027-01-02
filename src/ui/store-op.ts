@@ -11,6 +11,8 @@ import {
 } from './protocol.js';
 import {
   assertSafeUiToken,
+  parseUiQuarantineMarkerName,
+  uiIdDigest,
   uiOpFilePath,
   uiQuarantineDir,
   uiRunOpsDir,
@@ -358,10 +360,14 @@ export async function reconcileUiOp(
 async function assertNoQuarantinedOps(options: UiOpStoreOptions): Promise<void> {
   const quarantineDir = uiQuarantineDir(options.repoRoot, options.stateDir, options.scope);
   const markers = await listQuarantineMarkers(quarantineDir, { rootDir: options.repoRoot });
-  const prefix = `op--${options.runId.length}_${options.runId}-`;
+  const runDigest = uiIdDigest(options.runId);
   const runMarkers = markers.filter((marker) => {
-    const name = path.basename(marker.markerPath);
-    return name.startsWith(prefix);
+    const parsed = parseUiQuarantineMarkerName(path.basename(marker.markerPath));
+    if (parsed) {
+      return parsed.kind === 'op' && parsed.runDigest === runDigest;
+    }
+    // A marker whose name cannot be parsed is attributed by its recorded metadata only.
+    return marker.metadata?.kind === 'op' && marker.metadata?.runId === options.runId;
   });
   if (runMarkers.length > 0) {
     throw new UiProtocolError(`Run ${options.runId} has quarantined op records`, {

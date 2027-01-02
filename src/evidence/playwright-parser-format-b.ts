@@ -201,7 +201,10 @@ export function collectBuiltInSuiteTests(
           const specBinding = extractSpecBindingFromAnnotations(testAnnotations);
           if (specBinding.ambiguous) {
             entry.bindingAmbiguous = true;
-          } else {
+          }
+          // A unique path or digest survives a mode-only conflict, so a foreign
+          // spec keeps its attribution instead of silently joining this spec.
+          if (!specBinding.pathAmbiguous && !specBinding.shaAmbiguous) {
             if (specBinding.specPath !== undefined) entry.specPath = specBinding.specPath;
             if (specBinding.specSha256 !== undefined) entry.specSha256 = specBinding.specSha256;
           }

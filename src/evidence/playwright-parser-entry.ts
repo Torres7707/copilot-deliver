@@ -2,7 +2,9 @@ import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import {
   collectExplicitAcIds,
   extractSpecBindingFromAnnotations,
+  mergeSpecAttribution,
   parseAnnotationArray,
+  type SpecBindingFromAnnotations,
 } from './playwright-reporter-provenance.js';
 import {
   sanitizeAnnotations,
@@ -15,6 +17,13 @@ import type {
   PlaywrightReporterTestLocation,
   PlaywrightViewportSource,
 } from './playwright-reporter-types.js';
+
+const EMPTY_SPEC_BINDING: SpecBindingFromAnnotations = {
+  ambiguous: false,
+  pathAmbiguous: false,
+  shaAmbiguous: false,
+  modeAmbiguous: false,
+};
 
 function asRecord(raw: unknown): Record<string, unknown> | undefined {
   return typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : undefined;
@@ -164,17 +173,27 @@ export function applyExtendedEntryFields(
     (annotations !== undefined ? collectExplicitAcIds(annotations) : undefined);
   if (explicit !== undefined) entry.explicitAcIds = explicit;
 
-  const specFromAnnotations =
+  const specFromAnnotations: SpecBindingFromAnnotations =
     annotations !== undefined
       ? extractSpecBindingFromAnnotations(annotations)
-      : { ambiguous: false };
-  if (rec.bindingAmbiguous === true || specFromAnnotations.ambiguous) {
+      : EMPTY_SPEC_BINDING;
+  const flatSpecPath = optionalNonEmptyString(rec, 'specPath');
+  const flatSpecSha256 = optionalNonEmptyString(rec, 'specSha256');
+  const attribution = mergeSpecAttribution(
+    {
+      ...(flatSpecPath !== undefined ? { specPath: flatSpecPath } : {}),
+      ...(flatSpecSha256 !== undefined ? { specSha256: flatSpecSha256 } : {}),
+    },
+    specFromAnnotations,
+  );
+  if (rec.bindingAmbiguous === true || attribution.conflict || attribution.ambiguous) {
     entry.bindingAmbiguous = true;
-  } else {
-    const specPath = optionalNonEmptyString(rec, 'specPath') ?? specFromAnnotations.specPath;
-    if (specPath !== undefined) entry.specPath = specPath;
-    const specSha256 = optionalNonEmptyString(rec, 'specSha256') ?? specFromAnnotations.specSha256;
-    if (specSha256 !== undefined) entry.specSha256 = specSha256;
+  }
+  // A path or digest that stays unambiguous survives a mode-only conflict, so a
+  // foreign spec keeps its attribution instead of silently joining this spec.
+  if (!attribution.conflict && !attribution.pathAmbiguous && !attribution.shaAmbiguous) {
+    if (attribution.specPath !== undefined) entry.specPath = attribution.specPath;
+    if (attribution.specSha256 !== undefined) entry.specSha256 = attribution.specSha256;
   }
 
   const viewportSource = rec.viewportSource;
