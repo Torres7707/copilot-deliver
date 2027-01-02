@@ -13,7 +13,7 @@ import {
   type UiPhase,
 } from './protocol.js';
 import {
-  assertSafeUiToken,
+  assertSafeUiRunId,
   uiQuarantineDir,
   uiRunFilePath,
   uiRunQuarantineMarkerPath,
@@ -437,7 +437,8 @@ export async function listUiRunStates(options: UiRunStoreOptions): Promise<UiRun
     }
     const runId = entry.name.slice(0, -'.json'.length);
     try {
-      assertSafeUiToken(runId, 'runId');
+      // A reserved run id can never own a state file, so such a file is not a run record.
+      assertSafeUiRunId(runId);
     } catch {
       continue;
     }

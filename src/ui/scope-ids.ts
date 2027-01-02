@@ -103,6 +103,25 @@ export function assertSafeUiToken(value: string, label: string): string {
   return value;
 }
 
+// A run id names both a state file (<runId>.json) and an op directory (<runId>/ops) inside
+// the same scope directory, so a run id that ends in the state-file suffix would let one run's
+// file collide with another run's directory. The suffix check is case-insensitive because
+// macOS and Windows file systems compare names case-insensitively.
+export const UI_RESERVED_RUN_ID_SUFFIXES = ['.json'] as const;
+const UI_RESERVED_RUN_ID_SUFFIX_PATTERN = /\.json$/i;
+
+export function assertSafeUiRunId(runId: string): string {
+  const safe = assertSafeUiToken(runId, 'runId');
+  if (UI_RESERVED_RUN_ID_SUFFIX_PATTERN.test(safe)) {
+    throw new UiProtocolError(`Reserved runId: "${safe}"`, {
+      reasonCode: 'UNSAFE_PATH',
+      exitCode: 2,
+      details: { runId: safe, reservedSuffixes: [...UI_RESERVED_RUN_ID_SUFFIXES] },
+    });
+  }
+  return safe;
+}
+
 export function assertBranchRef(branchRef: string): string {
   if (
     branchRef.length === 0 ||
