@@ -29,10 +29,10 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-01-03.test.ts
   8 tests (4 ACs × `desktop` `1440x900` + `mobile` `390x844`), all failed. `record_red` reports
   `real_red` against all 4 ACs (summary/local additions/filter, CSV header/order, comma/quote/newline
   escaping, empty/loading/403/500 states) across both viewports; `implement_slice` then runs the same
-  8 dual-viewport cases all passing and the fixed `verifySliceGreen` (base `918b952d`) accepts every
-  bound case, reaching `run_gates`; `run_gates` reaches `pending_commit`; whitelist `commit` produces `H`
-  whose parent is `B` and whose changed paths are only `src/order-export.mjs` + the acceptance test
-  (spec unchanged).
+  8 dual-viewport cases all passing and the strict `verifySliceGreen` (base `8808441b`, PR #35 final head
+  `4e4a7286`) accepts every bound case, reaching `run_gates`; `run_gates` reaches `pending_commit`;
+  whitelist `commit` produces `H` whose parent is `B` and whose changed paths are only
+  `src/order-export.mjs` + the acceptance test (spec unchanged).
 - `ui step finalize` runs clean-`H` gates/evidence and seals canonical immutable
   `<evidence>/ui-v1/<scope>/<runId>/round-1/{packet.json,report.md,attachments/,evidence.json}` plus
   `current.json`.
@@ -42,10 +42,12 @@ pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/scenarios-01-03.test.ts
 - Packet external SHA-256 equals SHA-256 of final bytes on disk, is not embedded in `packet.json`, and is
   present in `report.md`, run state metadata and `current.json`. State stays `pending_verifier` with
   `reviewOpinion/receipt: missing` and `modelIdentity/context/readOnly: unknown`.
-- Base `918b952d` fixes `verifySliceGreen` to match every binding per AC by file/case/testId/project and
-  viewport; the earlier single-viewport Stage 1 workaround is gone, so Stage 1 red, Stage 1 green and
-  gate/finalize all exercise the same real dual-viewport report. See README defect status; no live VS
-  Code execution is claimed.
+- Base `8808441b` (PR #35 final head `4e4a7286`) fixes `verifySliceGreen` to require strict exact
+  `viewport`/`projectName` matches for every binding per AC, require every bound case to pass, and prefer
+  bound non-passing-case classification over the command-level failure fallback; the earlier
+  single-viewport Stage 1 workaround is gone, so Stage 1 red, Stage 1 green and gate/finalize all
+  exercise the same real dual-viewport report. See README defect status; no live VS Code execution is
+  claimed.
 
 ## Target-machine gap (`V`)
 

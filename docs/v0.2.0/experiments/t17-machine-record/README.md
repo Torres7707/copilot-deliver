@@ -11,7 +11,7 @@ Recorded: 2027-01-02 (Asia/Shanghai) on this local machine.
 | pnpm | 12.29.0 |
 | git | 2.35.3 |
 | Repository | `copilot-deliver` 0.1.2, worktree `v02-h-t17` |
-| Base commit | `918b952d8cab44ac67228b8a69f55ef87aa5a6c2` (`fix(stage1): match green observation to each binding`; includes merge `d49596c1` with PR #34 BR1–BR3/NB6 and PR #35 `verifySliceGreen` multi-binding fix) |
+| Base commit | `8808441b24f3807751b448c469a9cee607da8e4f` (merge of PR #35 final head `4e4a7286a17bf4f63acf9b64cb957c6232e45852`, strict exact `viewport`/`projectName` binding matching and bound non-passing-case precedence; includes `d49596c1` with PR #34 BR1–BR3/NB6 and supersedes the initial `918b952d` fix) |
 | T17 changes | `tests/e2e-ui-flow/**` + `docs/v0.2.0/experiments/t17-machine-record/**` only (committed on `Torres7707/v02-h-t17`) |
 | VS Code target | desktop 1.151.x required for `V`; **no live VS Code 1.151.x session was run for T17** |
 
@@ -52,8 +52,8 @@ pnpm build            # tsc -p tsconfig.build.json -> exit 0; dist/bin/copilot-d
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/
 # Test Files  6 passed (6)
 #      Tests  26 passed (26)
-#   Start at  20:51:19
-#   Duration  78.90s
+#   Start at  21:06:04
+#   Duration  78.42s
 pnpm test             # full repository suite; see "Final verification" below (0 failed, 0 skipped)
 ```
 
@@ -68,7 +68,7 @@ Per-file observed runs (all with `pnpm exec vitest run --maxWorkers=1 <file>`):
 | `tests/e2e-ui-flow/scenarios-09-11.test.ts` | 5 (S9: 2, S10: 2, S11: 1) | passed |
 | `tests/e2e-ui-flow/scenarios-12-13.test.ts` | 5 (S12: 2, S13: 3) | passed |
 
-Final verification (recorded after the last automated-test edit, on base `918b952d`):
+Final verification (recorded after the last automated-test edit, on base `8808441b`):
 
 ```text
 pnpm typecheck -> exit 0 (tsc --noEmit)
@@ -77,13 +77,13 @@ pnpm build -> exit 0 (tsc -p tsconfig.build.json; dist/bin/copilot-deliver.js bu
 pnpm exec vitest run --maxWorkers=1 tests/e2e-ui-flow/ ->
   Test Files  6 passed (6)
        Tests  26 passed (26)
-    Start at  20:51:19
-    Duration  78.90s
+    Start at  21:06:04
+    Duration  78.42s
 pnpm test ->
   Test Files  114 passed (114)
-       Tests  1161 passed (1161)
-    Start at  20:58:12
-    Duration  83.91s
+       Tests  1165 passed (1165)
+    Start at  21:07:23
+    Duration  84.03s
   (0 failed, 0 skipped)
 ```
 
@@ -123,19 +123,22 @@ pnpm test ->
 Release still needs the target-machine VS Code 1.151.x manual records (all `V` cells), and each gate must
 be re-proven on the tested machine/version combination before any capability claim.
 
-## Source defects / observations (status against base `918b952d`)
+## Source defects / observations (status against base `8808441b`)
 
-1. **`src/ui/stage1-green.ts` — `verifySliceGreen` multi-binding gap: FIXED in base `918b952d` (PR #35).**
+1. **`src/ui/stage1-green.ts` — `verifySliceGreen` multi-binding gap: FIXED in base `8808441b`
+   (PR #35 final head `4e4a7286`, superseding the initial `918b952d` fix).**
    The pre-fix verifier selected `matches.find((item) => item.status === 'passed')` — the first passed
    case for an AC — instead of matching each binding by file/case/testId. With dual-viewport UI runs
    (two cases per AC), the second binding compared against the first case and returned
-   `GREEN_CASE_MISMATCH`, sending a valid green slice back to `repair`. Base `918b952d`
-   (`fix(stage1): match green observation to each binding`) now matches every bound case by
-   file/case/testId/projectName/viewport and requires all bound cases to pass. Scenario 3's fixture now
-   emits real dual-viewport (`desktop` `1440x900` + `mobile` `390x844`) cases during Stage 1 red, Stage 1
-   green and gate/finalize; the earlier single-viewport Stage 1 workaround is removed. No live VS Code
-   execution is claimed by this fix: every `V` cell remains `BLOCKED` / `NOT_RUN`.
-2. **`doctor` has no `--mode ui` CLI flag (still accurate at `918b952d`).**
+   `GREEN_CASE_MISMATCH`, sending a valid green slice back to `repair`. The final PR #35 head
+   `4e4a7286` (`fix(stage1): enforce strict binding matches and case-failure precedence`) requires exact
+   `viewport` and `projectName` matches whenever a binding sets them, requires every bound case to pass,
+   and classifies bound non-passing cases (`GREEN_CASE_NOT_PASSED`) before the command-level
+   `GREEN_COMMAND_FAILED` fallback. Scenario 3's fixture emits real dual-viewport (`desktop` `1440x900` +
+   `mobile` `390x844`) cases during Stage 1 red, Stage 1 green and gate/finalize; the earlier
+   single-viewport Stage 1 workaround is removed. No live VS Code execution is claimed by this fix: every
+   `V` cell remains `BLOCKED` / `NOT_RUN`.
+2. **`doctor` has no `--mode ui` CLI flag (still accurate at `8808441b`).**
    `src/cli/index-commands-audit.ts` registers only `--cwd` and `--json`; UI readiness is available as
    `modes[id="vscode-ui"]` in the doctor JSON report and via `runUiPreflight`. Scenario 1 asserts the ready
    `vscode-ui` mode (with missing `code`/`copilot` CLIs) and `runUiPreflight`, not a nonexistent flag.
