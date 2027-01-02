@@ -1,30 +1,32 @@
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ExecGitClient, type GitClient } from '../core/git.js';
-import { parseSpecMarkdown } from '../core/spec-parser.js';
 import {
   archiveStrictEvidenceRound,
   verifyStrictEvidenceRound,
   type StrictEvidenceBuildResult,
 } from './evidence.js';
-import {
-  StrictEvidenceManifestSchema,
-  type StrictEvidenceCheckResult,
-  type StrictEvidenceManifest,
-} from './evidence-manifest.js';
+import type { StrictEvidenceCheckResult, StrictEvidenceManifest } from './evidence-manifest.js';
 import {
   runUiGates,
   type UiGatesDependencies,
   type UiGatesOptions,
   type UiGatesResult,
 } from './gates.js';
-import {
-  verifyUiPacketAttachments,
-  type UiPacketAc,
-  type UiPacketAttachment,
-  type UiPacketGate,
-} from './packet.js';
+import type { UiPacketAc, UiPacketAttachment, UiPacketGate } from './packet.js';
 import type { UiReasonCode } from './protocol.js';
+import {
+  deriveUiCheckResults,
+  loadSealedManifest,
+  uiGateEntries,
+  type UiFinalizeFinding,
+} from './finalize-results.js';
+import {
+  buildUiExecutionEnv,
+  readUiFrozenFacts,
+  runUiProductionRound,
+} from './finalize-round.js';
+
+export type { UiFinalizeFinding } from './finalize-results.js';
 
 export interface UiFinalizeChecksInput {
   cwd: string;
@@ -45,12 +47,6 @@ export interface UiFinalizeChecksInput {
   outputDir?: string;
   roundStartedAt?: string;
   now?: string;
-}
-
-export interface UiFinalizeFinding {
-  rule: string;
-  message: string;
-  path?: string;
 }
 
 export interface UiFinalizeChecksResult {
@@ -77,148 +73,138 @@ export interface UiFinalizeChecksDependencies {
   ) => Promise<StrictEvidenceCheckResult>;
   gatesDependencies?: UiGatesDependencies;
   git?: GitClient;
+  /**
+   * Assets the fixtures commit before the delivery commit H so the frozen
+   * delivery surface contains the trusted commands. Production leaves this undefined.
+   */
+  prepare?: () => Promise<void>;
 }
 
-function gateEntries(result: UiGatesResult): UiPacketGate[] {
-  const worktree = result.scopes?.worktree;
-  const committed = result.scopes?.committed;
-  const worktreeVerifyOk = worktree?.verify?.ok === true;
-  const committedVerifyOk = committed?.verify?.ok === true;
-  const worktreeAuditOk = worktree?.audit?.ok === true;
-  const committedAuditOk = committed?.audit?.ok === true;
-  const specAuditOk = result.specAudit?.ok === true;
-  return [
-    {
-      name: 'verify-worktree',
-      ok: worktreeVerifyOk,
-      ...(worktreeVerifyOk ? {} : { detail: 'frozen verify failed on the worktree' }),
-    },
-    {
-      name: 'verify-committed',
-      ok: committedVerifyOk,
-      ...(committedVerifyOk ? {} : { detail: 'frozen verify failed on B..H' }),
-    },
-    {
-      name: 'audit-worktree',
-      ok: worktreeAuditOk,
-    },
-    {
-      name: 'audit-committed',
-      ok: committedAuditOk,
-    },
-    {
-      name: 'spec-audit',
-      ok: specAuditOk,
-      ...(specAuditOk ? {} : { detail: 'the specification changed outside the approval' }),
-    },
-  ];
-}
-
-function acEntryFromManifest(
-  entry: StrictEvidenceManifest['entries'][number],
-): UiPacketAc {
-  const binding = entry.testBindings?.[0];
-  const coverage = entry.coverage;
+function failure(input: {
+  reasonCode: UiReasonCode;
+  message: string;
+  rule: string;
+}): UiFinalizeChecksResult {
   return {
-    id: entry.id,
-    mode: entry.evidenceMode ?? 'ui',
-    description: entry.description,
-    status: entry.status,
-    ...(binding !== undefined ? { testFile: binding.file } : {}),
-    ...(binding !== undefined ? { testCase: binding.testId } : {}),
-    ...(binding !== undefined ? { assertion: binding.fullTitle } : {}),
-    ...(entry.viewports.length > 0 ? { viewport: entry.viewports[0] } : {}),
-    ...(binding?.state !== undefined ? { state: binding.state } : {}),
-    ...(coverage !== undefined ? { sources: coverage.sourceFiles } : {}),
-    ...(coverage !== undefined
-      ? { coverage: `lines ${coverage.linesPct}% / branches ${coverage.branchesPct}%` }
-      : {}),
-    ...(entry.reasonCodes.length > 0 ? { reasons: [...entry.reasonCodes] } : {}),
+    ok: false,
+    reasonCode: input.reasonCode,
+    gatesOk: false,
+    evidenceOk: false,
+    gates: [{ name: 'gates', ok: false, detail: input.message }],
+    acs: [],
+    attachments: [],
+    unverified: [],
+    findings: [{ rule: input.rule, message: input.message }],
+    evidenceDetail: input.message,
   };
 }
 
-interface AcAttachment {
-  acId: string;
-  path: string;
-  sha256: string;
-  kind: UiPacketAttachment['kind'];
-}
-
-function attachmentsByAc(manifest: StrictEvidenceManifest): AcAttachment[] {
-  const attachments: AcAttachment[] = [];
-  for (const entry of manifest.entries) {
-    for (const shot of entry.screenshots) {
-      attachments.push({ acId: entry.id, path: shot.path, sha256: shot.sha256, kind: 'screenshot' });
-    }
-    for (const axe of entry.axeAttachments ?? []) {
-      attachments.push({ acId: entry.id, path: axe.path, sha256: axe.sha256, kind: 'axe' });
-    }
-    if (entry.unitEvidence !== undefined) {
-      attachments.push({
-        acId: entry.id,
-        path: entry.unitEvidence.reportPath,
-        sha256: entry.unitEvidence.reportSha256,
-        kind: 'unit',
-      });
-    }
-    if (entry.coverage !== undefined) {
-      attachments.push({
-        acId: entry.id,
-        path: entry.coverage.reportPath,
-        sha256: entry.coverage.reportSha256,
-        kind: 'coverage',
-      });
-    }
+/**
+ * The production default path: the round obtains the frozen configuration and the git facts,
+ * isolates the stale artifacts, runs the trusted command on the clean H with the round
+ * execution context, and archives and re-verifies the report it produced.
+ */
+async function runProductionChecks(
+  input: UiFinalizeChecksInput,
+  deps: UiFinalizeChecksDependencies,
+): Promise<UiFinalizeChecksResult> {
+  const cwd = path.resolve(input.cwd);
+  if (input.baseSha === undefined || input.specPath === undefined) {
+    return failure({
+      reasonCode: 'PRECONDITION_FAILED',
+      rule: 'production-facts-missing',
+      message: 'The production round requires the frozen baseline B and the specification path',
+    });
   }
-  return attachments;
-}
-
-function uniqueAttachments(perAc: readonly AcAttachment[]): UiPacketAttachment[] {
-  const seen = new Set<string>();
-  const attachments: UiPacketAttachment[] = [];
-  for (const item of perAc) {
-    const key = `${item.path}:${item.sha256}`;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    attachments.push({ path: item.path, sha256: item.sha256, kind: item.kind });
-  }
-  return attachments;
-}
-
-/** Reads an already sealed strict manifest from disk. */
-async function loadSealedManifest(manifestPath: string): Promise<StrictEvidenceManifest | null> {
-  try {
-    const raw = await readFile(manifestPath, 'utf8');
-    const parsed = StrictEvidenceManifestSchema.safeParse(JSON.parse(raw) as unknown);
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-async function readCommittedSpec(
-  git: GitClient,
-  cwd: string,
-  commit: string,
-  specPath: string,
-): Promise<string | null> {
-  return git.getFileAtRef(cwd, commit, specPath);
+  const round = await runUiProductionRound(
+    {
+      cwd,
+      worktreeKey: input.worktreeKey,
+      runId: input.runId,
+      scope: input.scope,
+      round: input.round,
+      finalCommit: input.finalCommit,
+      baseSha: input.baseSha,
+      specPath: input.specPath,
+      ...(input.specSha256 !== undefined ? { specSha256: input.specSha256 } : {}),
+      ...(input.treeSha !== undefined ? { treeSha: input.treeSha } : {}),
+      ...(input.outputDir !== undefined ? { outputDir: input.outputDir } : {}),
+    },
+    {
+      ...(deps.runGates !== undefined ? { runGates: deps.runGates } : {}),
+      ...(deps.gatesDependencies !== undefined ? { gatesDependencies: deps.gatesDependencies } : {}),
+      ...(deps.archiveEvidence !== undefined ? { archiveEvidence: deps.archiveEvidence } : {}),
+      ...(deps.verifyEvidence !== undefined ? { verifyEvidence: deps.verifyEvidence } : {}),
+      ...(deps.git !== undefined ? { git: deps.git } : {}),
+    },
+  );
+  const derived = await deriveUiCheckResults({
+    cwd,
+    runId: input.runId,
+    scope: input.scope,
+    round: input.round,
+    finalCommit: input.finalCommit,
+    ...(input.outputDir !== undefined ? { outputDir: input.outputDir } : {}),
+    ...(input.specPath !== undefined ? { specPath: input.specPath } : {}),
+    ...(round.manifest !== undefined ? { manifest: round.manifest } : {}),
+    ...(deps.git !== undefined ? { git: deps.git } : {}),
+  });
+  const gatesOk = round.gates?.ok === true;
+  const findings = [...round.findings, ...derived.findings];
+  const ok = round.ok && gatesOk && derived.unverified.length === 0;
+  return {
+    ok,
+    reasonCode: ok ? 'OK' : !gatesOk ? 'GATES_FAILED' : round.reasonCode,
+    gatesOk,
+    evidenceOk: round.ok,
+    gates: round.gates !== undefined ? uiGateEntries(round.gates) : [],
+    acs: derived.acs,
+    attachments: derived.attachments,
+    unverified: derived.unverified,
+    findings,
+    evidenceDetail: round.evidenceDetail,
+    ...(round.manifest !== undefined ? { manifest: round.manifest } : {}),
+  };
 }
 
 /**
- * Re-runs the frozen gates on the clean commit H, archives/verifies this round's evidence
- * and derives the per-AC results the packet carries.
+ * The provided-evidence path: the caller hands over a fresh report or a sealed manifest that is
+ * re-verified against the clean commit H. The report is still archived and re-checked; an old
+ * manifest never passes the integrity check.
  */
-export async function runUiFinalizeChecks(
+async function runProvidedChecks(
   input: UiFinalizeChecksInput,
-  deps: UiFinalizeChecksDependencies = {},
+  deps: UiFinalizeChecksDependencies,
 ): Promise<UiFinalizeChecksResult> {
   const cwd = path.resolve(input.cwd);
   const git = deps.git ?? new ExecGitClient();
   const findings: UiFinalizeFinding[] = [];
   const gates = deps.runGates ?? runUiGates;
+
+  let env: NodeJS.ProcessEnv | undefined;
+  if (input.baseSha !== undefined && input.specPath !== undefined) {
+    try {
+      const frozen = await readUiFrozenFacts({
+        cwd,
+        baseSha: input.baseSha,
+        finalCommit: input.finalCommit,
+        specPath: input.specPath,
+        git,
+      });
+      env = buildUiExecutionEnv({
+        runId: input.runId,
+        round: input.round,
+        commitSha: input.finalCommit,
+        baseSha: input.baseSha,
+        treeSha: input.treeSha ?? frozen.treeSha,
+        specPath: input.specPath,
+        specSha256: input.specSha256 ?? frozen.specSha256,
+        configSha256: frozen.configSha256,
+      });
+    } catch {
+      env = undefined;
+    }
+  }
 
   let gatesResult: UiGatesResult;
   try {
@@ -228,23 +214,13 @@ export async function runUiFinalizeChecks(
         worktreeKey: input.worktreeKey,
         ...(input.specPath !== undefined ? { specPath: input.specPath } : {}),
         finalCommit: input.finalCommit,
+        ...(env !== undefined ? { env } : {}),
       },
       deps.gatesDependencies ?? {},
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      reasonCode: 'GATES_FAILED',
-      gatesOk: false,
-      evidenceOk: false,
-      gates: [{ name: 'gates', ok: false, detail: message }],
-      acs: [],
-      attachments: [],
-      unverified: [],
-      findings: [{ rule: 'gates-error', message }],
-      evidenceDetail: message,
-    };
+    return failure({ reasonCode: 'GATES_FAILED', rule: 'gates-error', message });
   }
   const gatesOk = gatesResult.ok;
   for (const finding of gatesResult.findings) {
@@ -279,7 +255,9 @@ export async function runUiFinalizeChecks(
       });
       manifest = built.manifest;
       manifestPath = built.manifestPath;
-      evidenceDetail = built.ok ? 'evidence archived for this round' : 'evidence is not fully verified';
+      evidenceDetail = built.ok
+        ? 'evidence archived for this round'
+        : 'evidence is not fully verified';
     } catch (err) {
       evidenceDetail = err instanceof Error ? err.message : String(err);
       findings.push({ rule: 'evidence-archive-failed', message: evidenceDetail });
@@ -288,7 +266,7 @@ export async function runUiFinalizeChecks(
   if (manifest === undefined && manifestPath !== undefined) {
     const loaded = await loadSealedManifest(manifestPath);
     if (loaded === null) {
-      evidenceDetail = `the sealed manifest at ${manifestPath} could not be read`;
+      evidenceDetail = 'the sealed manifest at ' + manifestPath + ' could not be read';
       findings.push({ rule: 'evidence-manifest-invalid', message: evidenceDetail });
     } else {
       manifest = loaded;
@@ -315,81 +293,45 @@ export async function runUiFinalizeChecks(
     }
   }
 
-  const acs: UiPacketAc[] = manifest
-    ? manifest.entries.map((entry) => acEntryFromManifest(entry))
-    : [];
-  if (manifest === undefined && input.specPath !== undefined) {
-    const committed = await readCommittedSpec(git, cwd, input.finalCommit, input.specPath);
-    if (committed !== null) {
-      const spec = parseSpecMarkdown(committed, input.specPath);
-      for (const ac of spec.acceptanceCriteria) {
-        acs.push({
-          id: ac.id,
-          mode: ac.evidenceMode,
-          description: ac.description,
-          status: 'unverified',
-          reasons: ['NO_EVIDENCE_MANIFEST'],
-        });
-      }
-    }
-  }
-
-  const perAcAttachments = manifest ? attachmentsByAc(manifest) : [];
-  const attachments = uniqueAttachments(perAcAttachments);
-
-  // A missing or tampered attachment leaves the affected AC unverified.
-  if (attachments.length > 0) {
-    const check = await verifyUiPacketAttachments({
-      repoRoot: cwd,
-      evidenceOutputDir: input.outputDir ?? '.copilot-deliver/evidence',
-      scope: input.scope,
-      runId: input.runId,
-      round: input.round,
-      attachments,
-    });
-    for (const broken of [...check.missing, ...check.mismatched]) {
-      const affected = perAcAttachments
-        .filter((item) => item.path === broken)
-        .map((item) => item.acId);
-      for (const acId of affected) {
-        const ac = acs.find((entry) => entry.id === acId);
-        if (ac !== undefined && ac.status === 'verified') {
-          ac.status = 'unverified';
-          ac.reasons = [...(ac.reasons ?? []), 'MISSING_ATTACHMENT'];
-        }
-      }
-      findings.push({
-        rule: check.missing.includes(broken) ? 'attachment-missing' : 'attachment-mismatch',
-        message: `attachment ${broken} is missing or does not match its recorded digest`,
-        path: broken,
-      });
-    }
-  }
-
-  const unverified = acs
-    .filter((ac) => ac.status !== 'verified')
-    .map((ac) => `${ac.id}: ${ac.status}`);
-  for (const ac of acs) {
-    if (ac.status !== 'verified') {
-      findings.push({
-        rule: `ac-${ac.status}`,
-        message: `${ac.id} is ${ac.status}${ac.reasons && ac.reasons.length > 0 ? `: ${ac.reasons.join(', ')}` : ''}`,
-      });
-    }
-  }
-
-  const ok = gatesOk && evidenceOk && unverified.length === 0;
+  const derived = await deriveUiCheckResults({
+    cwd,
+    runId: input.runId,
+    scope: input.scope,
+    round: input.round,
+    finalCommit: input.finalCommit,
+    ...(input.outputDir !== undefined ? { outputDir: input.outputDir } : {}),
+    ...(input.specPath !== undefined ? { specPath: input.specPath } : {}),
+    ...(manifest !== undefined ? { manifest } : {}),
+    git,
+  });
+  const allFindings = [...findings, ...derived.findings];
+  const ok = gatesOk && evidenceOk && derived.unverified.length === 0;
   return {
     ok,
     reasonCode: ok ? 'OK' : !gatesOk ? 'GATES_FAILED' : 'EVIDENCE_STALE',
     gatesOk,
     evidenceOk,
-    gates: gateEntries(gatesResult),
-    acs,
-    attachments,
-    unverified,
-    findings,
+    gates: uiGateEntries(gatesResult),
+    acs: derived.acs,
+    attachments: derived.attachments,
+    unverified: derived.unverified,
+    findings: allFindings,
     evidenceDetail,
     ...(manifest !== undefined ? { manifest } : {}),
   };
+}
+
+/**
+ * Re-runs the frozen gates on the clean commit H, archives/verifies this round's evidence
+ * and derives the per-AC results the packet carries. Without a provided report or manifest the
+ * production round produces and verifies its own report.
+ */
+export async function runUiFinalizeChecks(
+  input: UiFinalizeChecksInput,
+  deps: UiFinalizeChecksDependencies = {},
+): Promise<UiFinalizeChecksResult> {
+  if (input.reportPath === undefined && input.manifestPath === undefined) {
+    return runProductionChecks(input, deps);
+  }
+  return runProvidedChecks(input, deps);
 }
