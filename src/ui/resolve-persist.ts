@@ -17,7 +17,12 @@ export async function persistUiInvalidation(
 ): Promise<UiRunState> {
   const runner = options.commandRunner ?? new NodeCommandRunner();
   const scope =
-    options.scope ?? (await resolveWorktreeScope({ cwd: options.cwd, commandRunner: runner }));
+    options.scope ??
+    (await resolveWorktreeScope({
+      cwd: options.cwd,
+      ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
+      commandRunner: runner,
+    }));
   const stateDir = options.stateDir ?? '.copilot-deliver/state';
   const existing = await loadUiRunState({
     repoRoot: scope.identity.worktreeRoot,
@@ -94,10 +99,15 @@ export async function assertUiPolicyResolves(
 ): Promise<UiApprovalResolution> {
   const runner = options.commandRunner ?? new NodeCommandRunner();
   const scope =
-    options.scope ?? (await resolveWorktreeScope({ cwd: options.cwd, commandRunner: runner }));
+    options.scope ??
+    (await resolveWorktreeScope({
+      cwd: options.cwd,
+      ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
+      commandRunner: runner,
+    }));
   try {
     return await options.resolveApproval({
-      cwd: scope.identity.worktreeRoot,
+      cwd: scope.identity.projectRoot,
       worktreeKey: scope.worktreeKey,
     });
   } catch (err) {
@@ -130,7 +140,12 @@ export async function assertFreshUiRun(
   }
   const runner = options.commandRunner ?? new NodeCommandRunner();
   const scope =
-    options.scope ?? (await resolveWorktreeScope({ cwd: options.cwd, commandRunner: runner }));
+    options.scope ??
+    (await resolveWorktreeScope({
+      cwd: options.cwd,
+      ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
+      commandRunner: runner,
+    }));
   const persisted = await persistUiInvalidation({
     cwd: options.cwd,
     stateDir: options.stateDir,

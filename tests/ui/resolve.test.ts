@@ -475,9 +475,12 @@ describe('T06 read-only freshness checks and stale persistence', () => {
     expect(newState?.rev).toBe(1);
     expect(
       (await listUiRunStates({ repoRoot: repo.root, stateDir: STATE_DIR, scope: repo.scope.scope }))
-        .map((entry) => entry.phase)
-        .sort(),
-    ).toEqual(['stage0', 'stale']);
+        .map((entry) => entry.phase),
+    ).toEqual(['stale']);
+    expect(
+      (await listUiRunStates({ repoRoot: repo.root, stateDir: STATE_DIR, scope: reanchored.scope }))
+        .map((entry) => entry.phase),
+    ).toEqual(['stage0']);
   });
 
   it('resumes repeated next calls with the same run and rev without creating duplicates', async () => {

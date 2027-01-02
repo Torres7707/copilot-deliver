@@ -2,6 +2,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureUiDeliveryBranch, type EnsureUiDeliveryBranchResult } from '../../src/ui/branch.js';
+import { runUiNext } from '../../src/ui/next.js';
 import { resolveWorktreeScope, type WorktreeScope } from '../../src/ui/scope.js';
 import { sha256Hex } from '../../src/ui/resolve.js';
 import {
@@ -21,6 +22,7 @@ import {
   git,
   makeApprovalResolver,
   makeUiRepo,
+  readyPreflight,
   seedRun,
   trustedCandidate,
   writeSpec,
@@ -269,10 +271,34 @@ describe('T06 crash recovery - pre-checkout vs post-checkout', () => {
     expect(recovered.state.branchBinding?.opId).toBe(opId);
     expect(recovered.state.branchBinding?.consumed).toBe(true);
     expect(recovered.state.rev).toBe(run.rev + 1);
-    const completed = await uiOpRecord({ root: repo.root, scope: repo.scope.scope, runId: run.runId, opId });
+    const branchScope = await resolveWorktreeScope({ cwd: repo.root });
+    expect(branchScope.branchRef).toBe('refs/heads/deliver/order-export');
+    expect(recovered.scope).toBe(branchScope.scope);
+    const completed = await uiOpRecord({
+      root: repo.root,
+      scope: branchScope.scope,
+      runId: run.runId,
+      opId,
+    });
     expect(completed?.status).toBe('completed');
     expect(completed?.revBefore).toBe(run.rev);
     expect(completed?.revAfter).toBe(run.rev + 1);
+    expect(await uiOpRecord({ root: repo.root, scope: repo.scope.scope, runId: run.runId, opId })).toBeNull();
+    const sealedMain = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: repo.scope.scope,
+      runId: run.runId,
+    });
+    expect(sealedMain?.phase).toBe('stale');
+    expect(sealedMain?.branchBinding).toBeUndefined();
+    const migrated = await loadUiRunState({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: branchScope.scope,
+      runId: run.runId,
+    });
+    expect(migrated?.branchBinding?.branchRef).toBe('refs/heads/deliver/order-export');
 
     const replayed = await ensureUiDeliveryBranch({
       cwd: repo.root,
@@ -292,8 +318,22 @@ describe('T06 crash recovery - pre-checkout vs post-checkout', () => {
       await git(repo.root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/deliver/order-export']),
     ).toBe('deliver/order-export');
     expect(await git(repo.root, ['rev-parse', 'HEAD'])).toBe(fixture.head);
-    const ops = await listUiOps({ repoRoot: repo.root, stateDir: STATE_DIR, scope: repo.scope.scope, runId: run.runId });
+    const ops = await listUiOps({
+      repoRoot: repo.root,
+      stateDir: STATE_DIR,
+      scope: branchScope.scope,
+      runId: run.runId,
+    });
     expect(ops).toHaveLength(1);
+    const resumed = await runUiNext({
+      cwd: repo.root,
+      stateDir: STATE_DIR,
+      preflight: readyPreflight,
+      resolveApproval: approval.resolveApproval,
+    });
+    expect(resumed.runId).toBe(run.runId);
+    expect(resumed.scope).toBe(branchScope.scope);
+    expect(resumed.phase).toBe('stage1');
   });
 
   it('validates locked policy before reconciling a pre-checkout pending op', async () => {

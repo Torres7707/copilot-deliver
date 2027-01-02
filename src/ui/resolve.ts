@@ -3,7 +3,7 @@ import { runUiPreflight } from '../doctor/ui.js';
 import { NodeCommandRunner } from '../core/exec.js';
 import { UiProtocolError, type UiStepAction } from './protocol.js';
 import { resolveWorktreeScope } from './scope.js';
-import { listUiRunStates } from './store.js';
+import { listRunsAcrossGenerations, scopeForGeneration } from './resolve-generations.js';
 import {
   buildUiCandidateChoices,
   filterUiCandidateSet,
@@ -29,6 +29,7 @@ export type * from './resolve-types.js';
 export * from './resolve-trust.js';
 export * from './resolve-invalidation.js';
 export * from './resolve-persist.js';
+export * from './resolve-generations.js';
 
 export function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -141,9 +142,10 @@ export async function resolveUiCandidates(
     commandRunner: runner,
   });
   const root = scope.identity.worktreeRoot;
+  const projectRoot = scope.identity.projectRoot;
 
   const preflight = options.preflight ?? defaultPreflight();
-  const report = await preflight({ cwd: root });
+  const report = await preflight({ cwd: projectRoot });
   if (!report.ok || !report.ready || report.staticReadiness.blockers.length > 0) {
     throw new UiProtocolError(
       `UI preflight blocked by: ${report.staticReadiness.blockers.join(', ') || 'unknown blocker'}`,
@@ -155,20 +157,31 @@ export async function resolveUiCandidates(
     );
   }
 
-  const runs = await listUiRunStates({ repoRoot: root, stateDir, scope: scope.scope });
-  const activeRuns = runs.filter((run) => isActiveUiRun(run));
+  const generations = await listRunsAcrossGenerations({
+    repoRoot: root,
+    stateDir,
+    worktreeKey: scope.worktreeKey,
+    branchRef: scope.branchRef,
+  });
+  const activeRuns = generations.flatMap((entry) =>
+    entry.runs
+      .filter((run) => isActiveUiRun(run))
+      .map((run) => ({ run, generation: entry.generation })),
+  );
   if (activeRuns.length > 0) {
     if (activeRuns.length > 1) {
       throw new UiProtocolError('Multiple active unfinished runs in this scope', {
         reasonCode: 'ACTIVE_RUN',
         exitCode: 2,
-        details: { runIds: activeRuns.map((run) => run.runId) },
+        details: { runIds: activeRuns.map((entry) => entry.run.runId) },
       });
     }
-    const run = activeRuns[0];
-    if (!run) {
+    const active = activeRuns[0];
+    if (!active) {
       throw new Error('unreachable');
     }
+    const run = active.run;
+    const activeScope = scopeForGeneration(scope, active.generation);
     const activeSpecPath = runSpecPath(run);
     if (
       options.specPath !== undefined &&
@@ -188,14 +201,14 @@ export async function resolveUiCandidates(
       kind: 'active_run',
       run,
       approval: null,
-      scope,
+      scope: activeScope,
       trust: uiTrustForOrigin(run.origin),
       resultKind: uiResultKindForOrigin(run.origin),
     };
   }
 
   const approval = await options.resolveApproval({
-    cwd: root,
+    cwd: projectRoot,
     worktreeKey: scope.worktreeKey,
     ...(options.specPath !== undefined ? { specPath: options.specPath } : {}),
   });

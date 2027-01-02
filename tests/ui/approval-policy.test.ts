@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   createDefaultPolicyProbe,
+  parseLinuxProcStatus,
   verifyFixedExternalPolicy,
   type PolicyProbe,
   type VirtualNode,
@@ -76,6 +77,7 @@ interface ProbeOptions {
   linuxCapEff?: string; // Format: "0000000000000000" (16 hex digits)
   linuxCapPrm?: string; // Format: "0000000000000000" (16 hex digits)
   linuxCapInh?: string; // Format: "0000000000000000" (16 hex digits)
+  linuxCapAmb?: string; // Format: "0000000000000000" (16 hex digits)
   aclOutput?: string;
   aclRejectPath?: string;
   mountOutput?: string;
@@ -104,6 +106,7 @@ function makeProbe(options: ProbeOptions = {}): PolicyProbe {
     linuxCapEff: options.linuxCapEff,
     linuxCapPrm: options.linuxCapPrm,
     linuxCapInh: options.linuxCapInh,
+    linuxCapAmb: options.linuxCapAmb ?? (platform === 'linux' ? '0000000000000000' : undefined),
     lstat: async (target) => {
       const node = nodes[target];
       if (!node) {
@@ -140,9 +143,10 @@ function makeProbe(options: ProbeOptions = {}): PolicyProbe {
         const capEff = options.linuxCapEff ?? capNorm;
         const capPrm = options.linuxCapPrm ?? capNorm;
         const capInh = options.linuxCapInh ?? capNorm;
+        const capAmb = options.linuxCapAmb ?? '0000000000000000';
         const noNewPrivs = options.linuxNoNewPrivs ?? '0';
         // Real UID, effective UID, saved UID, filesystem UID (all typically the same for non-root)
-        return `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\nNoNewPrivs:\t${noNewPrivs}\nCapEff:\t${capEff}\nCapPrm:\t${capPrm}\nCapInh:\t${capInh}\n`;
+        return `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\nNoNewPrivs:\t${noNewPrivs}\nCapEff:\t${capEff}\nCapPrm:\t${capPrm}\nCapInh:\t${capInh}\nCapAmb:\t${capAmb}\n`;
       }
       if (target === '/proc/1/cgroup') {
         return options.container ? '0::/docker/abc' : '0::/init.scope\n';
@@ -461,6 +465,111 @@ describe('verifyFixedExternalPolicy: real fixed-path privilege boundary', () => 
           linuxCapPrm: '0000000000000000',
           linuxCapInh: '0000000000000000',
         }),
+      ),
+    );
+  });
+
+  it('anchors Linux /proc/self/status fields and rejects trailing garbage or malformed CapAmb', () => {
+    const zero = '0'.repeat(16);
+    const status = (overrides: Partial<Record<'uid' | 'noNewPrivs' | 'capEff' | 'capPrm' | 'capInh' | 'capAmb', string>> = {}) =>
+      [
+        `Uid:\t${overrides.uid ?? '1000\t1000\t1000\t1000'}`,
+        `NoNewPrivs:\t${overrides.noNewPrivs ?? '1'}`,
+        `CapEff:\t${overrides.capEff ?? zero}`,
+        `CapPrm:\t${overrides.capPrm ?? zero}`,
+        `CapInh:\t${overrides.capInh ?? zero}`,
+        `CapAmb:\t${overrides.capAmb ?? zero}`,
+      ].join('\n') + '\n';
+    expect(parseLinuxProcStatus(status())).toEqual({
+      linuxUid: '1000',
+      linuxNoNewPrivs: '1',
+      linuxCapEff: zero,
+      linuxCapPrm: zero,
+      linuxCapInh: zero,
+      linuxCapAmb: zero,
+    });
+    expect(parseLinuxProcStatus(status({ uid: '1000\t1000\t1000\t1000\t0' })).linuxUid).toBeUndefined();
+    expect(parseLinuxProcStatus(status({ noNewPrivs: '1x' })).linuxNoNewPrivs).toBeUndefined();
+    expect(parseLinuxProcStatus(status({ capEff: `${zero}0` })).linuxCapEff).toBeUndefined();
+    expect(parseLinuxProcStatus(status({ capPrm: `${zero}f` })).linuxCapPrm).toBeUndefined();
+    expect(parseLinuxProcStatus(status({ capInh: `${zero}1` })).linuxCapInh).toBeUndefined();
+    expect(parseLinuxProcStatus(status({ capAmb: `${zero}g` })).linuxCapAmb).toBeUndefined();
+    expect(parseLinuxProcStatus(status({ capAmb: 'not-hex' })).linuxCapAmb).toBeUndefined();
+  });
+
+  it('rejects non-zero, malformed, or missing CapAmb evidence on Linux', async () => {
+    const zero = '0'.repeat(16);
+    const base = {
+      nodes: policyNodes('linux'),
+      platform: 'linux' as const,
+      euid: 1000,
+      uid: 1000,
+      linuxUid: '1000',
+      linuxNoNewPrivs: '1',
+      linuxCapEff: zero,
+      linuxCapPrm: zero,
+      linuxCapInh: zero,
+    };
+    await expectRefusal(
+      verifyFixedExternalPolicy(
+        WORKTREE_KEY,
+        makeProbe({ ...base, linuxCapAmb: '0000000000000001' }),
+      ),
+    );
+    await expectRefusal(
+      verifyFixedExternalPolicy(
+        WORKTREE_KEY,
+        makeProbe({ ...base, linuxCapAmb: 'malformed' }),
+      ),
+    );
+    const missing = makeProbe({ ...base });
+    delete missing.linuxCapAmb;
+    await expectRefusal(verifyFixedExternalPolicy(WORKTREE_KEY, missing));
+  });
+
+  it('fails closed when /proc/self/status omits CapEff or CapPrm instead of defaulting to zero', async () => {
+    const zero = '0'.repeat(16);
+    const probeWithStatus = (status: string): PolicyProbe => {
+      const probe = makeProbe({
+        nodes: policyNodes('linux'),
+        platform: 'linux',
+        euid: 1000,
+        uid: 1000,
+        linuxUid: '1000',
+        linuxNoNewPrivs: '1',
+        linuxCapEff: zero,
+        linuxCapPrm: zero,
+        linuxCapInh: zero,
+        linuxCapAmb: zero,
+      });
+      const original = probe.readTextFile;
+      probe.readTextFile = async (target) =>
+        target === '/proc/self/status' && original ? status : original ? original(target) : '';
+      return probe;
+    };
+    const fullStatus = `Uid:\t1000\t1000\t1000\t1000\nNoNewPrivs:\t1\nCapEff:\t${zero}\nCapPrm:\t${zero}\nCapInh:\t${zero}\nCapAmb:\t${zero}\n`;
+    const verified = await verifyFixedExternalPolicy(WORKTREE_KEY, probeWithStatus(fullStatus));
+    expect(verified).not.toBeNull();
+    await expectRefusal(
+      verifyFixedExternalPolicy(
+        WORKTREE_KEY,
+        probeWithStatus(
+          fullStatus
+            .split('\n')
+            .filter((line) => !line.startsWith('CapEff:'))
+            .join('\n'),
+        ),
+      ),
+    );
+    await expectRefusal(
+      verifyFixedExternalPolicy(
+        WORKTREE_KEY,
+        probeWithStatus(
+          fullStatus
+            .split('\n')
+            .filter((line) => !line.startsWith('CapPrm:'))
+            .join('\n'),
+        ),
       ),
     );
   });

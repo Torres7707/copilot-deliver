@@ -1,5 +1,3 @@
-import path from 'node:path';
-import { readdir } from 'node:fs/promises';
 import { NodeCommandRunner } from '../core/exec.js';
 import {
   UiProtocolError,
@@ -15,14 +13,17 @@ import {
   runSpecPath,
 } from './resolve.js';
 import {
+  findRunAcrossGenerations,
+  listRunsAcrossGenerations,
+  scopeForGeneration,
+} from './resolve-generations.js';
+import {
   resolveWorktreeScope,
   type WorktreeScope,
 } from './scope.js';
 import {
   isWorktreeLockActive,
-  listUiRunStates,
   loadUiRunState,
-  type UiRunState,
 } from './store.js';
 import { assertScopeRepairBudget } from './repair.js';
 import {
@@ -61,6 +62,7 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
   // Policy/candidate validation happens inside the lock to ensure consistent state.
   const resolved = await resolveUiCandidates({
     cwd: options.cwd,
+    ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
     stateDir,
     commandRunner: runner,
     ...(options.preflight ? { preflight: options.preflight } : {}),
@@ -98,11 +100,14 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
     }
     // Blocker 1: Inside lock for new run creation, re-list runs to detect concurrent ACTIVE_RUN creation
     // that may have been created by another caller while we were waiting for the lock.
-    const allRuns = await listUiRunStates({
-      repoRoot: resolved.scope.identity.worktreeRoot,
+    const repoRoot = resolved.scope.identity.worktreeRoot;
+    const generationEntries = await listRunsAcrossGenerations({
+      repoRoot,
       stateDir,
-      scope: resolved.scope.scope,
+      worktreeKey: resolved.scope.worktreeKey,
+      branchRef: resolved.scope.branchRef,
     });
+    const allRuns = generationEntries.flatMap((entry) => entry.runs);
     const activeRuns = allRuns.filter((r) => isActiveUiRun(r));
     if (activeRuns.length > 0) {
       throw new UiProtocolError('Concurrent active unfinished run detected inside lock', {
@@ -153,12 +158,10 @@ export async function runUiNext(options: RunUiNextOptions): Promise<UiEnvelope> 
       );
     }
     // Blocker 3: Assert scope repair budget inside lock before creating new run
-    await assertScopeRepairBudget({
-      repoRoot: resolved.scope.identity.worktreeRoot,
-      stateDir,
-      scope: resolved.scope.scope,
-    });
-    const run = await createRunFromCandidate(resolved.scope, resolved.candidate, approval, {
+    for (const entry of generationEntries) {
+      await assertScopeRepairBudget({ repoRoot, stateDir, scope: entry.scope });
+    }
+    const run = await createRunFromCandidate(resolved.scope, stillAvailable, approval, {
       stateDir,
       now: options.now,
     });
@@ -199,7 +202,7 @@ async function refreshExistingRun(
   // The policy is re-resolved here, under the writer lock: a §5.2 State B refusal persists
   // `stale`, revokes eligibility/evidence/review, records invalidation[], then exits 2.
   const approval = await assertFreshUiRun({
-    cwd: root,
+    cwd: scope.identity.projectRoot,
     stateDir,
     run,
     scope,
@@ -217,7 +220,11 @@ async function refreshExistingRun(
 
 async function runExplicitRun(options: RunUiNextOptions, stateDir: string): Promise<UiEnvelope> {
   const runner = options.commandRunner ?? new NodeCommandRunner();
-  const scope = await resolveWorktreeScope({ cwd: options.cwd, commandRunner: runner });
+  const scope = await resolveWorktreeScope({
+    cwd: options.cwd,
+    ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
+    commandRunner: runner,
+  });
   const root = scope.identity.worktreeRoot;
   if (await isWorktreeLockActive({ repoRoot: root, stateDir, worktreeKey: scope.worktreeKey })) {
     throw new UiProtocolError('Worktree is locked by another writer', {
@@ -225,20 +232,22 @@ async function runExplicitRun(options: RunUiNextOptions, stateDir: string): Prom
       exitCode: 2,
     });
   }
-  const existing = await loadUiRunState({
+  const found = await findRunAcrossGenerations({
     repoRoot: root,
     stateDir,
-    scope: scope.scope,
+    worktreeKey: scope.worktreeKey,
+    branchRef: scope.branchRef,
     runId: options.runId ?? '',
   });
-  if (!existing) {
+  if (!found) {
     throw new UiProtocolError(`Unknown ui run: ${options.runId}`, {
       reasonCode: 'UNKNOWN_RUN',
       exitCode: 1,
     });
   }
-  return withWorktreeLock(scope, stateDir, async () =>
-    refreshExistingRun(scope, stateDir, options, existing.runId),
+  const runScope = scopeForGeneration(scope, found.generation);
+  return withWorktreeLock(runScope, stateDir, async () =>
+    refreshExistingRun(runScope, stateDir, options, found.run.runId),
   );
 }
 
@@ -251,6 +260,7 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
   const stateDir = options.stateDir ?? '.copilot-deliver/state';
   const resolved = await resolveUiCandidates({
     cwd: options.cwd,
+    ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
     stateDir,
     commandRunner: runner,
     ...(options.preflight ? { preflight: options.preflight } : {}),
@@ -279,40 +289,15 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
     });
   }
   return withWorktreeLock(resolved.scope, stateDir, async () => {
-    // For blocker 4: compute next generation by scanning all scopes for this worktreeKey + branchRef
-    // We need to list all runs across all scopes to find the maximum generation
-    const stateRoot = path.join(resolved.scope.identity.worktreeRoot, stateDir, 'ui-v1');
-    let allRunsForKey: UiRunState[] = [];
-    try {
-      const scopeDirs = await readdir(stateRoot);
-      for (const scopeDir of scopeDirs) {
-        try {
-          const runs = await listUiRunStates({
-            repoRoot: resolved.scope.identity.worktreeRoot,
-            stateDir,
-            scope: scopeDir,
-          });
-          // All runs in the same scope have the same branchRef, so include all from all scopes
-          allRunsForKey.push(...runs);
-        } catch {
-          // Skip scopes we can't read
-        }
-      }
-    } catch {
-      // If we can't list scope dirs, just use the current scope
-      allRunsForKey = await listUiRunStates({
-        repoRoot: resolved.scope.identity.worktreeRoot,
-        stateDir,
-        scope: resolved.scope.scope,
-      });
-    }
-
-    const runs = await listUiRunStates({
-      repoRoot: resolved.scope.identity.worktreeRoot,
+    const repoRoot = resolved.scope.identity.worktreeRoot;
+    const generationEntries = await listRunsAcrossGenerations({
+      repoRoot,
       stateDir,
-      scope: resolved.scope.scope,
+      worktreeKey: resolved.scope.worktreeKey,
+      branchRef: resolved.scope.branchRef,
     });
-    const existingStale = runs.find((run) => run.phase === 'stale');
+    const allRunsForKey = generationEntries.flatMap((entry) => entry.runs);
+    const existingStale = allRunsForKey.find((run) => run.phase === 'stale');
     if (existingStale && !options.redeliver) {
       throw new UiProtocolError(
         `Run ${existingStale.runId} is stale; explicit redeliver creates a new generation`,
@@ -323,15 +308,13 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
         },
       );
     }
-    // Blocker 4: Compute next generation by finding max existing generation for this worktreeKey + branchRef
+    for (const entry of generationEntries) {
+      await assertScopeRepairBudget({ repoRoot, stateDir, scope: entry.scope });
+    }
+    // Blocker 4: Compute next generation from exact existing scope keys for worktreeKey + branchRef
     const maxExistingGeneration = Math.max(
       0,
-      ...allRunsForKey.map((r) => {
-        if (typeof r.generation === 'number') {
-          return r.generation;
-        }
-        return 0;
-      }),
+      ...generationEntries.map((entry) => entry.generation),
     );
     const nextGeneration = maxExistingGeneration + 1;
 
@@ -352,11 +335,7 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
       throw err;
     }
     // Create a new scope with incremented generation
-    const newScope: WorktreeScope = {
-      ...resolved.scope,
-      generation: nextGeneration,
-      scope: computeScopeKey(resolved.scope.worktreeKey, resolved.scope.branchRef, nextGeneration),
-    };
+    const newScope = scopeForGeneration(resolved.scope, nextGeneration);
     const freshRun = await createRunFromCandidate(
       newScope,
       resolved.candidate,
@@ -371,8 +350,6 @@ export async function reanchorUiRun(options: ReanchorUiRunOptions): Promise<UiEn
     );
   });
 }
-
-import { computeScopeKey } from './scope-ids.js';
 
 export { checkUiRunInvalidation, persistUiInvalidation };
 export type { UiChoice, UiPreflightRunner };

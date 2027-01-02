@@ -61,6 +61,7 @@ export interface PolicyProbe {
   linuxCapEff?: string; // "0" if empty
   linuxCapPrm?: string; // "0" if empty
   linuxCapInh?: string; // "0" if empty
+  linuxCapAmb?: string; // "0" if empty
   lstat(target: string): Promise<StatLike>;
   readFileNoFollow(target: string): Promise<Buffer>;
   readTextFile?(target: string): Promise<string>;
@@ -180,13 +181,15 @@ async function assertTrustedExecutionEnvironment(probe: PolicyProbe): Promise<vo
       const capEffIsZero = probe.linuxCapEff ? /^0+$/.test(probe.linuxCapEff) : false;
       const capPrmIsZero = probe.linuxCapPrm ? /^0+$/.test(probe.linuxCapPrm) : false;
       const capInhIsZero = probe.linuxCapInh ? /^0+$/.test(probe.linuxCapInh) : false;
+      const capAmbIsZero = probe.linuxCapAmb ? /^0+$/.test(probe.linuxCapAmb) : false;
       if (
         !probe.linuxUid ||
         probe.linuxUid === '0' ||
         probe.linuxNoNewPrivs !== '1' ||
         !capEffIsZero ||
         !capPrmIsZero ||
-        !capInhIsZero
+        !capInhIsZero ||
+        !capAmbIsZero
       ) {
         policyRefuse('Non-root Linux process lacks privilege isolation evidence', {
           linuxUid: probe.linuxUid,
@@ -194,6 +197,7 @@ async function assertTrustedExecutionEnvironment(probe: PolicyProbe): Promise<vo
           linuxCapEff: probe.linuxCapEff,
           linuxCapPrm: probe.linuxCapPrm,
           linuxCapInh: probe.linuxCapInh,
+          linuxCapAmb: probe.linuxCapAmb,
         });
       }
     } else if (probe.platform === 'darwin') {
@@ -230,18 +234,20 @@ async function assertTrustedExecutionEnvironment(probe: PolicyProbe): Promise<vo
   }
 
   if (probe.platform === 'linux' && probe.readTextFile) {
+    let caps: LinuxProcStatus;
     try {
-      const status = await probe.readTextFile('/proc/self/status');
-      const capEff = /^CapEff:\s*([0-9a-fA-F]+)/m.exec(status)?.[1] ?? '0';
-      const capPrm = /^CapPrm:\s*([0-9a-fA-F]+)/m.exec(status)?.[1] ?? '0';
-      if (!/^0+$/.test(capEff) || !/^0+$/.test(capPrm)) {
-        policyRefuse('Process capabilities cannot prove an independent privilege boundary', {
-          capEff,
-          capPrm,
-        });
-      }
+      caps = parseLinuxProcStatus(await probe.readTextFile('/proc/self/status'));
     } catch {
       policyRefuse('Unable to inspect process capabilities');
+    }
+    const values = {
+      capEff: caps.linuxCapEff,
+      capPrm: caps.linuxCapPrm,
+      capInh: caps.linuxCapInh,
+      capAmb: caps.linuxCapAmb,
+    };
+    if (!Object.values(values).every((cap) => cap !== undefined && /^0+$/.test(cap))) {
+      policyRefuse('Process capabilities cannot prove an independent privilege boundary', values);
     }
   }
 }
@@ -379,6 +385,48 @@ export async function verifyFixedExternalPolicy(
   return { policy, digest, path: fixedPath };
 }
 
+const LINUX_STATUS_PATTERNS = {
+  uid: /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m,
+  noNewPrivs: /^NoNewPrivs:\s+(\d+)\s*$/m,
+  capEff: /^CapEff:\s+([0-9a-fA-F]{16})\s*$/m,
+  capPrm: /^CapPrm:\s+([0-9a-fA-F]{16})\s*$/m,
+  capInh: /^CapInh:\s+([0-9a-fA-F]{16})\s*$/m,
+  capAmb: /^CapAmb:\s+([0-9a-fA-F]{16})\s*$/m,
+} as const;
+
+export interface LinuxProcStatus {
+  linuxUid?: string;
+  linuxNoNewPrivs?: string;
+  linuxCapEff?: string;
+  linuxCapPrm?: string;
+  linuxCapInh?: string;
+  linuxCapAmb?: string;
+}
+
+export function parseLinuxProcStatus(status: string): LinuxProcStatus {
+  const uidMatch = LINUX_STATUS_PATTERNS.uid.exec(status);
+  let linuxUid: string | undefined;
+  if (uidMatch) {
+    const uids = [uidMatch[1], uidMatch[2], uidMatch[3], uidMatch[4]].map(Number);
+    if (uids.every((uid) => uid > 0)) {
+      linuxUid = uidMatch[1];
+    }
+  }
+  const linuxNoNewPrivs = LINUX_STATUS_PATTERNS.noNewPrivs.exec(status)?.[1];
+  const linuxCapEff = LINUX_STATUS_PATTERNS.capEff.exec(status)?.[1];
+  const linuxCapPrm = LINUX_STATUS_PATTERNS.capPrm.exec(status)?.[1];
+  const linuxCapInh = LINUX_STATUS_PATTERNS.capInh.exec(status)?.[1];
+  const linuxCapAmb = LINUX_STATUS_PATTERNS.capAmb.exec(status)?.[1];
+  return {
+    ...(linuxUid !== undefined ? { linuxUid } : {}),
+    ...(linuxNoNewPrivs !== undefined ? { linuxNoNewPrivs } : {}),
+    ...(linuxCapEff !== undefined ? { linuxCapEff } : {}),
+    ...(linuxCapPrm !== undefined ? { linuxCapPrm } : {}),
+    ...(linuxCapInh !== undefined ? { linuxCapInh } : {}),
+    ...(linuxCapAmb !== undefined ? { linuxCapAmb } : {}),
+  };
+}
+
 export async function createDefaultPolicyProbe(): Promise<PolicyProbe> {
   const platform = process.platform;
   const probe: PolicyProbe = {
@@ -438,27 +486,7 @@ export async function createDefaultPolicyProbe(): Promise<PolicyProbe> {
   // Extract Linux privilege isolation evidence.
   if (platform === 'linux' && probe.readTextFile) {
     try {
-      const status = await probe.readTextFile('/proc/self/status');
-      // Uid: <real> <effective> <saved> <fs> — all 4 must be non-zero
-      const uidMatch = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(status);
-      const noNewPrivsMatch = /^NoNewPrivs:\s+(\d+)/m.exec(status);
-      // CapEff/CapPrm/CapInh are 16-digit hex strings; validate format
-      const capEffMatch = /^CapEff:\s+([0-9a-fA-F]{16})/m.exec(status);
-      const capPrmMatch = /^CapPrm:\s+([0-9a-fA-F]{16})/m.exec(status);
-      const capInhMatch = /^CapInh:\s+([0-9a-fA-F]{16})/m.exec(status);
-
-      if (uidMatch) {
-        // Parse all 4 UID fields; they must all be present and non-zero
-        const uids = [uidMatch[1], uidMatch[2], uidMatch[3], uidMatch[4]].map(Number);
-        if (uids.every((uid) => uid > 0)) {
-          probe.linuxUid = uidMatch[1]; // Real UID as a string
-        }
-      }
-      probe.linuxNoNewPrivs = noNewPrivsMatch?.[1] === '1' ? '1' : noNewPrivsMatch?.[1];
-      // Validate capability strings: all zeros is valid (e.g., 0000000000000000), non-zero rejects
-      probe.linuxCapEff = capEffMatch?.[1] ?? undefined;
-      probe.linuxCapPrm = capPrmMatch?.[1] ?? undefined;
-      probe.linuxCapInh = capInhMatch?.[1] ?? undefined;
+      Object.assign(probe, parseLinuxProcStatus(await probe.readTextFile('/proc/self/status')));
     } catch {
       // If we can't read /proc/self/status, leave the fields undefined → will be rejected.
     }
