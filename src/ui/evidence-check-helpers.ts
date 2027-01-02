@@ -29,4 +29,3 @@ export function failedCheck(
     rawReportMatches: false,
   };
 }
-
