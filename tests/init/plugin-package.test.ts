@@ -11,6 +11,11 @@ import {
   buildPluginFiles,
   buildPluginManifest,
 } from '../../src/plugin/package.js';
+import {
+  isForbiddenHandoffRole,
+  isUiForbiddenToolClass,
+  uiRouteAdvertisement,
+} from '../../src/plugin/ui-policy-roles.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const pluginDir = path.join(repoRoot, PLUGIN_ROOT);
@@ -138,6 +143,7 @@ describe('awesome-copilot plugin package', () => {
       .map((entry) => entry.name)
       .sort();
 
+    expect(PLUGIN_SKILLS).toHaveLength(4);
     expect(skillDirs).toEqual(PLUGIN_SKILLS.map((skill) => skill.skillName).sort());
 
     for (const skillName of skillDirs) {
@@ -176,6 +182,8 @@ describe('awesome-copilot plugin package', () => {
     expect(verifierSkill).toMatch(/Autopilot/i);
 
     const readme = await readPluginFile('README.md');
+    expect(readme).toContain('four Agent Skills');
+    expect(readme).not.toContain('five Agent Skills');
     expect(readme).toMatch(/`deliver` custom agent/i);
     expect(readme).toMatch(/interactive mode/i);
     expect(readme).toMatch(/Autopilot/i);
@@ -190,5 +198,20 @@ describe('awesome-copilot plugin package', () => {
       expect(file.content).not.toMatch(/^\s*model:\s*\S+/im);
       expect(file.content).not.toMatch(vendorModelIdRegex);
     }
+  });
+
+  it('advertises the four routed subcommands, P1 BLOCKED native card and forbidden roles/tools', async () => {
+    const advertisement = uiRouteAdvertisement();
+    expect(advertisement).toMatch(/draft, next, step, report/);
+    expect(advertisement).toContain('native card: disabled (P1 BLOCKED)');
+    expect(await readPluginFile('README.md')).toContain(advertisement);
+    for (const role of ['approver', 'admin', 'implementer', 'reviewer-admin']) {
+      expect(isForbiddenHandoffRole(role), role).toBe(true);
+    }
+    expect(isForbiddenHandoffRole('verifier')).toBe(false);
+    for (const tool of ['write', 'edit', 'shell', 'terminal', 'command', 'bash', 'subagent', 'delegate']) {
+      expect(isUiForbiddenToolClass(tool), tool).toBe(true);
+    }
+    expect(isUiForbiddenToolClass('read')).toBe(false);
   });
 });
