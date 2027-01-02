@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { parseSpecMarkdown, type AcceptanceCriterion } from '../core/spec-parser.js';
-import { UiProtocolError } from './protocol.js';
+import { UiProtocolError, type UiPhase } from './protocol.js';
 import { Stage0ClearReceiptSchema } from './stage0.js';
 import type { UiRunState } from './store-run.js';
 import { runGit } from './stage1-snapshot.js';
@@ -11,8 +11,14 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+const STAGE0_CLEAR_PHASES: Partial<Record<UiPhase, true>> = {
+  stage1: true,
+  stage2: true,
+  repair: true,
+};
+
 export function assertStage0Clear(run: UiRunState): void {
-  if (run.phase !== 'stage1' && run.phase !== 'stage2') {
+  if (STAGE0_CLEAR_PHASES[run.phase] !== true) {
     throw new UiProtocolError(`Stage 1 requires Stage 0 clear; current phase is ${run.phase}`, {
       reasonCode: 'INVALID_TRANSITION',
       exitCode: 2,

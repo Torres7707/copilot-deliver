@@ -59,10 +59,15 @@ export async function applyImplementSlice(
     ...changedTests,
   ];
   const boundTestFiles = record.bindings.map((binding) => binding.testFile);
-  const boundTestHashes = await readFileHashes(ctx.repoRoot, boundTestFiles);
-  const changedBoundTests = record.bindings.some((binding) => {
-    const currentHash = boundTestHashes.get(binding.testFile);
-    return currentHash !== undefined && currentHash !== binding.testContentHash;
+  const trackedTestHashes: Record<string, string> = { ...record.snapshot.testContentHashes };
+  for (const binding of record.bindings) {
+    trackedTestHashes[binding.testFile] ??= binding.testContentHash;
+  }
+  const trackedTestFiles = Object.keys(trackedTestHashes);
+  const currentTestHashes = await readFileHashes(ctx.repoRoot, trackedTestFiles);
+  const changedBoundTests = trackedTestFiles.some((testFile) => {
+    const currentHash = currentTestHashes.get(testFile);
+    return currentHash !== undefined && currentHash !== trackedTestHashes[testFile];
   });
   const acs = await readSpecAcs(run, ctx.repoRoot);
   const suiteContext = {

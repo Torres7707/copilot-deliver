@@ -201,7 +201,7 @@ function assertUiReportIdentity(
   }
   const finishedAt = metadata.finishedAt ?? metadata.generatedAt;
   const finishedMs = finishedAt !== undefined ? Date.parse(finishedAt) : Number.NaN;
-  if (!Number.isFinite(finishedMs) || finishedMs < startedAtMs - 5000) {
+  if (!Number.isFinite(finishedMs) || finishedMs < startedAtMs) {
     refuse('REPORT_STALE', 'UI evidence report is a stale artifact from an earlier execution');
   }
 }

@@ -14,6 +14,7 @@ import {
   WEAKENED_CSV_TEST,
   writeRepoFile,
 } from './stage1-helpers.js';
+import { readStage1SliceRecord } from '../../src/ui/slices.js';
 import { loadUiRunState } from '../../src/ui/store.js';
 import type { Stage1Fixture } from './stage1-helpers.js';
 
@@ -331,5 +332,57 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     );
     expect(bad.phase).toBe('repair');
     expect(bad.facts).toMatchObject({ status: 'MISSING_CASE' });
+  });
+
+  it('allows repair to re-enter prepare_tests after a rejected red observation', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(
+      f.root,
+      CSV_TEST,
+      "import test from 'node:test';\nimport { toCsv } from '../src/csv.ts';\ntest.skip('AC-2 escapes commas', () => { toCsv(['a,b']); });\n",
+    );
+    const repaired = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'quoting' }] },
+      ctxOf(f),
+    );
+    expect(repaired.phase).toBe('repair');
+    expect(repaired.nextAction).toBe('prepare_tests');
+    const reentered = await applyPrepareTests(repaired.state, { acIds: ['AC-2'] }, ctxOf(f));
+    expect(reentered.phase).toBe('stage1');
+    expect(reentered.nextAction).toBe('record_red');
+    expect(reentered.facts.status).toBe('tests_prepared');
+  });
+
+  it('replays red on baseline when a shared test helper changes, not only the bound test', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    const helper = 'tests/helpers/expected.mjs';
+    const quotedHelper = "export function expectedCsv() { return '\"a,b\"'; }\n";
+    const weakenedHelper = "export function expectedCsv() { return 'a,b'; }\n";
+    const redTest = [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { toCsv } from '../src/csv.ts';",
+      "import { expectedCsv } from './helpers/expected.mjs';",
+      "test('AC-2 escapes commas', () => { assert.equal(toCsv(['a,b']), expectedCsv()); });",
+      '',
+    ].join('\n');
+    await writeRepoFile(f.root, helper, quotedHelper);
+    await writeRepoFile(f.root, CSV_TEST, redTest);
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'quoting' }] },
+      ctxOf(f),
+    );
+    expect(recorded.phase, JSON.stringify(recorded.facts)).toBe('stage2');
+    const record = readStage1SliceRecord(recorded.state.receiptRefs);
+    expect(record?.snapshot.testContentHashes).toHaveProperty(helper);
+    await writeRepoFile(f.root, helper, weakenedHelper);
+    const result = await applyImplementSlice(recorded.state, {}, ctxOf(f));
+    expect(result.phase).toBe('repair');
+    expect(result.nextAction).toBe('prepare_tests');
+    expect(result.facts).toMatchObject({ status: 'RED_REPLAY_FAILED' });
   });
 });
