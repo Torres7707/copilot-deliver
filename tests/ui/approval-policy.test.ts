@@ -367,4 +367,33 @@ describe('verifyFixedExternalPolicy: real fixed-path privilege boundary', () => 
     // This test machine has no admin-provisioned /private/etc/copilot-deliver/trust.json.
     expect(result).toBeNull();
   });
+
+  it('should reject non-root process with unprovable privilege boundary when policy exists (State A)', async () => {
+    // State A (policy exists): require root-only OR provable non-escalatable
+    // This test uses euid/uid !== 0 (non-root) with a policy present.
+    // Per §5.2, cannot prove non-root process has no sudo/elevation → reject.
+    const nodes = policyNodes('darwin');
+    await expectRefusal(
+      verifyFixedExternalPolicy(WORKTREE_KEY, makeProbe({ nodes, euid: 501, uid: 501 })),
+    );
+  });
+
+  it('should detect hanging parent symlink as State B, not State C (absent)', async () => {
+    // State B: parent symlink exists but is broken → hierarchy invalid.
+    // When /private/etc/copilot-deliver is a symlink to /broken-target,
+    // lstat succeeds (returns symlink info), but it should be rejected as a symlink.
+    // This test ensures that symlinks in path are detected and rejected.
+    const nodes: Record<string, VirtualNode> = {
+      '/': fakeNode({ kind: 'dir', mode: 0o040755 }),
+      '/private': fakeNode({ kind: 'dir', mode: 0o040755 }),
+      '/private/etc': fakeNode({ kind: 'dir', mode: 0o040755 }),
+      // /private/etc/copilot-deliver is a symlink (hanging)
+      '/private/etc/copilot-deliver': fakeNode({ kind: 'symlink', mode: 0o120777, ino: 999 }),
+      '/usr/local/bin/node': fakeNode({ kind: 'file', mode: 0o100755 }),
+    };
+    // Should be rejected as invalid (State B) because path contains symlink.
+    await expectRefusal(
+      verifyFixedExternalPolicy(WORKTREE_KEY, makeProbe({ nodes, euid: 0, uid: 0 })),
+    );
+  });
 });

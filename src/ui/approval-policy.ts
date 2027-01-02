@@ -162,6 +162,14 @@ async function assertTrustedExecutionEnvironment(probe: PolicyProbe): Promise<vo
       uid: probe.uid,
     });
   }
+  // Non-root process: cannot prove absence of sudo/capabilities/elevation paths.
+  // Without access to actual /etc/sudoers and system audit, reject as unprovable per §5.2.
+  if (probe.euid !== 0 && probe.uid !== 0) {
+    policyRefuse(
+      'Non-root process cannot prove absence of sudo/capabilities/elevation boundary',
+      { euid: probe.euid, uid: probe.uid },
+    );
+  }
   try {
     const execStat = await probe.lstat(probe.execPath);
     if (!execStat.isFile() || (execStat.mode & 0o6000) !== 0) {
