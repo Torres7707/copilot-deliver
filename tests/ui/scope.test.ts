@@ -218,6 +218,21 @@ describe('worktreeKey and scope identity', () => {
     );
   });
 
+  it('derives canonical subdirectory projectRoot through a symlinked cwd prefix', async () => {
+    const repo = await createTempRepo();
+    const subdir = path.join(repo, 'packages', 'app');
+    await mkdir(subdir, { recursive: true });
+
+    const linkBase = await mkdtemp(path.join(os.tmpdir(), 'copilot-deliver-ui-scope-link-'));
+    tempDirs.push(linkBase);
+    const repoLink = path.join(linkBase, 'repo-link');
+    await symlink(repo, repoLink);
+
+    const identity = await resolveWorktreeIdentity({ cwd: path.join(repoLink, 'packages', 'app') });
+    expect(identity.worktreeRoot).toBe(repo);
+    expect(identity.projectRoot).toBe(await realpath(subdir));
+  });
+
   it('detects worktree, branch, generation, and scope mismatches', async () => {
     const repo = await createTempRepo();
     const current = await resolveWorktreeScope({ cwd: repo });

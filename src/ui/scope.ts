@@ -113,10 +113,20 @@ export async function resolveWorktreeIdentity(options: {
   const worktreeRoot = await canonicalRealPath(rawRoot, 'worktreeRoot');
   const gitCommonDir = await canonicalRealPath(rawCommon, 'gitCommonDir');
   const gitDir = await canonicalRealPath(rawGitDir, 'gitDir');
-  const projectRootCandidate =
-    options.projectRoot !== undefined
-      ? path.resolve(worktreeRoot, options.projectRoot)
+  // Blocker 2: When projectRoot is omitted, derive from cwd when cwd is a subdirectory inside worktreeRoot
+  let projectRootCandidate: string;
+  if (options.projectRoot !== undefined) {
+    projectRootCandidate = path.resolve(worktreeRoot, options.projectRoot);
+  } else {
+    // Canonicalize cwd before comparing against the already-realpath'd worktreeRoot so a
+    // symlinked prefix (e.g. /var vs /private/var) still matches as a subdirectory.
+    const resolvedCwd = await canonicalRealPath(cwd, 'cwd');
+    const isSubdirectory = resolvedCwd.startsWith(worktreeRoot + path.sep) ||
+                           resolvedCwd === worktreeRoot;
+    projectRootCandidate = isSubdirectory && resolvedCwd !== worktreeRoot
+      ? resolvedCwd
       : worktreeRoot;
+  }
   const projectRoot = await canonicalRealPath(projectRootCandidate, 'projectRoot');
   return { gitCommonDir, gitDir, worktreeRoot, projectRoot };
 }
