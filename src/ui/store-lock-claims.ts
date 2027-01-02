@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { UiProtocolError } from './protocol.js';
 import {
   atomicWriteJson,
   isEnoent,
@@ -146,6 +147,13 @@ export async function acquireOwnershipClaim(
         label: 'ownership claim',
       }).catch(() => undefined);
       await rmdirIfEmpty(claimsDir).catch(() => undefined);
+      if (err instanceof UiProtocolError) {
+        throw err;
+      }
+      if (isEnoent(err)) {
+        await delay(1);
+        continue;
+      }
       throw err;
     }
     let entered = false;

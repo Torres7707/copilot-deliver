@@ -109,6 +109,32 @@ describe('worktreeKey and scope identity', () => {
     expect(() => computeScopeKey(key, 'refs/heads/main', 0)).toThrow(UiProtocolError);
   });
 
+  it('does not collapse distinct POSIX paths containing backslashes into one key', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+    const slashIdentity: WorktreeIdentity = {
+      gitCommonDir: '/repo/apps/ui/.git',
+      gitDir: '/repo/apps/ui/.git',
+      worktreeRoot: '/repo/apps/ui',
+      projectRoot: '/repo/apps/ui',
+    };
+    const backslashIdentity: WorktreeIdentity = {
+      gitCommonDir: '/repo/apps\\ui/.git',
+      gitDir: '/repo/apps\\ui/.git',
+      worktreeRoot: '/repo/apps\\ui',
+      projectRoot: '/repo/apps\\ui',
+    };
+    expect(computeWorktreeKey(slashIdentity)).not.toBe(
+      computeWorktreeKey(backslashIdentity),
+    );
+    expect(
+      computeScopeKey(computeWorktreeKey(slashIdentity), 'refs/heads/main', 1),
+    ).not.toBe(
+      computeScopeKey(computeWorktreeKey(backslashIdentity), 'refs/heads/main', 1),
+    );
+  });
+
   it('rejects short branch names and detached HEAD', async () => {
     expect(() => assertBranchRef('main')).toThrow(UiProtocolError);
     expect(() => assertBranchRef('origin/main')).toThrow(UiProtocolError);
