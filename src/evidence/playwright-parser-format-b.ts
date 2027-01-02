@@ -3,14 +3,12 @@ import { readLocationLineColumn } from './playwright-parser-entry.js';
 import { extractFailures } from './playwright-reporter-failures.js';
 import { sanitizeAnnotations, sanitizeFailures } from './playwright-reporter-sanitize.js';
 import {
-  collectExplicitAcIds,
   collectLegacyAcIds,
   extractAnnotationValue,
-  extractSpecBindingFromAnnotations,
   normalizeStatus,
   parseAnnotationArray,
   parseAxeAttachmentBody,
-  resolveEntryMode,
+  resolveEntryAttribution,
   toRepoRelativePath,
 } from './playwright-reporter-provenance.js';
 import type {
@@ -196,19 +194,16 @@ export function collectBuiltInSuiteTests(
               ? `${file}#L${location.line}:${location.column ?? 1}`
               : undefined);
 
-          entry.mode = resolveEntryMode(testAnnotations, ctx.defaultMode);
-          entry.explicitAcIds = collectExplicitAcIds(testAnnotations);
-          const specBinding = extractSpecBindingFromAnnotations(testAnnotations);
-          if (specBinding.ambiguous) {
+          const attribution = resolveEntryAttribution({}, testAnnotations);
+          entry.mode = attribution.mode ?? ctx.defaultMode ?? 'ui';
+          entry.explicitAcIds = attribution.explicitAcIds ?? [];
+          if (attribution.bindingAmbiguous) {
             entry.bindingAmbiguous = true;
           }
-          // A unique path or digest survives a mode-only conflict, so a foreign
-          // spec keeps its attribution instead of silently joining this spec.
-          if (!specBinding.pathAmbiguous && !specBinding.shaAmbiguous) {
-            if (specBinding.specPath !== undefined) entry.specPath = specBinding.specPath;
-            if (specBinding.specSha256 !== undefined) entry.specSha256 = specBinding.specSha256;
-          }
-          entry.annotations = sanitizeAnnotations(testAnnotations);
+          if (attribution.specPath !== undefined) entry.specPath = attribution.specPath;
+          if (attribution.specSha256 !== undefined) entry.specSha256 = attribution.specSha256;
+          const [sanitized] = sanitizeAnnotations(testAnnotations);
+          entry.annotations = sanitized;
           entry.failures = sanitizeFailures(
             extractFailures(
               Array.isArray(lastResult?.errors)

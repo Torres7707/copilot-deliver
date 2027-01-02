@@ -6,15 +6,13 @@ import {
 } from './playwright-reporter-execution.js';
 import { extractFailures } from './playwright-reporter-failures.js';
 import {
-  collectExplicitAcIds,
   collectLegacyAcIds,
   deriveTestId,
   extractAnnotationValue,
-  extractSpecBindingFromAnnotations,
   isImageAttachment,
   normalizeStatus,
   parseAxeAttachmentBody,
-  resolveEntryMode,
+  resolveEntryAttribution,
   resolveProjectName,
   resolveTestFile,
   resolveTestLocation,
@@ -252,7 +250,7 @@ export class CopilotDeliverPlaywrightReporter {
     result: PlaywrightTestResultLike,
     annotations: PlaywrightAnnotationLike[],
   ): void {
-    const sanitizedAnnotations = sanitizeAnnotations(annotations);
+    const [sanitizedAnnotations, annotationsTruncated] = sanitizeAnnotations(annotations);
     const sanitizedState = extractAnnotationValue(sanitizedAnnotations, 'state');
     if (sanitizedState !== undefined) {
       entry.state = sanitizeText(sanitizedState, MAX_STATE_LENGTH);
@@ -285,21 +283,17 @@ export class CopilotDeliverPlaywrightReporter {
             ? 'annotation'
             : undefined;
 
-    entry.mode = resolveEntryMode(annotations, this.options.mode ?? this.executionContext.mode);
-    entry.explicitAcIds = collectExplicitAcIds(annotations);
-    const specBinding = extractSpecBindingFromAnnotations(annotations);
-    if (specBinding.ambiguous) {
+    const attribution = resolveEntryAttribution({}, annotations);
+    entry.mode = attribution.mode ?? this.options.mode ?? this.executionContext.mode ?? 'ui';
+    entry.explicitAcIds = attribution.explicitAcIds ?? [];
+    if (attribution.bindingAmbiguous || annotationsTruncated) {
       entry.bindingAmbiguous = true;
     }
-    // A unique path or digest survives a mode-only conflict, so a foreign spec
-    // keeps its attribution instead of silently joining this spec.
-    if (!specBinding.pathAmbiguous && !specBinding.shaAmbiguous) {
-      if (specBinding.specPath !== undefined) {
-        entry.specPath = specBinding.specPath;
-      }
-      if (specBinding.specSha256 !== undefined) {
-        entry.specSha256 = specBinding.specSha256;
-      }
+    if (attribution.specPath !== undefined) {
+      entry.specPath = attribution.specPath;
+    }
+    if (attribution.specSha256 !== undefined) {
+      entry.specSha256 = attribution.specSha256;
     }
     entry.annotations = sanitizedAnnotations;
     entry.failures = sanitizeFailures(extractFailures(result.errors, this.rootDir));

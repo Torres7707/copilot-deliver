@@ -2,7 +2,12 @@ import path from 'node:path';
 import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import {
   MODE_ANNOTATION_TYPES,
+  collectAnnotationModes,
   extractSpecBindingFromAnnotations,
+  mergeSpecAttribution,
+  modeAmbiguousInAnnotations,
+  resolveAttributionAxis,
+  sameAcIdSet,
 } from './playwright-reporter-attribution.js';
 export {
   collectAnnotationModes,
@@ -196,6 +201,74 @@ export function collectExplicitAcIds(
     }
   }
   return extractAcIds(parts.join(' '));
+}
+
+export interface EntryAttributionInput {
+  specPath?: string;
+  specSha256?: string;
+  mode?: EvidenceMode;
+  explicitAcIds?: readonly string[];
+  bindingAmbiguous?: boolean;
+}
+
+export interface EntryAttribution {
+  specPath?: string;
+  specSha256?: string;
+  mode?: EvidenceMode;
+  explicitAcIds?: string[];
+  bindingAmbiguous: boolean;
+}
+
+/**
+ * Resolves every attribution axis from raw (pre-truncation) annotations and
+ * optional flat fields. Each axis is judged independently so a digest conflict
+ * never discards a uniquely determined path.
+ */
+export function resolveEntryAttribution(
+  flat: EntryAttributionInput,
+  annotations: readonly PlaywrightAnnotationLike[],
+): EntryAttribution {
+  const specBinding = extractSpecBindingFromAnnotations(annotations);
+  const spec = mergeSpecAttribution(
+    {
+      ...(flat.specPath !== undefined ? { specPath: flat.specPath } : {}),
+      ...(flat.specSha256 !== undefined ? { specSha256: flat.specSha256 } : {}),
+    },
+    specBinding,
+  );
+  const modes = collectAnnotationModes(annotations);
+  const annotatedMode = modes.length === 1 ? modes[0] : undefined;
+  const modeAxis = resolveAttributionAxis(
+    flat.mode,
+    annotatedMode,
+    (left, right) => left === right,
+    modeAmbiguousInAnnotations(annotations),
+  );
+  const flatAcIds =
+    flat.explicitAcIds !== undefined && flat.explicitAcIds.length > 0
+      ? [...flat.explicitAcIds]
+      : undefined;
+  const annotatedAcIds = collectExplicitAcIds(annotations);
+  const acAxis = resolveAttributionAxis(
+    flatAcIds,
+    annotatedAcIds.length > 0 ? annotatedAcIds : undefined,
+    sameAcIdSet,
+  );
+  const bindingAmbiguous =
+    flat.bindingAmbiguous === true ||
+    spec.conflict ||
+    spec.ambiguous ||
+    modeAxis.conflict ||
+    modeAxis.ambiguous ||
+    acAxis.conflict ||
+    acAxis.ambiguous;
+  return {
+    ...(spec.specPath !== undefined ? { specPath: spec.specPath } : {}),
+    ...(spec.specSha256 !== undefined ? { specSha256: spec.specSha256 } : {}),
+    ...(modeAxis.value !== undefined ? { mode: modeAxis.value } : {}),
+    ...(acAxis.value !== undefined ? { explicitAcIds: acAxis.value } : {}),
+    bindingAmbiguous,
+  };
 }
 
 export function hasAmbiguousBindingAnnotations(

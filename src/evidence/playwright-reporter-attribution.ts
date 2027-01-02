@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { EvidenceMode } from '../core/spec-parser.js';
+import { isTruncatedSanitizedText } from './playwright-reporter-sanitize.js';
 import type { PlaywrightAnnotationLike } from './playwright-reporter-types.js';
 
 export const SPEC_PATH_ANNOTATION_TYPES = new Set(['spec', 'spec-path', 'specpath']);
@@ -93,7 +94,9 @@ export interface SpecBindingFromAnnotations {
 export function extractSpecBindingFromAnnotations(
   annotations: readonly PlaywrightAnnotationLike[],
 ): SpecBindingFromAnnotations {
-  const paths = collectDistinctAnnotationValues(annotations, SPEC_PATH_ANNOTATION_TYPES);
+  const paths = collectDistinctAnnotationValues(annotations, SPEC_PATH_ANNOTATION_TYPES).filter(
+    (value) => !isTruncatedSanitizedText(value),
+  );
   const shas = collectDistinctAnnotationValues(annotations, SPEC_SHA_ANNOTATION_TYPES);
   const pathAmbiguous = paths.length > 1;
   const shaAmbiguous = shas.length > 1;

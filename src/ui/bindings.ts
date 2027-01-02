@@ -178,7 +178,12 @@ export function bindEvidenceReport(input: BindEvidenceReportInput): EvidenceBind
         latestConflict = true;
       }
       recordUnbound(latest.test, ac.id, codes);
-      if (!latest.reasons.includes('SPEC_MISMATCH')) {
+      // Foreign or undetermined attribution must not contribute failure
+      // assertions to the target AC; only proven target retries keep them.
+      const attributableFailure =
+        !latest.reasons.includes('SPEC_MISMATCH') &&
+        (!latest.reasons.includes('BINDING_CONFLICT') || hadEarlierSuccess);
+      if (attributableFailure) {
         latestInvalidAssertions.push(...failureAssertionsFromRawTest(latest.test));
       }
     }

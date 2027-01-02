@@ -106,9 +106,18 @@ export function sanitizeText(value: string, maxLength: number): string {
   return `${sanitized.slice(0, maxLength - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
 }
 
+export function isTruncatedSanitizedText(value: string): boolean {
+  return value.length === MAX_ANNOTATION_DESCRIPTION_LENGTH && value.endsWith(TRUNCATION_SUFFIX);
+}
+
+/**
+ * Sanitizes annotations: filters disallowed types, truncates descriptions,
+ * and enforces a max count. Returns both the sanitized array and a flag
+ * indicating whether annotations were truncated (count exceeded max).
+ */
 export function sanitizeAnnotations(
   annotations: readonly PlaywrightAnnotationLike[],
-): PlaywrightAnnotationLike[] {
+): [sanitized: PlaywrightAnnotationLike[], wasTruncated: boolean] {
   const sanitized: PlaywrightAnnotationLike[] = [];
   for (const annotation of annotations) {
     const type = annotation.type.trim().toLowerCase();
@@ -127,10 +136,16 @@ export function sanitizeAnnotations(
     }
     sanitized.push(output);
     if (sanitized.length >= MAX_ANNOTATION_COUNT) {
-      break;
+      // Check if there are more allowed annotations that would have been added
+      const wasTruncated = annotations.slice(sanitized.length).some(
+        (ann) =>
+          ALLOWED_ANNOTATION_TYPES.has(ann.type.trim().toLowerCase()) &&
+          (typeof ann.description !== 'string' || ann.description.trim().length > 0),
+      );
+      return [sanitized, wasTruncated];
     }
   }
-  return sanitized;
+  return [sanitized, false];
 }
 
 export function sanitizeFailures(

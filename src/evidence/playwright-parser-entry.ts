@@ -1,34 +1,19 @@
 import { extractAcIds, type EvidenceMode } from '../core/spec-parser.js';
 import {
-  collectAnnotationModes,
-  collectExplicitAcIds,
-  extractSpecBindingFromAnnotations,
-  mergeSpecAttribution,
-  modeAmbiguousInAnnotations,
   parseAnnotationArray,
-  resolveAttributionAxis,
-  sameAcIdSet,
-  type SpecBindingFromAnnotations,
+  resolveEntryAttribution,
 } from './playwright-reporter-provenance.js';
 import {
   sanitizeAnnotations,
   sanitizeFailures,
 } from './playwright-reporter-sanitize.js';
 import type {
-  PlaywrightAnnotationLike,
   PlaywrightReporterFailure,
   PlaywrightReporterFailureLocation,
   PlaywrightReporterTestEntry,
   PlaywrightReporterTestLocation,
   PlaywrightViewportSource,
 } from './playwright-reporter-types.js';
-
-const EMPTY_SPEC_BINDING: SpecBindingFromAnnotations = {
-  ambiguous: false,
-  pathAmbiguous: false,
-  shaAmbiguous: false,
-  modeAmbiguous: false,
-};
 
 function asRecord(raw: unknown): Record<string, unknown> | undefined {
   return typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : undefined;
@@ -41,20 +26,6 @@ function optionalNonEmptyString(rec: Record<string, unknown>, key: string): stri
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function singleAnnotationMode(
-  annotations: readonly PlaywrightAnnotationLike[] | undefined,
-): EvidenceMode | undefined {
-  if (annotations === undefined) {
-    return undefined;
-  }
-  const modes = collectAnnotationModes(annotations);
-  return modes.length === 1 ? modes[0] : undefined;
-}
-
-function nonEmptyAcIds(ids: readonly string[] | undefined): string[] | undefined {
-  return ids !== undefined && ids.length > 0 ? [...ids] : undefined;
 }
 
 function optionalNonNegativeInt(rec: Record<string, unknown>, key: string): number | undefined {
@@ -179,54 +150,39 @@ export function applyExtendedEntryFields(
   const projectName = optionalNonEmptyString(rec, 'projectName');
   if (projectName !== undefined) entry.projectName = projectName;
 
-  const annotations = Array.isArray(rec.annotations)
-    ? sanitizeAnnotations(parseAnnotationArray(rec.annotations))
+  const rawAnnotations = Array.isArray(rec.annotations)
+    ? parseAnnotationArray(rec.annotations)
     : undefined;
-  if (annotations !== undefined) entry.annotations = annotations;
+  if (rawAnnotations !== undefined) {
+    const [sanitized] = sanitizeAnnotations(rawAnnotations);
+    entry.annotations = sanitized;
+  }
 
-  const specFromAnnotations: SpecBindingFromAnnotations =
-    annotations !== undefined
-      ? extractSpecBindingFromAnnotations(annotations)
-      : EMPTY_SPEC_BINDING;
+  // Attribution is judged per field on raw annotations before display
+  // truncation/redaction; the sanitized annotations are only for display.
   const flatSpecPath = optionalNonEmptyString(rec, 'specPath');
   const flatSpecSha256 = optionalNonEmptyString(rec, 'specSha256');
-  const specAttribution = mergeSpecAttribution(
+  const flatMode = normalizeModeValue(rec.mode);
+  const flatAcIds = parseExplicitAcIds(rec.explicitAcIds);
+  const attribution = resolveEntryAttribution(
     {
       ...(flatSpecPath !== undefined ? { specPath: flatSpecPath } : {}),
       ...(flatSpecSha256 !== undefined ? { specSha256: flatSpecSha256 } : {}),
+      ...(flatMode !== undefined ? { mode: flatMode } : {}),
+      ...(flatAcIds !== undefined && flatAcIds.length > 0 ? { explicitAcIds: flatAcIds } : {}),
+      ...(rec.bindingAmbiguous === true ? { bindingAmbiguous: true } : {}),
     },
-    specFromAnnotations,
+    rawAnnotations ?? [],
   );
-
-  // Every attribution axis uses the same conflict rule: a flat field that
-  // disagrees with the annotations is rejected instead of silently winning.
-  const modeAttribution = resolveAttributionAxis(
-    normalizeModeValue(rec.mode),
-    singleAnnotationMode(annotations),
-    (left, right) => left === right,
-    annotations !== undefined && modeAmbiguousInAnnotations(annotations),
-  );
-  const acAttribution = resolveAttributionAxis(
-    nonEmptyAcIds(parseExplicitAcIds(rec.explicitAcIds)),
-    nonEmptyAcIds(
-      annotations !== undefined ? collectExplicitAcIds(annotations) : undefined,
-    ),
-    sameAcIdSet,
-  );
-
-  const conflict =
-    specAttribution.conflict || modeAttribution.conflict || acAttribution.conflict;
-  const ambiguous =
-    specAttribution.ambiguous || modeAttribution.ambiguous || acAttribution.ambiguous;
-  if (rec.bindingAmbiguous === true || conflict || ambiguous) {
+  if (attribution.bindingAmbiguous) {
     entry.bindingAmbiguous = true;
   }
-  if (specAttribution.specPath !== undefined) entry.specPath = specAttribution.specPath;
-  if (specAttribution.specSha256 !== undefined) {
-    entry.specSha256 = specAttribution.specSha256;
+  if (attribution.specPath !== undefined) entry.specPath = attribution.specPath;
+  if (attribution.specSha256 !== undefined) entry.specSha256 = attribution.specSha256;
+  if (attribution.mode !== undefined) entry.mode = attribution.mode;
+  if (attribution.explicitAcIds !== undefined) {
+    entry.explicitAcIds = attribution.explicitAcIds;
   }
-  if (modeAttribution.value !== undefined) entry.mode = modeAttribution.value;
-  if (acAttribution.value !== undefined) entry.explicitAcIds = acAttribution.value;
 
   const viewportSource = rec.viewportSource;
   if (
