@@ -39,6 +39,7 @@ export type RedCaseKind =
   | 'passed'
   | 'skipped'
   | 'logic_sources_present'
+  | 'missing_viewport_state'
   | 'invalid_case';
 
 export interface RedCaseResult {
@@ -105,7 +106,7 @@ const ENVIRONMENT_PATTERNS: readonly RegExp[] = [
   /cannot find module/i,
   /failed to compile|compile(?:r)? error|typescript error/i,
   /test setup failed|beforeAll failed|beforeEach failed|global setup failed/i,
-  /\btimed?\s?out\b|timeout exceeded/i,
+  /\btimed out\b|timeout exceeded|TimeoutError/i,
 ];
 
 const ASSERTION_PATTERN =
@@ -130,12 +131,21 @@ function failureMessage(failure: RedFailure): string {
 }
 
 function isEnvironmentFailure(failure: RedFailure): boolean {
+  if (failure.expected !== undefined || failure.actual !== undefined) {
+    // A failure carrying the expected and actual values is a business assertion, not a
+    // broken environment (a Playwright expect() message also mentions a timeout).
+    return false;
+  }
   const text = failureMessage(failure);
   return ENVIRONMENT_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 function looksLikeAssertionFailure(failure: RedFailure): boolean {
-  return failure.expected !== undefined || failure.actual !== undefined || ASSERTION_PATTERN.test(failure.message);
+  return (
+    failure.expected !== undefined ||
+    failure.actual !== undefined ||
+    ASSERTION_PATTERN.test(failure.message)
+  );
 }
 
 export function classifyRedCase(observation: RedCaseObservation): RedCaseResult {
@@ -180,9 +190,7 @@ export function classifyRedCase(observation: RedCaseObservation): RedCaseResult 
     return { kind: 'environment_error', reasons: ['ENVIRONMENT_ERROR'] };
   }
   const assertionFailure = observation.failures.find(
-    (failure) =>
-      !isEnvironmentFailure(failure) &&
-      (looksLikeAssertionFailure(failure) || failure.location !== undefined),
+    (failure) => !isEnvironmentFailure(failure) && looksLikeAssertionFailure(failure),
   );
   if (assertionFailure === undefined) {
     return { kind: 'no_assertion', reasons: ['NO_BUSINESS_ASSERTION'] };
@@ -191,6 +199,13 @@ export function classifyRedCase(observation: RedCaseObservation): RedCaseResult 
   const repoLocation = location?.file !== undefined ? normalizeRepoPath(location.file) : undefined;
   if (location === undefined || repoLocation === undefined || location.line < 1) {
     return { kind: 'no_assertion', reasons: ['ASSERTION_LOCATION_MISSING'] };
+  }
+  if (observation.mode === 'ui') {
+    const viewport = observation.viewport?.trim() ?? '';
+    const state = observation.state?.trim() ?? '';
+    if (viewport.length === 0 || state.length === 0) {
+      return { kind: 'missing_viewport_state', reasons: ['VIEWPORT_STATE_MISSING'] };
+    }
   }
   return {
     kind: 'real_red',
