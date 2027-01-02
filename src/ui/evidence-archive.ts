@@ -245,43 +245,48 @@ export async function isolateEvidenceArtifacts(
     path.join(outputDir, 'archive', `${input.runId}-round-${input.round}-${stamp}-${randomUUID().slice(0, 8)}`),
     'archive directory',
   );
+  // Validate archiveDir parent components BEFORE lstat/mkdir to reject symlinks in path
+  await assertSafeDirectory(realRoot, path.dirname(archiveDir), 'archive parent directory', { allowMissing: true });
   if ((await safeLstat(archiveDir)) !== null) {
     fail(`Archive directory already exists: ${archiveDir}`);
   }
 
-  const candidates: Array<{ source: string; name: string }> = OLD_EVIDENCE_FILES.map((name) => ({
-    source: path.join(outputDir, name),
-    name,
-  }));
-
-  // Add configured unit test report path
+  const candidates: Array<{ source: string; name: string }> = [];
+  const seenSources = new Set<string>();
+  const addCandidate = (source: string, name: string): void => {
+    const resolvedSource = path.resolve(source);
+    if (seenSources.has(resolvedSource)) return;
+    seenSources.add(resolvedSource);
+    candidates.push({ source: resolvedSource, name });
+  };
+  for (const name of OLD_EVIDENCE_FILES) {
+    addCandidate(path.join(outputDir, name), name);
+  }
   if (input.config?.evidence.unit.reportPath) {
-    const reportPath = path.resolve(realRoot, input.config.evidence.unit.reportPath);
-    candidates.push({ source: reportPath, name: 'unit-report-configured' });
+    addCandidate(path.resolve(realRoot, input.config.evidence.unit.reportPath), 'unit-report-configured');
   }
-
-  // Add configured coverage report path
   if (input.config?.evidence.unit.coverageReportPath && input.config.evidence.unit.coverageFormat !== 'none') {
-    const coveragePath = path.resolve(realRoot, input.config.evidence.unit.coverageReportPath);
-    candidates.push({ source: coveragePath, name: 'coverage-report-configured' });
+    addCandidate(path.resolve(realRoot, input.config.evidence.unit.coverageReportPath), 'coverage-report-configured');
   }
+  if (input.config?.evidence.playwrightReportPath) {
+    addCandidate(path.resolve(realRoot, input.config.evidence.playwrightReportPath), 'playwright-report-configured');
+  }
+  if (input.config?.evidence.axeReportPath) {
+    addCandidate(path.resolve(realRoot, input.config.evidence.axeReportPath), 'axe-report-configured');
+  }
+  addCandidate(path.join(realRoot, 'test-results'), 'test-results');
+  addCandidate(roundDir, 'round');
 
-  candidates.push({ source: path.join(realRoot, 'test-results'), name: 'test-results' });
-  candidates.push({ source: roundDir, name: 'round' });
-
-  // Validate archiveDir parent components BEFORE mkdir to reject symlinks in path
-  await assertSafeDirectory(realRoot, path.dirname(archiveDir), 'archive parent directory', { allowMissing: true });
-
-  const archived: ArchivedOldArtifact[] = [];
-  await mkdir(archiveDir, { recursive: true });
+  // Phase 1: validate every candidate with zero filesystem mutations.
+  const prepared: Array<{ from: string; to: string; kind: 'file' | 'directory' }> = [];
   for (const candidate of candidates) {
     const candidatePath = path.resolve(candidate.source);
-
-    // Validate candidate is within root before lstat
-    if (!isContainedWithinRoot(realRoot, candidatePath)) {
-      continue;
+    if (candidatePath === path.resolve(realRoot)) {
+      fail(`Refusing to archive the repository root: ${candidatePath}`);
     }
-
+    if (!isContainedWithinRoot(realRoot, candidatePath)) {
+      fail(`Candidate archive path escapes the repository root: ${candidatePath}`);
+    }
     // Validate all path components BEFORE lstat to catch symlinks in parent directories
     await assertSafeDirectory(realRoot, path.dirname(candidatePath), 'candidate parent directory', { allowMissing: true });
 
@@ -299,14 +304,21 @@ export async function isolateEvidenceArtifacts(
     if ((await safeLstat(to)) !== null) {
       fail(`Archive destination already exists: ${to}`);
     }
-    await rename(candidatePath, to);
+    prepared.push({ from: candidatePath, to, kind: info.isDirectory() ? 'directory' : 'file' });
+  }
+
+  // Phase 2: every candidate and archiveDir passed validation; perform mutations.
+  const archived: ArchivedOldArtifact[] = [];
+  await mkdir(archiveDir, { recursive: true });
+  for (const item of prepared) {
+    await rename(item.from, item.to);
     const entry: ArchivedOldArtifact = {
-      from: candidatePath,
-      to,
-      kind: info.isDirectory() ? 'directory' : 'file',
+      from: item.from,
+      to: item.to,
+      kind: item.kind,
     };
-    if (info.isFile()) {
-      entry.sha256 = createHash('sha256').update(await readFile(to)).digest('hex');
+    if (item.kind === 'file') {
+      entry.sha256 = createHash('sha256').update(await readFile(item.to)).digest('hex');
     }
     archived.push(entry);
   }
@@ -426,11 +438,14 @@ export async function copyArchivedArtifact(input: {
   await ensureSafeDirectory(realRoot, destDir, 'attachments directory');
   const prior = await safeLstat(dest);
   if (prior !== null) {
-    fail(`Archived attachment destination already exists: ${dest}`);
-  }
-  const existing = await readFile(dest).catch(() => null);
-  if (existing !== null && computeSha256Bytes(existing) !== sha256) {
-    fail(`Archived attachment destination is stale: ${dest}`);
+    if (prior.isSymbolicLink() || !prior.isFile() || prior.nlink !== 1) {
+      fail(`Archived attachment destination is not a regular single-link file: ${dest}`);
+    }
+    const existing = await readFile(dest);
+    if (computeSha256Bytes(existing) !== sha256) {
+      fail(`Archived attachment destination is stale: ${dest}`);
+    }
+    return { relPath, sha256, bytes };
   }
   await writeFile(dest, bytes, { flag: 'wx' });
   return { relPath, sha256, bytes };

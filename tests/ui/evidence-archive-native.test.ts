@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { link, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DeliverConfig } from '../../src/core/config.js';
 import { CopilotDeliverPlaywrightReporter, serializeUiExecutionContext, type UiExecutionContext } from '../../src/evidence/playwright-reporter.js';
 import { copyArchivedArtifact, isolateEvidenceArtifacts } from '../../src/ui/evidence-archive.js';
 import { archiveStrictEvidenceRound, verifyStrictEvidenceRound, type StrictEvidenceExpectation } from '../../src/ui/evidence.js';
-import { sealedAttachmentIndex } from '../../src/ui/evidence-index.js';
+import { sealedAttachmentIndex, sealedAttachmentKey } from '../../src/ui/evidence-index.js';
 import { cleanupTempDirs, copyFixturePng, createTempDir, realGit, realRunner } from '../evidence/evidence-test-helpers.js';
 
 afterEach(cleanupTempDirs);
@@ -173,6 +173,75 @@ describe('T08 archive: configured isolation & pre-mkdir/pre-rename component che
         round: 1,
       }),
     ).rejects.toThrow(/symlink/i);
+  });
+
+  it('fails before creating archiveDir or moving existing reports when a configured path traverses a symlink', async () => {
+    const dir = await createTempDir('t08-pre-mkdir-symlink-');
+    const evidenceDir = path.join(dir, '.copilot-deliver', 'evidence');
+    await mkdir(evidenceDir, { recursive: true });
+    const rawPath = path.join(evidenceDir, 'playwright-raw.json');
+    await writeFile(rawPath, '{"stale":true}', 'utf8');
+    const externalDir = await createTempDir('t08-pre-mkdir-external-');
+    await symlink(externalDir, path.join(dir, 'linked-reports'));
+    const config = {
+      evidence: {
+        outputDir: '.copilot-deliver/evidence',
+        unit: { reportPath: 'linked-reports/unit.json', coverageFormat: 'none' },
+      },
+    } as unknown as DeliverConfig;
+
+    await expect(
+      isolateEvidenceArtifacts({ cwd: dir, runId: 'run-1', round: 1, config }),
+    ).rejects.toThrow(/symlink|traverses/i);
+
+    await expect(lstat(path.join(evidenceDir, 'archive'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(rawPath, 'utf8')).resolves.toBe('{"stale":true}');
+  });
+
+  it('fails closed when a configured report path escapes the repository root', async () => {
+    const dir = await createTempDir('t08-out-of-root-');
+    const externalDir = await createTempDir('t08-out-of-root-external-');
+    const externalReport = path.join(externalDir, 'unit.json');
+    await writeFile(externalReport, '{"testResults":[]}', 'utf8');
+    const config = {
+      evidence: {
+        outputDir: '.copilot-deliver/evidence',
+        unit: { reportPath: externalReport, coverageFormat: 'none' },
+      },
+    } as unknown as DeliverConfig;
+
+    await expect(
+      isolateEvidenceArtifacts({ cwd: dir, runId: 'run-1', round: 1, config }),
+    ).rejects.toThrow(/escape|contained|root/i);
+    await expect(lstat(path.join(dir, '.copilot-deliver', 'evidence', 'archive'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(externalReport, 'utf8')).resolves.toBe('{"testResults":[]}');
+  });
+
+  it('isolates configured playwrightReportPath and axeReportPath artifacts', async () => {
+    const dir = await createTempDir('t08-configured-pw-axe-');
+    await mkdir(path.join(dir, 'reports'), { recursive: true });
+    const pwPath = path.join(dir, 'reports', 'pw.json');
+    const axePath = path.join(dir, 'reports', 'axe.json');
+    await writeFile(pwPath, '{"stale":"pw"}', 'utf8');
+    await writeFile(axePath, '{"violations":[]}', 'utf8');
+    const config = {
+      evidence: {
+        outputDir: '.copilot-deliver/evidence',
+        playwrightReportPath: 'reports/pw.json',
+        axeReportPath: 'reports/axe.json',
+        unit: { coverageFormat: 'none' },
+      },
+    } as unknown as DeliverConfig;
+
+    const result = await isolateEvidenceArtifacts({ cwd: dir, runId: 'run-1', round: 1, config });
+    expect(result.archived).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'file', from: pwPath }),
+        expect.objectContaining({ kind: 'file', from: axePath }),
+      ]),
+    );
+    await expect(lstat(pwPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(lstat(axePath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
 
@@ -442,9 +511,9 @@ describe('T08 archive: multi-attachment indexing and faithful raw report bytes',
     ];
 
     const index = sealedAttachmentIndex(entries);
-    // After our fix, the Map now has 1 key (test1) with an array of 2 values (multiple viewports)
+    // After our fix, the Map now has 1 key (AC-1, test1) with an array of 2 values (multiple viewports)
     expect(index.screenshots.size).toBe(1);
-    expect(index.screenshots.get('test1')).toHaveLength(2);
+    expect(index.screenshots.get(sealedAttachmentKey('AC-1', 'test1'))).toHaveLength(2);
   });
 
   it('post-sealing verification reads only sealed copies and rejects when source files deleted', async () => {
@@ -552,5 +621,129 @@ describe('T08 archive: multi-attachment indexing and faithful raw report bytes',
     const sealedBytes = await readFile(isolation.paths.rawReportPath);
     expect(sha256(sealedBytes)).toBe(expectedSha);
     expect(JSON.parse(sealedBytes.toString('utf8'))).toEqual(testReport);
+  });
+});
+
+describe('T08 archive: shared attachments across multiple ACs', () => {
+  it('seals and re-verifies one test annotated for AC-1 and AC-2 sharing a screenshot and axe file', async () => {
+    const dir = await createTempDir('t08-shared-ac-');
+    await realRunner.run('git', ['init', '-b', 'main'], { cwd: dir });
+    await realRunner.run('git', ['config', 'user.name', 'T08'], { cwd: dir });
+    await realRunner.run('git', ['config', 'user.email', 't08@test'], { cwd: dir });
+    await realRunner.run('git', ['config', 'commit.gpgsign', 'false'], { cwd: dir });
+
+    const spec = '# Shared\n## Contract\nShared test.\n## Acceptance Criteria\n- AC-1: First criterion.\n- AC-2: Second criterion.\n## Out of Scope\n- None.\n';
+    await mkdir(path.join(dir, 'docs', 'specs'), { recursive: true });
+    await writeFile(path.join(dir, 'docs', 'specs', 'test.md'), spec, 'utf8');
+    await writeFile(
+      path.join(dir, '.copilot-deliver.json'),
+      JSON.stringify({
+        version: 1,
+        evidence: {
+          viewports: ['1440x900'],
+          requireAxe: true,
+          unit: { runner: 'vitest', reportFormat: 'jest-json', coverageFormat: 'none' },
+        },
+      }),
+      'utf8',
+    );
+
+    const commitSha = await realGit.addAllAndCommit(dir, 'shared ac baseline');
+    const tree = await realRunner.run('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir });
+    const treeSha = tree.stdout.trim();
+    const specSha256 = sha256(await readFile(path.join(dir, 'docs', 'specs', 'test.md')));
+    const configSha256 = sha256(await readFile(path.join(dir, '.copilot-deliver.json')));
+
+    const isolation = await isolateEvidenceArtifacts({ cwd: dir, runId: 'run-shared', round: 1 });
+    const shot = path.join(dir, 'shots', 'shared.png');
+    await copyFixturePng(shot);
+    const axePath = path.join(dir, 'axe', 'shared.json');
+    await mkdir(path.dirname(axePath), { recursive: true });
+    await writeFile(axePath, '{"violations":[]}', 'utf8');
+
+    const previous = process.env.COPILOT_DELIVER_UI_EXECUTION_JSON;
+    process.env.COPILOT_DELIVER_UI_EXECUTION_JSON = serializeUiExecutionContext({
+      runId: 'run-shared',
+      round: 1,
+      commitSha,
+      specPath: 'docs/specs/test.md',
+      specSha256,
+      treeSha,
+      configSha256,
+      mode: 'ui',
+    } satisfies UiExecutionContext);
+    try {
+      const reporter = new CopilotDeliverPlaywrightReporter({
+        outputFile: isolation.paths.rawReportPath,
+        rootDir: dir,
+      });
+      reporter.onBegin({ rootDir: dir, projects: [{ name: 'desktop', use: { viewport: { width: 1440, height: 900 } } }] });
+      reporter.onTestEnd(
+        {
+          id: 'case-shared',
+          title: 'AC-1 and AC-2 share one case',
+          titlePath: () => ['Shared', 'AC-1 and AC-2 share one case'],
+          location: { file: path.join(dir, 'tests', 'shared.spec.ts'), line: 10, column: 2 },
+          parent: { project: () => ({ name: 'desktop' }) },
+          annotations: [
+            { type: 'ac', description: 'AC-1, AC-2' },
+            { type: 'spec', description: 'docs/specs/test.md' },
+            { type: 'spec-sha256', description: specSha256 },
+            { type: 'state', description: 'loaded' },
+          ],
+        },
+        {
+          status: 'passed',
+          duration: 10,
+          attachments: [
+            { name: 'desktop-shot', contentType: 'image/png', path: path.relative(dir, shot) },
+            { name: 'shared-axe', contentType: 'application/json', path: path.relative(dir, axePath) },
+          ],
+        },
+      );
+      await reporter.onEnd({ status: 'passed' });
+    } finally {
+      if (previous === undefined) delete process.env.COPILOT_DELIVER_UI_EXECUTION_JSON;
+      else process.env.COPILOT_DELIVER_UI_EXECUTION_JSON = previous;
+    }
+
+    const expectation: StrictEvidenceExpectation = {
+      cwd: dir,
+      specPath: 'docs/specs/test.md',
+      specSha256,
+      runId: 'run-shared',
+      round: 1,
+      commitSha,
+      treeSha,
+      configSha256,
+      roundStartedAt: new Date(Date.now() - 5000).toISOString(),
+      viewports: ['1440x900'],
+      requireAxe: true,
+    };
+    const built = await archiveStrictEvidenceRound({
+      ...expectation,
+      reportPath: isolation.paths.rawReportPath,
+      roundDir: isolation.paths.roundDir,
+    });
+
+    expect(built.ok).toBe(true);
+    expect(built.manifest.entries).toHaveLength(2);
+    for (const entry of built.manifest.entries) {
+      expect(entry.status).toBe('verified');
+      expect(entry.axeViolations).toBe(0);
+      expect(entry.axeVerified).toBe(true);
+      expect(entry.axeAttachments).toHaveLength(1);
+      expect(entry.screenshots).toHaveLength(1);
+    }
+    const verified = await verifyStrictEvidenceRound({
+      cwd: dir,
+      manifestPath: built.manifestPath,
+      expectedCommitSha: commitSha,
+      expectedRunId: 'run-shared',
+      expectedRound: 1,
+    });
+    expect(verified.reasonCodes).not.toContain('MANIFEST_ENTRY_MISMATCH');
+    expect(verified.mismatches).toEqual([]);
+    expect(verified.ok).toBe(true);
   });
 });

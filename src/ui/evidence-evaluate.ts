@@ -20,7 +20,7 @@ import {
   type ParsedPlaywrightReport,
 } from '../evidence/playwright-parser.js';
 import { evaluateStrictLogicAc, loadLogicInputs } from './evidence-logic.js';
-import { firstLogicArchive, type SealedAttachmentIndex } from './evidence-index.js';
+import { firstLogicArchive, sealedAttachmentKey, type SealedAttachmentIndex } from './evidence-index.js';
 import { assertFreshReportPath, copyArchivedArtifact } from './evidence-archive.js';
 import { isContainedWithinRoot } from '../evidence/helpers.js';
 import type { EvidenceBindingResult } from './bindings.js';
@@ -142,12 +142,15 @@ interface AxeSnapshot {
 
 async function collectAxeForTest(
   test: PlaywrightReporterTestEntry,
+  acId: string,
   testId: string,
   ctx: StrictEvaluateInput,
   attachmentsOut: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }>,
+  sealedCursor: Map<string, number>,
 ): Promise<AxeSnapshot> {
   const snapshot: AxeSnapshot = { sawSource: false, violations: 0, notes: [], failed: false };
-  const sealedList = ctx.sealed?.axe.get(testId);
+  const key = sealedAttachmentKey(acId, testId);
+  const sealedList = ctx.sealed?.axe.get(key);
   const sealedMode = !ctx.archiveAttachments;
   if (sealedMode) {
     if (sealedList === undefined) {
@@ -158,7 +161,15 @@ async function collectAxeForTest(
       snapshot.notes.push(`Missing archived axe attachment for case ${testId}`);
       return snapshot;
     }
-    for (const sealed of sealedList) {
+    const expected = test.axe.filter((item) => item.path !== undefined).length;
+    const start = sealedCursor.get(key) ?? 0;
+    const sealedReplay = sealedList.slice(start, start + expected);
+    sealedCursor.set(key, start + sealedReplay.length);
+    if (sealedReplay.length < expected) {
+      snapshot.failed = true;
+      snapshot.notes.push(`Missing archived axe attachment for case ${testId}`);
+    }
+    for (const sealed of sealedReplay) {
       try {
         const file = await attachment({
           archivedRelPath: sealed.path,
@@ -274,6 +285,8 @@ async function evaluateStrictUiAc(
   let failed = false;
   let incomplete = reasons.length > 0;
   const axeAttachmentsOut: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }> = [];
+  const sealedShotCursors = new Map<string, number>();
+  const sealedAxeCursor = new Map<string, number>();
 
   if (binding.status !== 'bound' || binding.tests.length === 0) {
     return { ...emptyEntry(ac, reasons, notes), testBindings: binding.tests, screenshots };
@@ -306,10 +319,11 @@ async function evaluateStrictUiAc(
       notes.push(`No screenshot attachment for case ${bound.testId}`);
     }
     // Process all screenshots for this bound test (may be multiple viewports/states)
-    const sealedShotList = ctx.sealed?.screenshots.get(bound.testId);
-    let sealedShotIndex = 0;
+    const sealedShotKey = sealedAttachmentKey(ac.id, bound.testId);
+    const sealedShotList = ctx.sealed?.screenshots.get(sealedShotKey);
     for (const image of raw.images) {
       try {
+        const sealedShotIndex = sealedShotCursors.get(sealedShotKey) ?? 0;
         const sealedShot = sealedShotList?.[sealedShotIndex];
         const file = await attachment({
           ...(sealedShot !== undefined
@@ -320,7 +334,7 @@ async function evaluateStrictUiAc(
           kind: 'image',
           ctx,
         });
-        sealedShotIndex++;
+        sealedShotCursors.set(sealedShotKey, sealedShotIndex + 1);
         screenshots.push({
           path: file.relPath,
           sha256: file.sha256,
@@ -337,7 +351,7 @@ async function evaluateStrictUiAc(
       }
     }
     const axeAttachments: Array<{ path: string; sha256: string; testId: string; sourcePath?: string }> = [];
-    const axe = await collectAxeForTest(raw, bound.testId, ctx, axeAttachments);
+    const axe = await collectAxeForTest(raw, ac.id, bound.testId, ctx, axeAttachments, sealedAxeCursor);
     axeAttachmentsOut.push(...axeAttachments);
     if (axe.sawSource) sawAxeSource = true;
     axeViolations += axe.violations;

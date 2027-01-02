@@ -110,6 +110,31 @@ describe('T08 sealed round independence and artifact integrity', () => {
     await expect(copyArchivedArtifact({ sourcePath: shot, roundDir: isolation.paths.roundDir, realRoot: dir, fileName: 'escape-link.png', requireImageExtension: true })).rejects.toThrow(/exists|symlink|attachment|destination/i);
     await expect(copyArchivedArtifact({ sourcePath: shot, roundDir: path.join(dir, 'not-a-round'), realRoot: dir, fileName: 'escape.png', requireImageExtension: true })).rejects.toThrow(/roundDir|round|attachment/i);
   });
+
+  it('deduplicates identical archived attachments and rejects linked or differing destinations', async () => {
+    const { dir, isolation, shot } = await makeRound();
+    const first = await copyArchivedArtifact({ sourcePath: shot, roundDir: isolation.paths.roundDir, realRoot: dir, fileName: 'dup.png', requireImageExtension: true });
+    const second = await copyArchivedArtifact({ sourcePath: shot, roundDir: isolation.paths.roundDir, realRoot: dir, fileName: 'dup.png', requireImageExtension: true });
+    expect(second.relPath).toBe(first.relPath);
+    expect(second.sha256).toBe(first.sha256);
+    const dest = path.join(isolation.paths.roundDir, first.relPath);
+
+    const extraLink = path.join(dir, 'dest-extra-link.png');
+    await link(dest, extraLink);
+    await expect(copyArchivedArtifact({ sourcePath: shot, roundDir: isolation.paths.roundDir, realRoot: dir, fileName: 'dup.png', requireImageExtension: true })).rejects.toThrow(/hard|link|regular|single-link/i);
+    await rm(extraLink, { force: true });
+
+    const sameBytes = await readFile(dest);
+    const victim = path.join(dir, 'same-bytes.png');
+    await writeFile(victim, sameBytes);
+    await rm(dest, { force: true });
+    await symlink(victim, dest);
+    await expect(copyArchivedArtifact({ sourcePath: shot, roundDir: isolation.paths.roundDir, realRoot: dir, fileName: 'dup.png', requireImageExtension: true })).rejects.toThrow(/symlink|regular|single-link/i);
+
+    await rm(dest, { force: true });
+    await writeFile(dest, 'different bytes', 'utf8');
+    await expect(copyArchivedArtifact({ sourcePath: shot, roundDir: isolation.paths.roundDir, realRoot: dir, fileName: 'dup.png', requireImageExtension: true })).rejects.toThrow(/stale|differ|mismatch/i);
+  });
   it('rejects forged unit/coverage and axe payloads even when source files look valid', async () => {
     const { dir, expectation, isolation } = await makeRound();
     const goodAxe = path.join(dir, 'axe-good.json');
