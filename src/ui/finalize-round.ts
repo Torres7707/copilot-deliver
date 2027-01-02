@@ -29,7 +29,7 @@ import {
   type UiGatesResult,
 } from './gates.js';
 import type { UiReasonCode } from './protocol.js';
-import type { UiFinalizeFinding } from './finalize-results.js';
+import { stageUiReportAttachments, type UiFinalizeFinding } from './finalize-results.js';
 
 /** The frozen configuration and the git facts of the delivery commit H. */
 export interface UiFrozenFacts {
@@ -400,23 +400,28 @@ export async function runUiProductionRound(
   let manifest: StrictEvidenceManifest | undefined;
   let manifestPath: string | undefined;
   try {
-    const built = await archive({
-      cwd,
-      specPath: input.specPath,
-      specSha256: frozen.specSha256,
-      runId: input.runId,
-      round: input.round,
-      commitSha: input.finalCommit,
-      baseSha: input.baseSha,
-      treeSha: context.treeSha,
-      configSha256: frozen.configSha256,
-      roundStartedAt: isolation.createdAt,
-      reportPath,
-      outputDir: input.outputDir ?? frozen.config.evidence.outputDir,
-      scope: input.scope,
-    });
-    manifest = built.manifest;
-    manifestPath = built.manifestPath;
+    const staged = await stageUiReportAttachments({ cwd, reportPath });
+    try {
+      const built = await archive({
+        cwd,
+        specPath: input.specPath,
+        specSha256: frozen.specSha256,
+        runId: input.runId,
+        round: input.round,
+        commitSha: input.finalCommit,
+        baseSha: input.baseSha,
+        treeSha: context.treeSha,
+        configSha256: frozen.configSha256,
+        roundStartedAt: isolation.createdAt,
+        reportPath: staged.reportPath,
+        outputDir: input.outputDir ?? frozen.config.evidence.outputDir,
+        scope: input.scope,
+      });
+      manifest = built.manifest;
+      manifestPath = built.manifestPath;
+    } finally {
+      await staged.cleanup().catch(() => undefined);
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     findings.push({ rule: 'evidence-archive-failed', message });

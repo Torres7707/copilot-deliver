@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 
+import { stageUiReportAttachments } from '../../src/ui/finalize-results.js';
 import { finalizeUiRun } from '../../src/ui/finalize.js';
 import { buildSealedHandoffTarget } from '../../src/ui/handoff.js';
 import { createUiRunState, loadUiRunState } from '../../src/ui/store.js';
@@ -492,5 +493,59 @@ describe('T13 finalize-gate default path over a real clean H', { timeout: 120_00
     });
     expect(sealed.packet.sha256).toBe(outcome.packet?.sha256);
     expect(outcome.packet?.relativePath.endsWith('packet.json')).toBe(true);
+  });
+});
+
+describe('T13 Playwright default attachment staging', () => {
+  it('snapshots fresh test-results attachments into an archive-safe staged copy and cleans it up', async () => {
+    const dir = await createTempDir('copilot-deliver-t13-stage-');
+    const reportPath = path.join(dir, '.copilot-deliver', 'evidence', 'playwright-raw.json');
+    const shotSource = path.join(dir, 'test-results', 'case', 'shot.png');
+    await copyFixturePng(shotSource);
+    await writeRepoFile(dir, 'test-results/case/axe.json', '{"violations":[]}');
+    await writeRepoFile(
+      dir,
+      path.relative(dir, reportPath),
+      JSON.stringify({
+        schemaVersion: 2,
+        startedAt: '2027-01-01T00:00:00.000Z',
+        generatedAt: '2027-01-01T00:00:01.000Z',
+        tests: [
+          {
+            title: 'AC-1 summary bar',
+            fullTitle: 'AC-1 summary bar',
+            status: 'passed',
+            durationMs: 1,
+            acIds: ['AC-1'],
+            images: [{ path: shotSource, name: 'shot', contentType: 'image/png' }],
+            axe: [
+              {
+                path: path.join(dir, 'test-results', 'case', 'axe.json'),
+                name: 'axe',
+                contentType: 'application/json',
+              },
+            ],
+          },
+        ],
+      }, null, 2),
+    );
+    const originalReport = await readFile(reportPath, 'utf8');
+    const staged = await stageUiReportAttachments({ cwd: dir, reportPath });
+    expect(staged.rewritten).toBe(2);
+    expect(path.relative(dir, staged.reportPath).startsWith('.copilot-deliver-attachment-stage-')).toBe(true);
+    const stagedReport = JSON.parse(await readFile(staged.reportPath, 'utf8')) as {
+      tests: Array<{ images: Array<{ path: string }>; axe: Array<{ path: string }> }>;
+    };
+    const stagedShotPath = stagedReport.tests[0]?.images[0]?.path ?? '';
+    const stagedAxePath = stagedReport.tests[0]?.axe[0]?.path ?? '';
+    for (const stagedPath of [stagedShotPath, stagedAxePath]) {
+      expect(path.relative(dir, stagedPath).startsWith('.copilot-deliver-attachment-stage-')).toBe(true);
+      expect((await readFile(stagedPath)).length).toBeGreaterThan(0);
+    }
+    await expect(readFile(stagedShotPath)).resolves.toEqual(await readFile(shotSource));
+    expect(await readFile(reportPath, 'utf8')).toBe(originalReport);
+    await staged.cleanup();
+    await expect(readFile(staged.reportPath, 'utf8')).rejects.toThrow();
+    expect((await readdir(dir)).some((name) => name.startsWith('.copilot-deliver-attachment-stage-'))).toBe(false);
   });
 });
