@@ -1,7 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { writeBlockedFile } from '../core/blocked.js';
+import {
+  CIRCUIT_BREAKER_EXIT_CODE as KERNEL_CIRCUIT_BREAKER_EXIT_CODE,
+  evaluateFailureBreaker,
+  fingerprintError,
+  loadRunnerCheckpointDefaults,
+  resolveCheckpointBranchName,
+  writeCheckpointBlockedReport,
+  writeCheckpointJsonAtomically,
+} from '../core/checkpoint-kernel.js';
 import {
   type ClarificationQuestion,
   DEFAULT_STAGES_DIR,
@@ -14,24 +21,16 @@ import {
   assertSafeRunId,
   getStageCheckpointPath,
 } from '../core/checkpoint-schema.js';
-import {
-  DEFAULT_CONFIG_FILENAME,
-  DEFAULT_RUNNER_CONFIG,
-  loadConfig,
-} from '../core/config.js';
 import { recordDiagnosticEvent } from '../core/diagnostics.js';
 import { ConfigError } from '../core/errors.js';
-import { fingerprintError } from '../core/fingerprint.js';
-import { ExecGitClient } from '../core/git.js';
 import {
   type RunStage,
   type RunState,
   loadRunState,
   saveRunState,
 } from '../core/run-state.js';
-import { type AcceptanceCriterion, parseSpecMarkdown } from '../core/spec-parser.js';
 
-export const CIRCUIT_BREAKER_EXIT_CODE = 3;
+export const CIRCUIT_BREAKER_EXIT_CODE = KERNEL_CIRCUIT_BREAKER_EXIT_CODE;
 
 export {
   DEFAULT_STAGES_DIR,
@@ -81,10 +80,6 @@ const STAGE_NUMBER_TO_RUN_STAGE: Readonly<Record<StageNumber, RunStage>> = {
   3: 'stage-3-verify',
 };
 
-function isEnoent(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
-}
-
 function summarizeText(raw: string, fallback: string): string {
   const firstLine = raw
     .split(/\r?\n/)
@@ -92,107 +87,6 @@ function summarizeText(raw: string, fallback: string): string {
     .find((line) => line.length > 0);
   const text = firstLine ?? fallback;
   return text.length > 160 ? `${text.slice(0, 157)}...` : text;
-}
-
-async function loadRunnerDefaults(cwd: string): Promise<{
-  stateDir: string;
-  maxRepairRounds: number;
-}> {
-  const configPath = path.join(cwd, DEFAULT_CONFIG_FILENAME);
-  try {
-    await access(configPath);
-  } catch (err) {
-    if (isEnoent(err)) {
-      return {
-        stateDir: DEFAULT_RUNNER_CONFIG.stateDir,
-        maxRepairRounds: DEFAULT_RUNNER_CONFIG.maxRepairRounds,
-      };
-    }
-    throw err;
-  }
-
-  try {
-    const config = await loadConfig(cwd);
-    return {
-      stateDir: config.runner.stateDir,
-      maxRepairRounds: config.runner.maxRepairRounds,
-    };
-  } catch {
-    return {
-      stateDir: DEFAULT_RUNNER_CONFIG.stateDir,
-      maxRepairRounds: DEFAULT_RUNNER_CONFIG.maxRepairRounds,
-    };
-  }
-}
-
-async function resolveBranchName(
-  cwd: string,
-  explicitBranch: string | undefined,
-  stateBranch: string | undefined,
-): Promise<string> {
-  if (explicitBranch && explicitBranch.trim().length > 0) {
-    return explicitBranch.trim();
-  }
-  if (stateBranch && stateBranch.trim().length > 0) {
-    return stateBranch.trim();
-  }
-  try {
-    const git = new ExecGitClient();
-    if (await git.isGitRepo(cwd)) {
-      return await git.getCurrentBranch(cwd);
-    }
-  } catch {
-    // Fallback below when git metadata is unavailable.
-  }
-  return 'unknown';
-}
-
-async function resolveSpecMetadata(
-  cwd: string,
-  specPath: string | undefined,
-  fallbackSlug: string,
-): Promise<{
-  featureName: string;
-  slug: string;
-  impactedAcs: AcceptanceCriterion[];
-}> {
-  if (!specPath) {
-    return {
-      featureName: fallbackSlug,
-      slug: fallbackSlug,
-      impactedAcs: [],
-    };
-  }
-
-  const resolved = path.resolve(cwd, specPath);
-  try {
-    const raw = await readFile(resolved, 'utf8');
-    const parsed = parseSpecMarkdown(raw, resolved);
-    return {
-      featureName: parsed.title || fallbackSlug,
-      slug: parsed.slug || fallbackSlug,
-      impactedAcs: parsed.acceptanceCriteria,
-    };
-  } catch {
-    return {
-      featureName: fallbackSlug,
-      slug: fallbackSlug,
-      impactedAcs: [],
-    };
-  }
-}
-
-async function writeFileAtomically(filePath: string, content: string): Promise<void> {
-  const dir = path.dirname(filePath);
-  await mkdir(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);
-  try {
-    await writeFile(tmpPath, content, 'utf8');
-    await rename(tmpPath, filePath);
-  } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw err;
-  }
 }
 
 export async function writeStageCheckpoint(
@@ -210,7 +104,7 @@ export async function writeStageCheckpoint(
   }
 
   const filePath = getStageCheckpointPath(cwd, validated.data.runId, validated.data.stage);
-  await writeFileAtomically(filePath, `${JSON.stringify(validated.data, null, 2)}\n`);
+  await writeCheckpointJsonAtomically(filePath, `${JSON.stringify(validated.data, null, 2)}\n`);
   return filePath;
 }
 
@@ -224,7 +118,7 @@ export async function readStageCheckpoint(
   try {
     raw = await readFile(filePath, 'utf8');
   } catch (err) {
-    if (isEnoent(err)) {
+    if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT') {
       return null;
     }
     throw err;
@@ -247,7 +141,7 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
   const createdAt = options.createdAt ?? new Date().toISOString();
   const runStage = STAGE_NUMBER_TO_RUN_STAGE[options.stage];
 
-  const defaults = await loadRunnerDefaults(cwd);
+  const defaults = await loadRunnerCheckpointDefaults(cwd);
   const effectiveMaxRounds = options.maxRounds ?? defaults.maxRepairRounds;
   if (!Number.isInteger(effectiveMaxRounds) || effectiveMaxRounds < 1) {
     throw new ConfigError(`Invalid maxRounds value: ${String(options.maxRounds)}`);
@@ -287,37 +181,30 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
       options.summary ??
       `Stage ${options.stage} failed`;
     errorText = rawError.trim().length > 0 ? rawError.trim() : `Stage ${options.stage} failed`;
-    errorFingerprint = fingerprintError(errorText);
-
-    const nextSameErrorCount =
-      existingState?.lastErrorFingerprint === errorFingerprint
-        ? (existingState.sameErrorCount ?? 0) + 1
-        : 1;
-    const nextRepairRound = (existingState?.repairRound ?? 0) + 1;
-    const attemptedRepairs = [
-      ...(existingState?.attemptedRepairs ?? []),
-      {
-        round: nextRepairRound,
-        fingerprint: errorFingerprint,
-        summary: summarizeText(errorText, `Stage ${options.stage} failed`),
-      },
-    ];
-
-    sameErrorCount = nextSameErrorCount;
-    const resolvedBranch = await resolveBranchName(cwd, options.branch, existingState?.branch);
+    const decision = evaluateFailureBreaker({
+      errorText,
+      lastErrorFingerprint: existingState?.lastErrorFingerprint,
+      sameErrorCount: existingState?.sameErrorCount,
+      repairRound: existingState?.repairRound ?? 0,
+      maxRepairRounds: effectiveMaxRounds,
+      attemptedRepairs: existingState?.attemptedRepairs,
+    });
+    errorFingerprint = decision.fingerprint;
+    sameErrorCount = decision.sameErrorCount;
+    const resolvedBranch = await resolveCheckpointBranchName(cwd, options.branch, existingState?.branch);
     resolvedBranchForLog = resolvedBranch;
-    const shouldTrip = nextSameErrorCount >= effectiveMaxRounds;
+    const shouldTrip = decision.tripped;
 
     const nextState: RunState = existingState
       ? {
           ...existingState,
           stage: runStage,
           status: shouldTrip ? 'blocked' : 'running',
-          repairRound: nextRepairRound,
+          repairRound: decision.repairRound,
           maxRepairRounds: effectiveMaxRounds,
           lastErrorFingerprint: errorFingerprint,
-          sameErrorCount: nextSameErrorCount,
-          attemptedRepairs,
+          sameErrorCount,
+          attemptedRepairs: decision.attemptedRepairs,
           ...(effectiveSpecPath ? { specPath: effectiveSpecPath } : {}),
           ...(resolvedBranch !== 'unknown' ? { branch: resolvedBranch } : {}),
           updatedAt: createdAt,
@@ -328,11 +215,11 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
           input: effectiveSpecPath ?? runId,
           status: shouldTrip ? 'blocked' : 'running',
           stage: runStage,
-          repairRound: nextRepairRound,
+          repairRound: decision.repairRound,
           maxRepairRounds: effectiveMaxRounds,
           lastErrorFingerprint: errorFingerprint,
-          sameErrorCount: nextSameErrorCount,
-          attemptedRepairs,
+          sameErrorCount,
+          attemptedRepairs: decision.attemptedRepairs,
           ...(effectiveSpecPath ? { specPath: effectiveSpecPath } : {}),
           ...(resolvedBranch !== 'unknown' ? { branch: resolvedBranch } : {}),
           createdAt,
@@ -340,22 +227,21 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
         };
 
     if (shouldTrip) {
-      const specMeta = await resolveSpecMetadata(cwd, effectiveSpecPath, nextState.slug);
-      blockedFilePath = await writeBlockedFile(cwd, {
-        featureName: specMeta.featureName,
-        slug: specMeta.slug,
+      const blocked = await writeCheckpointBlockedReport({
+        cwd,
+        runId,
+        slug: nextState.slug,
         branch: resolvedBranch,
         stage: runStage,
         problemType: 'max-repair-rounds',
         errorOutput: errorText,
         errorFingerprint,
-        attemptedFixes: attemptedRepairs,
-        impactedAcs: specMeta.impactedAcs,
+        attemptedFixes: decision.attemptedRepairs,
+        specPath: effectiveSpecPath,
       });
+      blockedFilePath = blocked.blockedFilePath;
       nextState.blockedFilePath = blockedFilePath;
-      nextState.blockerReason =
-        options.reason ??
-        `Circuit breaker tripped after ${nextSameErrorCount} consecutive identical errors (${errorFingerprint}).`;
+      nextState.blockerReason = options.reason ?? decision.reason;
       circuitBreakerTripped = true;
       exitCode = CIRCUIT_BREAKER_EXIT_CODE;
     }
@@ -372,22 +258,22 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
       rawReason.trim().length > 0 ? rawReason.trim() : 'Frozen contract conflict';
     errorText = trimmedReason;
     errorFingerprint = fingerprintError(trimmedReason);
-    const resolvedBranch = await resolveBranchName(cwd, options.branch, existingState?.branch);
+    const resolvedBranch = await resolveCheckpointBranchName(cwd, options.branch, existingState?.branch);
     resolvedBranchForLog = resolvedBranch;
     const attemptedRepairs = existingState?.attemptedRepairs ?? [];
-    const specMeta = await resolveSpecMetadata(cwd, effectiveSpecPath, existingState?.slug ?? runId);
-
-    blockedFilePath = await writeBlockedFile(cwd, {
-      featureName: specMeta.featureName,
-      slug: specMeta.slug,
+    const blocked = await writeCheckpointBlockedReport({
+      cwd,
+      runId,
+      slug: existingState?.slug ?? runId,
       branch: resolvedBranch,
       stage: runStage,
       problemType: 'contract-conflict',
       errorOutput: trimmedReason,
       errorFingerprint,
       attemptedFixes: attemptedRepairs,
-      impactedAcs: specMeta.impactedAcs,
+      specPath: effectiveSpecPath,
     });
+    blockedFilePath = blocked.blockedFilePath;
 
     const nextState: RunState = existingState
       ? {
@@ -403,7 +289,7 @@ export async function runCheckpoint(options: CheckpointOptions): Promise<Checkpo
         }
       : {
           runId,
-          slug: specMeta.slug,
+          slug: blocked.report.slug,
           input: effectiveSpecPath ?? runId,
           status: 'blocked',
           stage: runStage,
