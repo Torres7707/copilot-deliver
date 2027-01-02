@@ -55,6 +55,39 @@ describe('T09 red-test evaluation (real observation cases)', () => {
     expect(logic.assertion).toMatchObject({ file: 'tests/csv.test.ts', line: 12 });
   });
 
+  it('rejects a UI case without viewport and state binding', () => {
+    const result = classifyRedCase(caseObservation({ viewport: undefined, state: undefined }));
+    expect(result.kind).toBe('missing_viewport_state');
+    expect(result.reasons).toEqual(['VIEWPORT_STATE_MISSING']);
+    expect(classifyRedCase(caseObservation({ state: undefined })).kind).toBe('missing_viewport_state');
+  });
+
+  it('rejects a failure that carries no business assertion', () => {
+    const result = classifyRedCase(
+      caseObservation({
+        failures: [{ message: 'plain failure', location: { file: 'tests/e2e/ac1.spec.ts', line: 9 } }],
+      }),
+    );
+    expect(result.kind).toBe('no_assertion');
+    expect(result.reasons).toEqual(['NO_BUSINESS_ASSERTION']);
+  });
+
+  it('treats an assertion failure that mentions a timeout as a business failure', () => {
+    const result = classifyRedCase(
+      caseObservation({
+        failures: [
+          {
+            message: "expect(locator).toHaveText(expected) failed\n\nTimeout:  5000ms",
+            location: { file: 'tests/e2e/ac1.spec.ts', line: 9 },
+            expected: '3',
+            actual: '0',
+          },
+        ],
+      }),
+    );
+    expect(result.kind).toBe('real_red');
+  });
+
   it('parses node:test TAP blocks without stack locations confusing the assertion file', () => {
     const raw = "TAP version 13\n# Subtest: AC-1 summary bar\nnot ok 1 - AC-1 summary bar\n  ---\n  location: '/repo/tests/e2e/order-export.spec.ts:4:1'\n  error: |-\n    Expected values to be strictly equal:\n    \n    0 !== 3\n  name: 'AssertionError'\n  expected: 3\n  actual: 0\n  stack: |-\n    TestContext.<anonymous> (file:///repo/tests/e2e/order-export.spec.ts:4:39)\n  ...\n1..1\n";
     const cases = parseTapReport(raw);

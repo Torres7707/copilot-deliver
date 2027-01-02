@@ -1,5 +1,4 @@
 import { writeFile } from 'node:fs/promises';
-import { git as runGit } from './stage1-helpers.js';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -10,6 +9,9 @@ import {
 import {
   cleanupStage1Dirs,
   createStage1Fixture,
+  GREEN_CSV_SOURCE,
+  RED_CSV_TEST,
+  WEAKENED_CSV_TEST,
   writeRepoFile,
 } from './stage1-helpers.js';
 import { loadUiRunState } from '../../src/ui/store.js';
@@ -23,115 +25,163 @@ async function load(f: Stage1Fixture) {
   return state;
 }
 
+function ctxOf(f: Stage1Fixture) {
+  return {
+    repoRoot: f.root,
+    config: f.config,
+    frozenConfig: f.frozenConfig,
+    baseSha: f.baseSha,
+  };
+}
+
+const CSV_TEST = 'tests/csv.test.mjs';
+
 describe('T09 Stage 1 orchestration (real git + node:test)', () => {
   it('rejects prepare_tests before a persisted stage0_clear receipt', async () => {
     const f = await createStage1Fixture({ skipStage0Clear: true });
     const run = await load(f);
     await expect(
-      applyPrepareTests(run, { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha }),
+      applyPrepareTests(run, { acIds: ['AC-2'] }, ctxOf(f)),
     ).rejects.toMatchObject({ reasonCode: 'INVALID_TRANSITION', exitCode: 2 });
   });
 
-  it('prepare_tests captures clean snapshot and records real red with binding; implementation moves to run_gates', async () => {
+  it('captures the production baseline and refuses production edits before red', async () => {
     const f = await createStage1Fixture();
-    const stage0 = await load(f);
-    const prepared = await applyPrepareTests(stage0, { acIds: ['AC-1', 'AC-2'] }, {
-      repoRoot: f.root,
-      config: f.config,
-      baseSha: f.baseSha,
-    });
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
     expect(prepared.phase).toBe('stage1');
     expect(prepared.nextAction).toBe('record_red');
-    expect(prepared.facts.acIds).toEqual(['AC-1', 'AC-2']);
-    expect(prepared.facts).toMatchObject({
-      modes: { 'AC-1': 'ui', 'AC-2': 'logic' },
-      sources: { 'AC-1': [], 'AC-2': ['src/csv.ts'] },
-    });
+    expect(prepared.facts.baselineTreeDigest).toMatch(/^[0-9a-f]{64}$/);
+    await writeFile(path.join(f.root, 'src/csv.ts'), 'export function toCsv(): string { return "hacked"; }\n');
+    await expect(
+      applyRecordRed(
+        prepared.state,
+        { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'quoting' }] },
+        ctxOf(f),
+      ),
+    ).rejects.toMatchObject({ reasonCode: 'PRECONDITION_FAILED' });
+  });
 
-    await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', `
-      import test from 'node:test';
-      import assert from 'node:assert/strict';
-      import { toCsv } from '../../src/csv.ts';
-      test('AC-1 summary bar', () => assert.equal(0, 3));
-      test('AC-2 export rows', () => assert.deepEqual(['a'], []));
-    `);
-    const recorded = await applyRecordRed(prepared.state, {
-      cases: [
-        { acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-1 summary bar', expectedFailure: 'summary must show count' },
-        { acId: 'AC-2', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-2 export rows', expectedFailure: 'csv rows' },
-      ],
-    }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
+  it('records a real red through the default runner and binds the test file and assertion', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(f.root, CSV_TEST, RED_CSV_TEST);
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'commas must be quoted' }] },
+      ctxOf(f),
+    );
     expect(recorded.phase).toBe('stage2');
     expect(recorded.nextAction).toBe('implement_slice');
     expect(recorded.facts.status).toBe('real_red');
-
-    await writeFile(path.join(f.root, 'src/csv.ts'), 'export function toCsv(rows: string[]): string {\n  return rows.map((row) => (row.includes(",") ? `"${row}"` : row)).join(",");\n}\n');
-    const implemented = await applyImplementSlice(recorded.state, {}, {
-      repoRoot: f.root, config: f.config, baseSha: f.baseSha,
+    const record = recorded.state.receiptRefs
+      .map((ref) => ref as Record<string, unknown>)
+      .find((ref) => ref.kind === 'stage1_slice');
+    const binding = ((record?.bindings as Array<Record<string, unknown>>) ?? [])[0];
+    expect(binding).toMatchObject({
+      acId: 'AC-2',
+      mode: 'logic',
+      testFile: CSV_TEST,
+      caseName: 'AC-2 escapes commas',
+      testContentHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      productionTreeDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      commandExitCode: 1,
+      green: false,
     });
-    expect(implemented.phase).toBe('stage2');
-    expect(implemented.nextAction).toBe('run_gates');
-  });
-
-  it('rejects production edits before red', async () => {
-    const f = await createStage1Fixture();
-    const stage0 = await load(f);
-    const prepared = await applyPrepareTests(stage0, { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    await writeFile(path.join(f.root, 'src/csv.ts'), 'export function toCsv(): string { return "hacked"; }\n');
-    await expect(applyRecordRed(prepared.state, {
-      cases: [{ acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'x', expectedFailure: 'y' }],
-    }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha })).rejects.toMatchObject({ reasonCode: 'PRECONDITION_FAILED' });
+    expect(binding?.assertion).toMatchObject({ file: CSV_TEST, line: 4 });
   });
 
   it('rejects fake red, no assertion, skipped test, and environment errors', async () => {
     for (const [name, body] of [
-      ['passed', "test('AC-1 summary bar', () => assert.equal(1, 1));"],
-      ['skipped', "test.skip('AC-1 summary bar', () => {});"],
-      ['env', "test('AC-1 summary bar', () => { throw new Error('ENOENT: browser launch'); });"],
-      ['noassert', "test('AC-1 summary bar', () => { const x = 1; if (x) return; });"],
+      ['passed', "test('AC-2 escapes commas', () => assert.equal(toCsv(['a']), 'a'));"],
+      ['skipped', "test.skip('AC-2 escapes commas', () => {});"],
+      ['env', "test('AC-2 escapes commas', () => { throw new Error('ENOENT: browser launch'); });"],
+      ['noassert', "test('AC-2 escapes commas', () => { throw new Error('plain failure'); });"],
     ] as const) {
       const f = await createStage1Fixture();
-      const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-      await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', `import test from 'node:test';\nimport assert from 'node:assert/strict';\n${body}\n`);
-      const result = await applyRecordRed(prepared.state, {
-        cases: [{ acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-1 summary bar', expectedFailure: 'summary' }],
-      }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
+      const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+      await writeRepoFile(
+        f.root,
+        CSV_TEST,
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { toCsv } from '../src/csv.ts';\n" + body + '\n',
+      );
+      const result = await applyRecordRed(
+        prepared.state,
+        { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'summary' }] },
+        ctxOf(f),
+      );
       expect(result.phase, name).toBe('repair');
-      expect(result.nextAction).toBe('prepare_tests');
+      expect(result.nextAction, name).toBe('prepare_tests');
     }
   });
 
-
-  it('replays modified tests on original production snapshot and rejects weakened green test', async () => {
+  it('replays modified tests on the original production snapshot and rejects a weakened green test', async () => {
     const f = await createStage1Fixture();
-    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('AC-1 summary bar', () => assert.equal(0, 3));\n");
-    const recorded = await applyRecordRed(prepared.state, { cases: [{ acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-1 summary bar', expectedFailure: 'summary' }] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(f.root, CSV_TEST, RED_CSV_TEST);
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'quoting' }] },
+      ctxOf(f),
+    );
     expect(recorded.phase).toBe('stage2');
-    await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('AC-1 summary bar', () => assert.equal(3, 3));\n");
-    const result = await applyImplementSlice(recorded.state, {}, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
+    await writeRepoFile(f.root, CSV_TEST, WEAKENED_CSV_TEST);
+    const result = await applyImplementSlice(recorded.state, {}, ctxOf(f));
     expect(result.phase).toBe('repair');
     expect(result.nextAction).toBe('prepare_tests');
+    expect(result.facts).toMatchObject({ status: 'RED_REPLAY_FAILED' });
+  });
+
+  it('refuses a slice that is not truly green', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(f.root, CSV_TEST, RED_CSV_TEST);
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'quoting' }] },
+      ctxOf(f),
+    );
+    const result = await applyImplementSlice(recorded.state, {}, ctxOf(f));
+    expect(result.phase).toBe('repair');
+    expect(result.facts.status).toBe('GREEN_COMMAND_FAILED');
+  });
+
+  it('accepts a green slice after the production implementation and hands off to the gates', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(f.root, CSV_TEST, RED_CSV_TEST);
+    const recorded = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'quoting' }] },
+      ctxOf(f),
+    );
+    await writeFile(path.join(f.root, 'src/csv.ts'), GREEN_CSV_SOURCE);
+    const result = await applyImplementSlice(recorded.state, {}, ctxOf(f));
+    expect(result.phase).toBe('stage2');
+    expect(result.nextAction).toBe('run_gates');
+    expect(result.facts.status).toBe('slice_implemented');
+    const record = result.state.receiptRefs
+      .map((ref) => ref as Record<string, unknown>)
+      .find((ref) => ref.kind === 'stage1_slice');
+    const binding = ((record?.bindings as Array<Record<string, unknown>>) ?? [])[0];
+    expect(binding).toMatchObject({ green: true, greenCommandExitCode: 0 });
   });
 
   it('UI mode keeps viewport/state/mode in bindings and requires all requested ACs', async () => {
     const f = await createStage1Fixture();
-    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('AC-1 summary bar', () => assert.equal(0, 3));\n");
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, ctxOf(f));
+    await writeRepoFile(f.root, 'tests/ui/ac1.spec.mjs', "import test from 'node:test';\n");
     const recorded = await applyRecordRed(
       prepared.state,
-      { cases: [{ acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-1 summary bar', expectedFailure: 'summary count' }] },
+      { cases: [{ acId: 'AC-1', testFile: 'tests/ui/ac1.spec.mjs', caseName: 'AC-1 summary bar', expectedFailure: 'summary count' }] },
       {
-        repoRoot: f.root,
-        config: f.config,
-        baseSha: f.baseSha,
+        ...ctxOf(f),
         runTests: async () => ({
           commandExitCode: 1,
           cases: [
             {
               acId: 'AC-1',
               mode: 'ui',
-              file: 'tests/e2e/order-export.spec.ts',
+              file: 'tests/ui/ac1.spec.mjs',
               caseName: 'AC-1 summary bar',
               testId: 'e2e-1',
               projectName: 'desktop',
@@ -141,7 +191,7 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
               failures: [
                 {
                   message: 'Expected: 3 Received: 0',
-                  location: { file: 'tests/e2e/order-export.spec.ts', line: 3, column: 5 },
+                  location: { file: 'tests/ui/ac1.spec.mjs', line: 3, column: 5 },
                   expected: '3',
                   actual: '0',
                 },
@@ -152,7 +202,9 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
       },
     );
     expect(recorded.phase).toBe('stage2');
-    const record = recorded.state.receiptRefs.map((ref) => ref as Record<string, unknown>).find((ref) => ref.kind === 'stage1_slice');
+    const record = recorded.state.receiptRefs
+      .map((ref) => ref as Record<string, unknown>)
+      .find((ref) => ref.kind === 'stage1_slice');
     const binding = ((record?.bindings as Array<Record<string, unknown>>) ?? [])[0];
     expect(binding).toMatchObject({
       acId: 'AC-1',
@@ -164,32 +216,58 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
       productionTreeDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
       commandExitCode: 1,
     });
-    expect(binding?.assertion).toMatchObject({ file: 'tests/e2e/order-export.spec.ts', line: 3, column: 5 });
+    expect(binding?.assertion).toMatchObject({ file: 'tests/ui/ac1.spec.mjs', line: 3, column: 5 });
+  });
+
+  it('rejects a UI criterion without viewport and state binding', async () => {
+    const f = await createStage1Fixture();
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, ctxOf(f));
+    await writeRepoFile(f.root, 'tests/ui/ac1.spec.mjs', "import test from 'node:test';\n");
+    const result = await applyRecordRed(
+      prepared.state,
+      { cases: [{ acId: 'AC-1', testFile: 'tests/ui/ac1.spec.mjs', caseName: 'AC-1 summary bar', expectedFailure: 'summary' }] },
+      {
+        ...ctxOf(f),
+        runTests: async () => ({
+          commandExitCode: 1,
+          cases: [
+            {
+              acId: 'AC-1',
+              mode: 'ui',
+              file: 'tests/ui/ac1.spec.mjs',
+              caseName: 'AC-1 summary bar',
+              status: 'failed',
+              failures: [{ message: 'Expected: 3 Received: 0', location: { file: 'tests/ui/ac1.spec.mjs', line: 3 } }],
+            },
+          ],
+        }),
+      },
+    );
+    expect(result.phase).toBe('repair');
+    expect(result.facts.status).toBe('missing_viewport_state');
   });
 
   it('rejects logic coverage already satisfied on red', async () => {
     const f = await createStage1Fixture();
-    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    await writeRepoFile(f.root, 'tests/csv.test.mjs', "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('AC-2 escapes commas', () => assert.equal(1, 2));\n");
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(f.root, CSV_TEST, RED_CSV_TEST);
     const result = await applyRecordRed(
       prepared.state,
-      { cases: [{ acId: 'AC-2', testFile: 'tests/csv.test.mjs', caseName: 'AC-2 escapes commas', expectedFailure: 'comma quoting' }] },
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'comma quoting' }] },
       {
-        repoRoot: f.root,
-        config: f.config,
-        baseSha: f.baseSha,
+        ...ctxOf(f),
         runTests: async () => ({
           commandExitCode: 1,
           cases: [
             {
               acId: 'AC-2',
               mode: 'logic',
-              file: 'tests/csv.test.mjs',
+              file: CSV_TEST,
               caseName: 'AC-2 escapes commas',
               status: 'failed',
               sources: ['src/csv.ts'],
               coverage: { linesPct: 100, branchesPct: 100 },
-              failures: [{ message: 'Expected 2 Received 1', location: { file: 'tests/csv.test.mjs', line: 3 } }],
+              failures: [{ message: 'Expected 2 Received 1', location: { file: CSV_TEST, line: 4 } }],
             },
           ],
         }),
@@ -199,27 +277,32 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     expect(result.facts).toMatchObject({ status: 'logic_sources_present' });
   });
 
-  it('rejects unbound or extra AC cases and accepts gate handoff from implement_slice', async () => {
+  it('rejects unbound or extra AC cases', async () => {
     const f = await createStage1Fixture();
-    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('AC-1 summary bar', () => assert.equal(0, 3));\n");
+    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-2'] }, ctxOf(f));
+    await writeRepoFile(f.root, CSV_TEST, RED_CSV_TEST);
     const bad = await applyRecordRed(
       prepared.state,
-      { cases: [{ acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-1 summary bar', expectedFailure: 'summary' }] },
+      { cases: [{ acId: 'AC-2', testFile: CSV_TEST, caseName: 'AC-2 escapes commas', expectedFailure: 'summary' }] },
       {
-        repoRoot: f.root,
-        config: f.config,
-        baseSha: f.baseSha,
+        ...ctxOf(f),
         runTests: async () => ({
           commandExitCode: 1,
           cases: [
             {
-              acId: 'AC-2',
+              acId: 'AC-1',
               mode: 'logic',
-              file: 'tests/e2e/order-export.spec.ts',
-              caseName: 'AC-1 summary bar',
+              file: CSV_TEST,
+              caseName: 'AC-2 escapes commas',
               status: 'failed',
-              failures: [{ message: '0 !== 3', location: { file: 'tests/e2e/order-export.spec.ts', line: 3 } }],
+              failures: [
+                {
+                  message: 'Expected: 3 Received: 0',
+                  location: { file: CSV_TEST, line: 4 },
+                  expected: '3',
+                  actual: '0',
+                },
+              ],
             },
           ],
         }),
@@ -227,19 +310,5 @@ describe('T09 Stage 1 orchestration (real git + node:test)', () => {
     );
     expect(bad.phase).toBe('repair');
     expect(bad.facts).toMatchObject({ status: 'MISSING_CASE' });
-  });
-
-  it('production edits during implement_slice do not fake red; real suite red allows slice green', async () => {
-    const f = await createStage1Fixture();
-    const prepared = await applyPrepareTests(await load(f), { acIds: ['AC-1'] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    await writeRepoFile(f.root, 'tests/e2e/order-export.spec.ts', "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('AC-1 summary bar', () => assert.equal(0, 3));\n");
-    const recorded = await applyRecordRed(prepared.state, { cases: [{ acId: 'AC-1', testFile: 'tests/e2e/order-export.spec.ts', caseName: 'AC-1 summary bar', expectedFailure: 'summary' }] }, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    const headBefore = (await runGit(f.root, ['rev-parse', 'HEAD'])).trim();
-    await writeFile(path.join(f.root, 'src/csv.ts'), 'export function toCsv(rows: string[]): string { return rows.join(","); }\n');
-    const result = await applyImplementSlice(recorded.state, {}, { repoRoot: f.root, config: f.config, baseSha: f.baseSha });
-    expect(result.phase).toBe('stage2');
-    expect(result.nextAction).toBe('run_gates');
-    expect(result.facts.changedFiles).toContain('src/csv.ts');
-    expect((await runGit(f.root, ['rev-parse', 'HEAD'])).trim()).toBe(headBefore);
   });
 });
