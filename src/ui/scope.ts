@@ -118,8 +118,9 @@ export async function resolveWorktreeIdentity(options: {
   if (options.projectRoot !== undefined) {
     projectRootCandidate = path.resolve(worktreeRoot, options.projectRoot);
   } else {
-    // Use cwd as projectRoot when it's a subdirectory of worktreeRoot, else use worktreeRoot
-    const resolvedCwd = path.resolve(cwd);
+    // Canonicalize cwd before comparing against the already-realpath'd worktreeRoot so a
+    // symlinked prefix (e.g. /var vs /private/var) still matches as a subdirectory.
+    const resolvedCwd = await canonicalRealPath(cwd, 'cwd');
     const isSubdirectory = resolvedCwd.startsWith(worktreeRoot + path.sep) ||
                            resolvedCwd === worktreeRoot;
     projectRootCandidate = isSubdirectory && resolvedCwd !== worktreeRoot
