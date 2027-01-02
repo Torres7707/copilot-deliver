@@ -13,12 +13,13 @@ import {
   type UiPhase,
 } from './protocol.js';
 import {
-  assertSafeUiToken,
+  assertSafeUiRunId,
   uiQuarantineDir,
   uiRunFilePath,
   uiRunQuarantineMarkerPath,
   uiScopeDir,
 } from './scope.js';
+import { toUiIoError } from './store-io.js';
 import {
   assertSafeRegularFile,
   atomicWriteJson,
@@ -428,7 +429,7 @@ export async function listUiRunStates(options: UiRunStoreOptions): Promise<UiRun
     if (isEnoent(err)) {
       return [];
     }
-    throw err;
+    throw toUiIoError(err, 'list ui run records', { path: resolvedScope.path });
   }
   const states: UiRunState[] = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -437,7 +438,8 @@ export async function listUiRunStates(options: UiRunStoreOptions): Promise<UiRun
     }
     const runId = entry.name.slice(0, -'.json'.length);
     try {
-      assertSafeUiToken(runId, 'runId');
+      // A reserved run id can never own a state file, so such a file is not a run record.
+      assertSafeUiRunId(runId);
     } catch {
       continue;
     }

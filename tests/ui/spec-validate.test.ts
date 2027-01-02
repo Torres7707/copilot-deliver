@@ -544,3 +544,64 @@ describe('Out-of-scope structural list items versus fenced examples', () => {
     }
   });
 });
+
+describe('Code containers that cannot impersonate document structure', () => {
+  const OUT_OF_SCOPE_BLOCK = '## Out of Scope\n\n- Scheduled exports.\n';
+
+  it('rejects an out-of-scope section whose only list item is a fence inside a list item', () => {
+    const fencedInList = VALID_SPEC.replace(
+      OUT_OF_SCOPE_BLOCK,
+      '## Out of Scope\n\n- ```\n  - Code example only.\n  ```\n',
+    );
+    const codes = issueCodes(fencedInList);
+    expect(codes).toContain('MISSING_OUT_OF_SCOPE');
+    expect(codes).not.toContain('MISSING_FROZEN_CONTRACT');
+  });
+
+  it('rejects quoted and indented code examples used as the only out-of-scope item', () => {
+    for (const replacement of [
+      '## Out of Scope\n\n> ```\n> - Code example only.\n> ```\n',
+      '## Out of Scope\n\n    - Code example only.\n',
+    ]) {
+      expect(issueCodes(VALID_SPEC.replace(OUT_OF_SCOPE_BLOCK, replacement))).toContain(
+        'MISSING_OUT_OF_SCOPE',
+      );
+    }
+  });
+
+  it('keeps a visible out-of-scope item while dropping code examples around it', () => {
+    const mixed = VALID_SPEC.replace(
+      OUT_OF_SCOPE_BLOCK,
+      '## Out of Scope\n\n- ```\n  - Code example only.\n  ```\n\n- Scheduled exports.\n',
+    );
+    const result = validateSpecDraft(mixed);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.outOfScope).toEqual(['Scheduled exports.']);
+    }
+  });
+
+  it('does not let a fenced example declare acceptance criteria', () => {
+    const fencedAc = VALID_SPEC.replace(
+      '- **AC-2** [logic] [sources: src/orders/export.ts]: CSV escaping handles commas, quotes, and newlines.',
+      '- ```\n  - **AC-9**: Fake criterion.\n  ```',
+    );
+    const result = validateSpecDraft(fencedAc);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.acceptanceCriteria.map((criterion) => criterion.id)).toEqual(['AC-1']);
+    }
+  });
+
+  it('keeps a fenced contract example visible when it sits inside a list item', () => {
+    const fencedContract = VALID_SPEC.replace(
+      '- `GET /api/orders` returns `{ items: Order[] }`.',
+      '- ```\n  GET /api/orders:\n    response: Order[]\n  ```',
+    );
+    const result = validateSpecDraft(fencedContract);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.spec.contractSection).toContain('GET /api/orders');
+    }
+  });
+});

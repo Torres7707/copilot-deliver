@@ -2,15 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { readdir, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { UiProtocolError } from './protocol.js';
 import {
   atomicWriteJson,
-  isEnoent,
   readFileIfExists,
   removeFileIfExists,
   resolveSafeDirPath,
+  type ResolvedSafeDir,
 } from './store-atomic.js';
 import { isClaimStale, lockConflict } from './store-lock-shared.js';
+import { isUiFsRaceError, toUiLockConflictError } from './store-io.js';
 
 export interface OwnershipClaim {
   claimPath: string;
@@ -31,14 +31,34 @@ function claimDirPath(lockPath: string): string {
   return `${lockPath}.claims`;
 }
 
-async function rmdirIfEmpty(dirPath: string): Promise<void> {
+// A contender can remove a stale claim or its claims directory from underneath us while the
+// removal pass runs. Only those pure races may be retried; every other failure fails closed.
+async function removeClaimFile(claimPath: string, gitDir: string): Promise<boolean> {
   try {
-    await rmdir(dirPath);
+    await removeFileIfExists(claimPath, {
+      rootDir: gitDir,
+      label: 'ownership claim',
+    });
+    return true;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') {
-      throw err;
+    if (isUiFsRaceError(err)) {
+      return false;
     }
+    throw toUiLockConflictError(err, 'remove stale ui ownership claim', {
+      path: claimPath,
+    });
+  }
+}
+
+async function safelyRmdirClaimsDir(claimsDir: string): Promise<boolean> {
+  try {
+    await rmdir(claimsDir);
+    return true;
+  } catch (err) {
+    if (isUiFsRaceError(err)) {
+      return false;
+    }
+    throw err;
   }
 }
 
@@ -50,13 +70,15 @@ async function ensureHitClaimsDir(gitDir: string, claimsDir: string, lockPath: s
     });
     return prepared.path;
   } catch (err) {
-    if (isEnoent(err)) {
+    if (isUiFsRaceError(err)) {
       throw lockConflict('Ownership claim directory disappeared', {
         path: lockPath,
         lost: true,
       });
     }
-    throw err;
+    throw toUiLockConflictError(err, 'prepare ui ownership claims directory', {
+      path: claimsDir,
+    });
   }
 }
 
@@ -70,44 +92,109 @@ async function scanClaims(
   lockPath: string,
   selfName: string,
 ): Promise<{ dirPath: string; selfActive: boolean; otherActive: string[] }> {
-  const dir = await resolveSafeDirPath(gitDir, claimsDir, {
-    create: false,
-    label: 'worktree lock claims directory',
-  });
+  let dir: ResolvedSafeDir;
+  try {
+    dir = await resolveSafeDirPath(gitDir, claimsDir, {
+      create: false,
+      label: 'worktree lock claims directory',
+    });
+  } catch (err) {
+    if (isUiFsRaceError(err)) {
+      throw lockConflict('Ownership claim directory disappeared', {
+        path: lockPath,
+        lost: true,
+      });
+    }
+    throw toUiLockConflictError(err, 'resolve ui ownership claims directory', {
+      path: claimsDir,
+    });
+  }
   if (!dir.exists) {
     throw lockConflict('Ownership claim directory disappeared', {
       path: lockPath,
       lost: true,
     });
   }
-  const entries = (await readdir(dir.path)).filter((entry) => entry.endsWith('.claim'));
-  let selfActive = false;
-  const otherActive: string[] = [];
-  for (const entry of entries) {
-    const candidatePath = path.join(dir.path, entry);
-    const raw = await readFileIfExists(candidatePath, {
-      rootDir: gitDir,
-      label: 'ownership claim',
-    });
-    if (raw === null) {
-      continue;
+  let entries: string[];
+  try {
+    entries = (await readdir(dir.path)).filter((entry) => entry.endsWith('.claim'));
+  } catch (err) {
+    if (isUiFsRaceError(err)) {
+      // The claims directory can vanish between the existence check and the read; our own
+      // claim vanished with it, so we do not own anything and never grant ourselves
+      // takeover from an empty view.
+      throw lockConflict('Ownership claim directory disappeared', {
+        path: lockPath,
+        lost: true,
+      });
     }
-    if (await isClaimStale(candidatePath, raw)) {
-      // Each claim has a unique filename, so removing a stale claim cannot affect a
-      // contender's live claim.
-      await removeFileIfExists(candidatePath, {
+    throw toUiLockConflictError(err, 'read ui ownership claims', { path: dir.path });
+  }
+  for (;;) {
+    let selfActive = false;
+    const otherActive: string[] = [];
+    const stale: string[] = [];
+    let raced = false;
+    for (const entry of entries) {
+      const candidatePath = path.join(dir.path, entry);
+      const raw = await readFileIfExists(candidatePath, {
         rootDir: gitDir,
         label: 'ownership claim',
+      }).catch((err: unknown) => {
+        throw toUiLockConflictError(err, 'read ui ownership claim', { path: candidatePath });
       });
-      continue;
+      if (raw === null) {
+        continue;
+      }
+      if (await isClaimStale(candidatePath, raw)) {
+        // Each claim has a unique filename, so removing a stale claim cannot affect a
+        // contender's live claim.
+        raced = !(await removeClaimFile(candidatePath, gitDir)) || raced;
+        stale.push(entry);
+        continue;
+      }
+      if (entry === selfName) {
+        selfActive = true;
+      } else {
+        otherActive.push(entry);
+      }
     }
-    if (entry === selfName) {
-      selfActive = true;
-    } else {
-      otherActive.push(entry);
+    if (stale.length > 0) {
+      // A contender can remove a stale claim concurrently, so the claim may already be
+      // gone when the directory is re-read; treat that as a race rather than an error.
+      try {
+        const stillPresent = new Set(
+          (await readdir(dir.path)).filter((entry) => stale.includes(entry)),
+        );
+        raced ||= stale.some((entry) => !stillPresent.has(entry));
+      } catch (err) {
+        if (isUiFsRaceError(err)) {
+          raced = true;
+        } else {
+          throw toUiLockConflictError(err, 'read ui ownership claims', { path: dir.path });
+        }
+      }
+    }
+    if (!raced) {
+      return { dirPath: dir.path, selfActive, otherActive };
+    }
+    // Re-read the directory and repeat the removal pass; entries that are already gone
+    // simply drop out, so the scan converges instead of failing closed on a race.
+    try {
+      entries = (await readdir(dir.path)).filter((entry) => entry.endsWith('.claim'));
+    } catch (err) {
+      if (isUiFsRaceError(err)) {
+        // The claims directory vanished during the removal pass; our claim vanished with
+        // it, so ownership is genuinely lost instead of being reconstructed from an
+        // empty view.
+        throw lockConflict('Ownership claim lost during acquisition', {
+          path: lockPath,
+          lost: true,
+        });
+      }
+      throw toUiLockConflictError(err, 'read ui ownership claims', { path: dir.path });
     }
   }
-  return { dirPath: dir.path, selfActive, otherActive };
 }
 
 export async function acquireOwnershipClaim(
@@ -146,15 +233,15 @@ export async function acquireOwnershipClaim(
         rootDir: gitDir,
         label: 'ownership claim',
       }).catch(() => undefined);
-      await rmdirIfEmpty(claimsDir).catch(() => undefined);
-      if (err instanceof UiProtocolError) {
-        throw err;
-      }
-      if (isEnoent(err)) {
+      await safelyRmdirClaimsDir(claimsDir).catch(() => undefined);
+      if (isUiFsRaceError(err)) {
+        // A concurrent contender removed the claims directory or the temp file we were
+        // about to publish, so the claim can be published again under a fresh name.
         await delay(1);
         continue;
       }
-      throw err;
+      // Any other failure leaves the lock ownership unknown, so the attempt fails closed.
+      throw toUiLockConflictError(err, 'write ui ownership claim', { path: claimPath });
     }
     let entered = false;
     try {
@@ -180,7 +267,7 @@ export async function acquireOwnershipClaim(
     const waitMs = hooks?.retryDelayMs ?? 2 + Math.floor(Math.random() * 6);
     await delay(waitMs);
   }
-  await rmdirIfEmpty(claimsDir).catch(() => undefined);
+  await safelyRmdirClaimsDir(claimsDir).catch(() => undefined);
   throw lockConflict('Another writer is changing worktree lock ownership', {
     path: lockPath,
     takeover: true,
@@ -195,5 +282,5 @@ export async function releaseOwnershipClaim(
     rootDir: gitDir,
     label: 'ownership claim',
   }).catch(() => undefined);
-  await rmdirIfEmpty(claim.claimsDir).catch(() => undefined);
+  await safelyRmdirClaimsDir(claim.claimsDir).catch(() => undefined);
 }

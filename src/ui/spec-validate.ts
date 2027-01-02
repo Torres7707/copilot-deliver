@@ -1,5 +1,10 @@
 import { parseSpecMarkdown, type AcceptanceCriterion } from '../core/spec-parser.js';
-import { blankHtmlComments, fencedLineMask, structuralLines } from './spec-validate-comments.js';
+import {
+  blankHtmlComments,
+  codeLineMask,
+  isFenceMarkerLine,
+  structuralLines,
+} from './spec-validate-comments.js';
 
 export interface SpecValidationIssue {
   code: string;
@@ -321,8 +326,8 @@ function collectCriteriaIssues(
 
 interface SectionLine {
   text: string;
-  /** True when the line belongs to a fenced code block instead of the visible document. */
-  fenced: boolean;
+  /** True when the line belongs to a code block instead of the visible document. */
+  code: boolean;
 }
 
 interface UiSection {
@@ -340,7 +345,6 @@ const OUT_OF_SCOPE_HEADINGS: ReadonlySet<string> = new Set([
   'out of scope', 'out-of-scope', 'non-goal', 'non-goals', 'non goals',
   '范围外', '范围外（明确不做什么）', '范围之外', '不在范围内', '非目标',
 ]);
-const FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
 const LIST_ITEM_PATTERN = /^\s*(?:[-*+]|\d+\.)\s+(.+?)\s*$/;
 const VISIBLE_TEXT_PATTERN = /[\p{L}\p{N}]/u;
 
@@ -353,12 +357,12 @@ function normalizeUiHeading(heading: string): string {
     .toLowerCase();
 }
 
-function extractUiSections(lines: string[], fenced: boolean[]): UiSection[] {
+function extractUiSections(lines: string[], code: boolean[]): UiSection[] {
   const sections: UiSection[] = [];
   let current: UiSection | null = null;
   lines.forEach((line, index) => {
-    const isFenced = fenced[index] ?? false;
-    const headingMatch = isFenced ? null : HEADING_PATTERN.exec(line);
+    const isCode = code[index] ?? false;
+    const headingMatch = isCode ? null : HEADING_PATTERN.exec(line);
     if (headingMatch) {
       if (current) sections.push(current);
       current = {
@@ -368,7 +372,7 @@ function extractUiSections(lines: string[], fenced: boolean[]): UiSection[] {
       };
       return;
     }
-    current?.body.push({ text: line, fenced: isFenced });
+    current?.body.push({ text: line, code: isCode });
   });
   if (current) sections.push(current);
   return sections;
@@ -380,7 +384,7 @@ function visibleBodyLines(body: string[]): string[] {
     .split('\n')
     .map((line) => {
       const trimmed = line.trim();
-      if (trimmed.length === 0 || /^[-*_=]{3,}$/.test(trimmed) || FENCE_PATTERN.test(trimmed)) {
+      if (trimmed.length === 0 || /^[-*_=]{3,}$/.test(trimmed) || isFenceMarkerLine(trimmed)) {
         return '';
       }
       return trimmed.replace(/^\s*(?:[-*+]|\d+\.)\s+/, '').replace(/^>\s*/, '').trim();
@@ -397,7 +401,7 @@ function extractUiOutOfScopeItems(section: UiSection | null): string[] {
     return [];
   }
   return section.body
-    .filter((entry) => !entry.fenced)
+    .filter((entry) => !entry.code)
     .filter((entry) => LIST_ITEM_PATTERN.test(entry.text))
     .flatMap((entry) => visibleBodyLines([entry.text]))
     .filter((line) => VISIBLE_TEXT_PATTERN.test(line));
@@ -442,7 +446,7 @@ export function validateSpecDraft(
   collectModeIssues(declarationLines, issues);
   collectCriteriaIssues(parsed.acceptanceCriteria, issues, declaredEmptyIds);
 
-  const uiSections = extractUiSections(lines, fencedLineMask(lines));
+  const uiSections = extractUiSections(lines, codeLineMask(lines));
   const contractSection = findStrictSection(uiSections, FROZEN_CONTRACT_HEADINGS);
   const contractBody = contractSection?.body.map((entry) => entry.text) ?? [];
   const contractText = contractBody.join('\n').trim();

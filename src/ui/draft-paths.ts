@@ -1,10 +1,10 @@
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { findAdoptSpecPathProblem } from '../core/safe-path.js';
 import { DraftError, type DraftContext } from './draft-types.js';
 
 const CREATE_TARGET_PATTERN = /^docs\/specs\/[a-z0-9][a-z0-9_-]*\.md$/;
-const BLOCKED_ADOPT_ROOTS = new Set(['.git', '.copilot-deliver', 'node_modules']);
 const SCOPE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function hasControlCharacter(value: string): boolean {
@@ -90,30 +90,15 @@ export function validateDraftScope(scope: unknown): asserts scope is string {
 }
 
 export function validateAdoptTarget(target: unknown): string {
-  if (
-    typeof target !== 'string' ||
-    target.length === 0 ||
-    target.length > 1024 ||
-    hasControlCharacter(target) ||
-    target.includes('\\')
-  ) {
-    throw new DraftError('POLICY_INVALID_TARGET', 'adopt target must be a safe repo-relative path.', 2);
-  }
-  if (
-    path.posix.isAbsolute(target) ||
-    /^[A-Za-z]:/.test(target) ||
-    target.startsWith('~') ||
-    path.posix.normalize(target) !== target ||
-    !target.endsWith('.md')
-  ) {
-    throw new DraftError('POLICY_INVALID_TARGET', 'adopt target must be an existing relative .md path.', 2);
-  }
-  const segments = target.split('/');
-  if (
-    segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..') ||
-    BLOCKED_ADOPT_ROOTS.has(segments[0] ?? '')
-  ) {
-    throw new DraftError('POLICY_INVALID_TARGET', 'adopt target cannot contain traversal or blocked roots.', 2);
+  const problem = findAdoptSpecPathProblem(target);
+  if (problem !== undefined || typeof target !== 'string') {
+    const message =
+      problem === 'not-markdown'
+        ? 'adopt target must be an existing relative .md path.'
+        : problem === 'blocked-root'
+          ? 'adopt target cannot contain traversal or blocked roots.'
+          : 'adopt target must be a safe repo-relative path.';
+    throw new DraftError('POLICY_INVALID_TARGET', message, 2);
   }
   return target;
 }

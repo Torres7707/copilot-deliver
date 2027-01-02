@@ -17,6 +17,7 @@ import {
   uiQuarantineDir,
   uiRunOpsDir,
 } from './scope.js';
+import { toUiIoError } from './store-io.js';
 import {
   atomicWriteJson,
   isEnoent,
@@ -404,7 +405,7 @@ export async function listUiOps(options: UiOpStoreOptions): Promise<UiOpRecord[]
     if (isEnoent(err)) {
       return [];
     }
-    throw err;
+    throw toUiIoError(err, 'list ui op records', { path: resolvedOps.path });
   }
   const records: UiOpRecord[] = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
