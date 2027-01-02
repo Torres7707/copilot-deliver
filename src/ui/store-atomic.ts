@@ -3,6 +3,12 @@ import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { UiProtocolError, type UiReasonCode } from './protocol.js';
+import {
+  UI_MAX_FILENAME_BYTES,
+  assertUiFileNameLength,
+  uiFileNameBytes,
+  uiIdDigest,
+} from './scope-ids.js';
 
 export function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
@@ -284,6 +290,20 @@ export async function removeFileIfExists(
   }
 }
 
+// The temp file lives next to its target, so its name must also respect the 255-byte
+// file name limit even when the target name is already close to it.
+export function buildAtomicTempFileName(dirPath: string, filePath: string): string {
+  const base = path.basename(filePath);
+  const candidate = `.tmp-${base}-${process.pid}-${randomUUID()}`;
+  if (uiFileNameBytes(candidate) <= UI_MAX_FILENAME_BYTES) {
+    return candidate;
+  }
+  return assertUiFileNameLength(
+    `.tmp-${uiIdDigest(base)}-${process.pid}-${randomUUID()}`,
+    'ui temporary file name',
+  );
+}
+
 export async function atomicWriteFile(
   filePath: string,
   content: string,
@@ -311,7 +331,7 @@ export async function atomicWriteFile(
   await assertSafeRegularFile(resolved.filePath, { label });
   const tmpPath = path.join(
     resolved.dirPath,
-    `.tmp-${path.basename(resolved.filePath)}-${process.pid}-${randomUUID()}`,
+    buildAtomicTempFileName(resolved.dirPath, resolved.filePath),
   );
   let handle;
   try {

@@ -7,6 +7,10 @@ export const UI_SCOPE_PATTERN = /^s-[0-9a-f]{16}$/;
 const UI_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const BRANCH_REF_PATTERN = /^refs\/heads\/[^\s]+$/;
 
+// File names derived from identifiers are bounded so they stay inside the filesystem limit.
+export const UI_MAX_FILENAME_BYTES = 255;
+const UI_ID_DIGEST_LENGTH = 32;
+
 export interface WorktreeIdentity {
   gitCommonDir: string;
   gitDir: string;
@@ -16,6 +20,31 @@ export interface WorktreeIdentity {
 
 function sha256Short(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16);
+}
+
+// Stable, collision-resistant digest of one identifier. Marker file names use it so that a
+// long or adversarial identifier can never push a file name past the filesystem limit.
+export function uiIdDigest(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex').slice(0, UI_ID_DIGEST_LENGTH);
+}
+
+export function uiFileNameBytes(name: string): number {
+  return Buffer.byteLength(name, 'utf8');
+}
+
+export function assertUiFileNameLength(name: string, label: string): string {
+  const bytes = uiFileNameBytes(name);
+  if (bytes > UI_MAX_FILENAME_BYTES) {
+    throw new UiProtocolError(
+      `${label} exceeds the ${UI_MAX_FILENAME_BYTES}-byte file name limit`,
+      {
+        reasonCode: 'UNSAFE_PATH',
+        exitCode: 2,
+        details: { label, bytes },
+      },
+    );
+  }
+  return name;
 }
 
 function normalizeIdentityPath(value: string): string {

@@ -5,6 +5,8 @@ import {
   UI_NAMESPACE,
   assertSafeUiToken,
   assertScopeId,
+  assertUiFileNameLength,
+  uiIdDigest,
 } from './scope-ids.js';
 
 export function uiStateRoot(repoRoot: string, stateDir: string): string {
@@ -94,21 +96,28 @@ export function uiQuarantineDir(repoRoot: string, stateDir: string, scope: strin
   return path.join(uiStateRoot(repoRoot, stateDir), 'quarantine', assertScopeId(scope));
 }
 
+export interface UiQuarantineMarkerName {
+  kind: 'run' | 'op';
+  runDigest: string;
+  opDigest?: string;
+}
+
+const UI_RUN_MARKER_PATTERN = /^run--([0-9a-f]{32})\.marker\.json$/;
+const UI_OP_MARKER_PATTERN = /^op--([0-9a-f]{32})--([0-9a-f]{32})\.marker\.json$/;
+
+// Marker names carry digests instead of the raw identifiers: a legal 128-char identifier
+// would otherwise push the marker (and its atomic-write temp file) past the 255-byte limit.
 export function uiRunQuarantineMarkerPath(
   repoRoot: string,
   stateDir: string,
   scope: string,
   runId: string,
 ): string {
-  return path.join(
-    uiQuarantineDir(repoRoot, stateDir, scope),
-    `run--${assertSafeUiToken(runId, 'runId')}.marker.json`,
+  const fileName = assertUiFileNameLength(
+    `run--${uiIdDigest(assertSafeUiToken(runId, 'runId'))}.marker.json`,
+    'ui quarantine marker name',
   );
-}
-
-function encodeMarkerComponent(value: string): string {
-  // Length-prefix each component so boundary-delimited tokens can never alias.
-  return `${value.length}_${value}`;
+  return path.join(uiQuarantineDir(repoRoot, stateDir, scope), fileName);
 }
 
 export function uiOpQuarantineMarkerPath(
@@ -118,12 +127,29 @@ export function uiOpQuarantineMarkerPath(
   runId: string,
   opId: string,
 ): string {
-  const safeRunId = assertSafeUiToken(runId, 'runId');
-  const safeOpId = assertSafeUiToken(opId, 'opId');
-  return path.join(
-    uiQuarantineDir(repoRoot, stateDir, scope),
-    `op--${encodeMarkerComponent(safeRunId)}-${encodeMarkerComponent(safeOpId)}.marker.json`,
+  const runDigest = uiIdDigest(assertSafeUiToken(runId, 'runId'));
+  const opDigest = uiIdDigest(assertSafeUiToken(opId, 'opId'));
+  const fileName = assertUiFileNameLength(
+    `op--${runDigest}--${opDigest}.marker.json`,
+    'ui quarantine marker name',
   );
+  return path.join(uiQuarantineDir(repoRoot, stateDir, scope), fileName);
+}
+
+// Reading a marker name back is the only reliable way to attribute it to a run, so the
+// digests are fixed width and the separators are unambiguous.
+export function parseUiQuarantineMarkerName(
+  name: string,
+): UiQuarantineMarkerName | null {
+  const runMatch = UI_RUN_MARKER_PATTERN.exec(name);
+  if (runMatch?.[1]) {
+    return { kind: 'run', runDigest: runMatch[1] };
+  }
+  const opMatch = UI_OP_MARKER_PATTERN.exec(name);
+  if (opMatch?.[1] && opMatch[2]) {
+    return { kind: 'op', runDigest: opMatch[1], opDigest: opMatch[2] };
+  }
+  return null;
 }
 
 export function uiEvidenceRoot(repoRoot: string, evidenceOutputDir: string): string {
