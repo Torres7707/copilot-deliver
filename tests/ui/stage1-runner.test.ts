@@ -608,34 +608,68 @@ describe('T09 default UI runner (real isolated Playwright project)', () => {
   );
 
   it.skipIf(PLAYWRIGHT_GATE)(
-    'runs a controlled offline UI fixture without a browser or a network install',
+    'validates AC-1 binding from a controlled offline v2 report',
     async () => {
-      const fixture = loadControlledRunnerFixture();
+      const specSha = 'a'.repeat(64);
+      const commitSha = 'b'.repeat(40);
       const request: Stage1RunnerRequest = {
-        repoRoot: fixture.root,
+        repoRoot: '/repo',
         runId: 'run-01J-t09',
         round: 1,
         acIds: ['AC-1'],
         acModes: { 'AC-1': 'ui' },
         specPath: 'docs/specs/order-export.md',
-        specSha: fixture.specSha,
-        commitSha: 'b'.repeat(40),
-        config: fixture.config,
-        frozenConfig: fixture.config,
-        reportPath: fixture.reportPath,
-        commandRunner: {
-          async run() {
-            return { command: '', args: [], stdout: '', stderr: '', exitCode: 0, durationMs: 0 };
-          },
-          async runShell() {
-            return { command: '', args: [], stdout: '', stderr: '', exitCode: 0, durationMs: 0 };
-          },
-        },
+        specSha,
+        commitSha,
+        baseSha: commitSha,
+        config: createDefaultConfig({}),
       };
-      const result = await runUiSuite(request);
-      expect(result.reportPath).toBe(fixture.reportPath);
-      expect(result.cases).toEqual([]);
-      expect(result.commands).toEqual(['node -e "process.exit(0)"']);
+      const testPayload = {
+        title: 'AC-1 binding offline test',
+        fullTitle: 'AC-1 binding offline test',
+        acIds: [],
+        status: 'passed',
+        durationMs: 150,
+        state: 'loaded',
+        route: '/',
+        viewport: '1440x900',
+        explicitAcIds: ['AC-1'],
+        specPath: 'docs/specs/order-export.md',
+        specSha256: specSha,
+        mode: 'ui',
+        testId: 'ac1-offline-test',
+        file: 'tests/e2e/ac1.spec.ts',
+        location: { line: 1 },
+        projectName: 'desktop',
+        viewportSource: 'project_config',
+      };
+      const report = parsePlaywrightReportDocument(
+        {
+          schemaVersion: 2,
+          runId: 'run-01J-t09',
+          round: 1,
+          commitSha,
+          baseSha: commitSha,
+          specPath: 'docs/specs/order-export.md',
+          specSha256: specSha,
+          mode: 'ui',
+          startedAt: new Date().toISOString(),
+          generatedAt: new Date().toISOString(),
+          tests: [testPayload],
+        },
+        'docs/specs/order-export.md',
+      );
+      const result = mapBoundUiCases(report, request, Date.parse(new Date().toISOString()) - 10_000);
+      expect(result.bindings).toContainEqual(
+        expect.objectContaining({ acId: 'AC-1', status: 'bound' }),
+      );
+      expect(result.cases).toHaveLength(1);
+      const [case0] = result.cases;
+      if (!case0) throw new Error('missing bound case');
+      expect(case0.acId).toBe('AC-1');
+      expect(case0.mode).toBe('ui');
+      expect(case0.testId).toBe('ac1-offline-test');
+      expect(case0.status).toBe('passed');
     },
     PLAYWRIGHT_TIMEOUT,
   );
